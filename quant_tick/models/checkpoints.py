@@ -36,11 +36,13 @@ class Checkpoint(models.Model):
     )
 
     def read_state(self):
-        """Read verified file contents, or an existing inline checkpoint."""
+        """Read verified files or inline state; storage may decompress on download."""
         if not self.file_data:
             return self.json_data
         with self.file_data.open("rb") as source:
-            raw = gzip.decompress(source.read())
+            raw = source.read()
+        if raw.startswith(b"\x1f\x8b"):
+            raw = gzip.decompress(raw)
         if hashlib.sha256(raw).hexdigest() != self.json_data.get("sha256"):
             raise ValueError("Checkpoint file checksum mismatch")
         state = json.loads(raw)
