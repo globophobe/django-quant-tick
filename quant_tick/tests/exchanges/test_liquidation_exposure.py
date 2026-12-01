@@ -1,6 +1,8 @@
 import gzip
 import json
 import os
+import sqlite3
+from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
@@ -821,6 +823,80 @@ class LiquidationPersistenceTest(TestCase):
 
 
 class RecoverableLiquidationTest(SimpleTestCase):
+    def test_archive_spot_balances_cross_midnight_before_availability_validation(self):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        for cutoff, anchor_offset, delay in (
+            ("2026-11-30T00:00Z", -1, 0),
+            ("2026-11-30T00:00Z", -1, 1),
+            ("2026-12-01T00:00Z", -1, 0),
+            ("2026-12-01T00:00Z", -1, 1),
+            ("2026-12-01T00:00Z", 0, 0),
+        ):
+            with (
+                self.subTest(cutoff=cutoff, anchor_offset=anchor_offset, delay=delay),
+                closing(sqlite3.connect(":memory:")) as database,
+            ):
+                current = deepcopy(data)
+                hour = pd.Timestamp(cutoff)
+                before = hour - pd.Timedelta(seconds=1)
+                for key in ("cohort", "positions", "spot", "marks"):
+                    for row in current[key]:
+                        row["snapshot_time"] = before.strftime("%Y-%m-%d %H:%M:%S.%f")
+                        row["indexed_at"] = hour.strftime("%Y-%m-%d %H:%M:%S.%f")
+                current["anchor"].update(
+                    snapshot_time=(
+                        hour + pd.Timedelta(seconds=anchor_offset)
+                    ).isoformat(),
+                    indexed_at=hour.isoformat(),
+                )
+                current["spot"][0].update(
+                    snapshot_time=hour.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                    indexed_at=(hour + pd.Timedelta(seconds=delay)).strftime(
+                        "%Y-%m-%d %H:%M:%S.%f"
+                    ),
+                )
+                database.row_factory = sqlite3.Row
+                columns = ",".join(current["spot"][0])
+                database.execute(f"CREATE TABLE {archive.TABLES[1]} ({columns})")
+                database.executemany(
+                    f"INSERT INTO {archive.TABLES[1]} VALUES (?,?,?,?,?,?,?,?)",
+                    [tuple(row.values()) for row in current["spot"]],
+                )
+                responses = iter(
+                    [
+                        [current["totals"]],
+                        current["cohort"],
+                        current["positions"],
+                        current["marks"],
+                    ]
+                )
+
+                def query(sql, responses=responses):
+                    # Execute the actual spot WHERE clause, including any date filter.
+                    if archive.TABLES[1] in sql:
+                        return [dict(row) for row in database.execute(sql)]
+                    return next(responses)
+
+                with (
+                    patch.object(archive, "ACCOUNT_LIMIT", 10),
+                    patch.object(archive, "query", side_effect=query),
+                    patch.object(
+                        archive,
+                        "risk_metadata",
+                        return_value={"metas": data["metas"], "fetched_at": hour},
+                    ),
+                ):
+                    result = archive.fetch_snapshot(hour, current["anchor"])
+                if delay:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result["spot"], current["spot"])
+                    for user, values in data["expected"].items():
+                        self.assertEqual(
+                            result["observations"][user]["buffers"],
+                            list(map(Decimal, values)),
+                        )
+
     def test_bounded_archive_fetch_matches_research_fixture_and_rejects_incomplete_inputs(
         self,
     ):

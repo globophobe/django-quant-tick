@@ -187,7 +187,8 @@ class Portfolio:
 def fetch_snapshot(hour, anchor):
     """Match archived state by block, with each row fresh and available by hour.
 
-    QuickNode's snapshot_time can differ between rows from the same block.
+    QuickNode's snapshot_time can differ across dates within the same block.
+    Read the complete block before checking freshness and indexing times.
     """
     block = int(anchor["block_number"])
     moment = timestamp(anchor["snapshot_time"])
@@ -224,19 +225,15 @@ def fetch_snapshot(hour, anchor):
         f"SELECT * FROM {TABLES[0]} FINAL WHERE block_number={block} "
         f"AND user IN ({user_sql}) LIMIT {POSITION_LIMIT}"
     )
-    spot_window = (
-        f"block_number={block} AND snapshot_time >= {time_literal(moment.floor('D'))} "
-        f"AND snapshot_time < {time_literal(moment.floor('D') + pd.Timedelta(days=1))}"
-    )
     # A genuinely empty selected USDC cohort differs from an absent spot snapshot.
     spot_index = query(
         f"SELECT count() AS rows,max(indexed_at) AS indexed_at FROM {TABLES[1]} FINAL "
-        f"WHERE {spot_window} LIMIT 1"
+        f"WHERE block_number={block} LIMIT 1"
     )
     if len(spot_index) != 1 or not int(spot_index[0]["rows"]):
         return None
     spot = query(
-        f"SELECT * FROM {TABLES[1]} FINAL WHERE {spot_window} "
+        f"SELECT * FROM {TABLES[1]} FINAL WHERE block_number={block} "
         f"AND token_idx=0 AND user IN ({user_sql}) LIMIT {ACCOUNT_LIMIT + 1}"
     )
     marks = query(
