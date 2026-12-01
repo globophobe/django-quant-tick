@@ -826,16 +826,56 @@ class RecoverableLiquidationTest(SimpleTestCase):
     ):
         data = fixture("quicknode/liquidation-history.json.gz")
         hour = pd.Timestamp(data["hour"])
-        for fault in (None, "missing_spot", "late", "duplicate"):
+        for fault in (
+            None,
+            "staggered",
+            "missing_spot",
+            "late",
+            "stale",
+            "future",
+            "block",
+            "user",
+            "index_before_snapshot",
+            "duplicate",
+        ):
             current = deepcopy(data)
+            # Rows from one block can be timestamped across several seconds.
+            for key in ("cohort", "positions", "spot", "marks"):
+                for row in current[key]:
+                    row["snapshot_time"] = (
+                        pd.Timestamp(row["snapshot_time"])
+                        + pd.Timedelta(
+                            seconds=1 if row.get("clearinghouse") == 0 else -1
+                        )
+                    ).isoformat()
             if fault == "late":
                 current["spot_index"][0]["indexed_at"] = (
                     hour + pd.Timedelta(seconds=1)
+                ).isoformat()
+            elif fault == "stale":
+                current["marks"][0]["snapshot_time"] = (
+                    hour - archive.MAX_AGE - pd.Timedelta(seconds=1)
+                ).isoformat()
+            elif fault == "future":
+                current["spot"][0]["snapshot_time"] = (
+                    hour + pd.Timedelta(seconds=1)
+                ).isoformat()
+                current["spot"][0]["indexed_at"] = current["spot"][0]["snapshot_time"]
+            elif fault == "block":
+                current["positions"][0]["block_number"] += 1
+            elif fault == "user":
+                current["spot"][0]["user"] = "0x" + "0" * 40
+            elif fault == "index_before_snapshot":
+                current["marks"][0]["indexed_at"] = (
+                    pd.Timestamp(current["marks"][0]["snapshot_time"])
+                    - pd.Timedelta(milliseconds=1)
                 ).isoformat()
             elif fault == "missing_spot":
                 current["spot_index"][0]["rows"] = 0
             elif fault == "duplicate":
                 current["positions"].append(current["positions"][0])
+            elif fault is None:
+                current = deepcopy(data)
             responses = [
                 [current["totals"]],
                 current["cohort"],
@@ -845,6 +885,7 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 current["marks"],
             ]
             with (
+                self.subTest(fault=fault),
                 patch.object(archive, "ACCOUNT_LIMIT", 10),
                 patch.object(
                     archive,
@@ -856,14 +897,14 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 ),
                 patch.object(archive, "query", side_effect=responses) as query,
             ):
-                if fault == "duplicate":
-                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                if fault in ("duplicate", "block", "user", "index_before_snapshot"):
+                    with self.assertRaisesRegex(ValueError, "duplicate|mixed"):
                         archive.fetch_snapshot(hour, data["anchor"])
                     continue
                 result = archive.fetch_snapshot(hour, data["anchor"])
             for call in query.call_args_list:
                 self.assertIn("LIMIT", call.args[0])
-            if fault:
+            if fault not in (None, "staggered"):
                 self.assertIsNone(result)
             else:
                 for user, values in data["expected"].items():

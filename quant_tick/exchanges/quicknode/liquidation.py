@@ -185,6 +185,10 @@ class Portfolio:
 
 
 def fetch_snapshot(hour, anchor):
+    """Match archived state by block, with each row fresh and available by hour.
+
+    QuickNode's snapshot_time can differ between rows from the same block.
+    """
     block = int(anchor["block_number"])
     moment = timestamp(anchor["snapshot_time"])
     totals = query(
@@ -251,11 +255,11 @@ def fetch_snapshot(hour, anchor):
     ):
         if len({tuple(r[k] for k in keys) for r in rows}) != len(rows):
             raise ValueError("QuickNode returned duplicate liquidation inputs")
-    for row in [*cohort, *positions, *spot, *marks]:
+    inputs = [anchor, *cohort, *positions, *spot, *marks]
+    for row in inputs:
         if (
             int(row["block_number"]) != block
-            or timestamp(row["snapshot_time"]) != moment
-            or timestamp(row["indexed_at"]) < moment
+            or timestamp(row["indexed_at"]) < timestamp(row["snapshot_time"])
             or ("user" in row and row["user"] not in users)
         ):
             raise ValueError("QuickNode mixed liquidation snapshot inputs")
@@ -266,12 +270,10 @@ def fetch_snapshot(hour, anchor):
     }
     if any(position_btc.get(r["user"]) != r for r in cohort):
         raise ValueError("QuickNode omitted selected BTC portfolio positions")
-    available = max(
-        timestamp(r["indexed_at"]) for r in [*positions, *marks, *spot_index]
-    )
-    if (
-        not moment <= available <= hour
-        or not pd.Timedelta(0) <= hour - moment <= MAX_AGE
+    available = max(timestamp(r["indexed_at"]) for r in [*inputs, *spot_index])
+    if not moment <= available <= hour or any(
+        not pd.Timedelta(0) <= hour - timestamp(r["snapshot_time"]) <= MAX_AGE
+        for r in inputs
     ):
         return None
     metadata = risk_metadata(get_current_time().date())
