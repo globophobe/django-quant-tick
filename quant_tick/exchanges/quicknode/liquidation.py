@@ -26,7 +26,6 @@ from ..hyperliquid.api import post_hyperliquid_info
 from ..hyperliquid.liquidation import maintenance, selection_coverage
 from ..liquidation_exposure import BANDS, VERSION, summarize
 from .api import number, query, time_literal, timestamp
-from .portfolios import ACCOUNT_LIMIT
 
 METHOD = "balance_aware_archive"
 TABLES = (
@@ -34,6 +33,7 @@ TABLES = (
     "hyperliquid_spot_clearinghouse_states",
     "hyperliquid_oracle_prices",
 )
+ACCOUNT_LIMIT = 1000
 MAX_AGE = pd.Timedelta(minutes=30)
 POSITION_LIMIT = 20000
 MARK_LIMIT = 2000

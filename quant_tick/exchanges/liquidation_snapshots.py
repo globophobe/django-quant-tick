@@ -1,11 +1,9 @@
-"""Persist liquidation inputs before publishing their hourly summary.
+"""Persist replaceable hourly liquidation estimates and Phoenix market settings.
 
-Rich live observations remain immutable comparison evidence. Estimates use a
-separate checkpoint type and summary key, so historical retries replace only
-the estimate. Phoenix estimates always observe the hourly boundary and require
-a validated position checkpoint, including during current collection. Prefer
-preceding risk parameters; when none exist, explicitly label the earliest
-recorded parameters as a historical assumption. Never use today's holders.
+Both current collection and retries use the same backfillable estimate. Phoenix
+settings are small independent checkpoints: prefer preceding observations, or
+explicitly label the earliest recorded settings as a historical assumption.
+Inputs are uploaded before replacing a checkpoint and its hourly summary.
 """
 
 import gzip
@@ -23,39 +21,50 @@ from quant_tick.lib import get_current_time
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 from quant_tick.signals.files import discard
 
-from .hyperliquid.liquidation import fetch_snapshot as hyperliquid_snapshot
 from .liquidation_exposure import VERSION
 from .phoenix import liquidation_history as phoenix_archive
-from .phoenix.liquidation import fetch_snapshot as phoenix_snapshot
+from .phoenix.risk_parameters import fetch_parameters
 from .quicknode import liquidation as archive
+from .quicknode.solana import available as solana_available
 
 logger = logging.getLogger(__name__)
 
 
-def persist(symbol, state, *, estimate=False, assert_lease_owned=None):
-    """Publish the immutable input file and summary together after upload succeeds."""
+def persist(
+    symbol,
+    state,
+    *,
+    checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
+    assert_lease_owned=None,
+):
+    """Publish inputs and summary together; retain one settings capture per hour."""
+    parameters = checkpoint_type == CheckpointType.PHOENIX_RISK_PARAMETERS
     available = pd.Timestamp(state["available_at"])
-    hour = pd.Timestamp(state.get("timestamp", available.floor("h")))
-    archived = state["summary"].get("method") == archive.METHOD
-    if hour != hour.floor("h") or (archived and available > hour):
+    timestamp = available if parameters else pd.Timestamp(state["timestamp"])
+    hour = timestamp.floor("h")
+    summary = (
+        None if parameters else json.loads(json.dumps(state["summary"], default=str))
+    )
+    if not parameters and (
+        timestamp != hour
+        or (summary.get("method") == archive.METHOD and available > hour)
+    ):
         raise ValueError(
             "Liquidation inputs were unavailable at the observation boundary"
         )
     raw = json.dumps(state, default=str, separators=(",", ":")).encode()
-    summary = json.loads(json.dumps(state["summary"], default=str))
     meta = {
         "version": VERSION,
-        "timestamp": hour.isoformat(),
+        "timestamp": timestamp.isoformat(),
         "available_at": available.isoformat(),
         "sha256": hashlib.sha256(raw).hexdigest(),
-        "summary": summary,
     }
+    if summary is not None:
+        meta["summary"] = summary
     checkpoint = Checkpoint(
         symbol=symbol,
-        checkpoint_type=CheckpointType.LIQUIDATION_ESTIMATE
-        if estimate
-        else CheckpointType.LIQUIDATION_EXPOSURE,
-        timestamp=hour if estimate else available,
+        checkpoint_type=checkpoint_type,
+        timestamp=timestamp,
         json_data=meta,
     )
     try:
@@ -70,30 +79,28 @@ def persist(symbol, state, *, estimate=False, assert_lease_owned=None):
             Symbol.objects.select_for_update().get(pk=symbol.pk)
             queryset = Checkpoint.objects.filter(
                 symbol=symbol,
-                checkpoint_type=checkpoint.checkpoint_type,
+                checkpoint_type=checkpoint_type,
                 timestamp__gte=hour,
                 timestamp__lt=hour + pd.Timedelta(hours=1),
             )
-            existing = queryset.first()
-            if existing and not estimate:
-                summary = existing.json_data["summary"]
+            if parameters and queryset.exists():
                 transaction.on_commit(
                     partial(
                         discard, checkpoint.file_data.storage, checkpoint.file_data.name
                     )
                 )
             else:
-                if existing:
-                    existing.delete()
+                queryset.delete()
                 checkpoint.save(force_insert=True)
-            row, _ = PerpetualStatsData.objects.select_for_update().get_or_create(
-                symbol=symbol, frequency=60, timestamp=hour
-            )
-            key = (
-                "liquidation_exposure_estimate" if estimate else "liquidation_exposure"
-            )
-            row.json_data = {**(row.json_data or {}), key: summary}
-            row.save(update_fields=["json_data"])
+            if summary is not None:
+                row, _ = PerpetualStatsData.objects.select_for_update().get_or_create(
+                    symbol=symbol, frequency=60, timestamp=hour
+                )
+                row.json_data = {
+                    **(row.json_data or {}),
+                    "liquidation_exposure": summary,
+                }
+                row.save(update_fields=["json_data"])
             if assert_lease_owned:
                 assert_lease_owned()
     except Exception:
@@ -102,42 +109,30 @@ def persist(symbol, state, *, estimate=False, assert_lease_owned=None):
         raise
 
 
-def collect(symbol, *, assert_lease_owned=None):
-    if symbol.api_symbol != "BTC":
+def collect_parameters(symbol, *, assert_lease_owned=None):
+    if (
+        symbol.exchange != Exchange.PHOENIX
+        or symbol.api_symbol != "BTC"
+        or not solana_available()
+    ):
         return
     hour = pd.Timestamp(get_current_time()).floor("h")
-    adapters = {
-        Exchange.HYPERLIQUID: hyperliquid_snapshot,
-        Exchange.PHOENIX: phoenix_snapshot,
-    }
-    if symbol.exchange not in adapters:
-        return
-    reference = Checkpoint.objects.filter(
+    if Checkpoint.objects.filter(
         symbol=symbol,
-        checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
+        checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
         timestamp__gte=hour,
         timestamp__lt=hour + pd.Timedelta(hours=1),
-    ).first()
-    if reference is not None:
-        if symbol.exchange == Exchange.HYPERLIQUID:
-            collect_history(
-                symbol,
-                hour,
-                hour + pd.Timedelta(hours=1),
-                assert_lease_owned=assert_lease_owned,
-            )
+    ).exists():
         return
-    logger.info("%s: liquidation exposure %s", symbol, hour)
-    state = adapters[symbol.exchange]()
-    if state is not None:
-        persist(symbol, state, assert_lease_owned=assert_lease_owned)
-    if symbol.exchange == Exchange.HYPERLIQUID:
-        collect_history(
-            symbol,
-            hour,
-            hour + pd.Timedelta(hours=1),
-            assert_lease_owned=assert_lease_owned,
-        )
+    if assert_lease_owned:
+        assert_lease_owned()
+    logger.info("%s: market risk parameters %s", symbol, hour)
+    persist(
+        symbol,
+        fetch_parameters(),
+        checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
+        assert_lease_owned=assert_lease_owned,
+    )
 
 
 def collect_history(
@@ -155,12 +150,12 @@ def collect_history(
     pending = set(pd.date_range(start, end, freq="h", inclusive="left"))
     if not retry:
         completed = PerpetualStatsData.objects.in_range(symbol, 60, start, end).filter(
-            json_data__liquidation_exposure_estimate__version=VERSION,
+            json_data__liquidation_exposure__version=VERSION,
         )
         if symbol.exchange == Exchange.PHOENIX:
             completed = completed.filter(
-                json_data__liquidation_exposure_estimate__input_source="native_history",
-                json_data__liquidation_exposure_estimate__retryable=False,
+                json_data__liquidation_exposure__input_source="native_history",
+                json_data__liquidation_exposure__retryable=False,
             )
         pending.difference_update(completed.values_list("timestamp", flat=True))
     if not pending:
@@ -176,6 +171,13 @@ def collect_history(
                 timestamp__in=pending,
             ).values_list("timestamp", "pk")
         )
+        if (
+            candidates
+            and not Checkpoint.objects.filter(
+                symbol=symbol, checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS
+            ).exists()
+        ):
+            collect_parameters(symbol, assert_lease_owned=assert_lease_owned)
     for hour in sorted(pending, reverse=True):
         if hour not in candidates:
             continue
@@ -192,38 +194,38 @@ def collect_history(
                     break
         else:
             # Position checkpoints can be converted concurrently; read under the
-            # same row lock as their writer. Reference inputs are immutable.
+            # same row lock as their writer. Risk parameters are immutable.
             with transaction.atomic():
                 checkpoint = Checkpoint.objects.select_for_update().get(
                     pk=candidates[hour]
                 )
                 replay = checkpoint.read_state()
-            reference = (
+            parameters = (
                 Checkpoint.objects.filter(
                     symbol=symbol,
-                    checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
+                    checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
                     timestamp__lte=hour,
                 )
                 .order_by("-timestamp")
                 .first()
             )
-            if reference is None:
-                reference = (
+            if parameters is None:
+                parameters = (
                     Checkpoint.objects.filter(
                         symbol=symbol,
-                        checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
+                        checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
                     )
                     .order_by("timestamp")
                     .first()
                 )
-            if reference is None:
+            if parameters is None:
                 continue
             state = phoenix_archive.fetch_snapshot(
                 hour,
                 replay,
-                reference.read_state(),
+                parameters.read_state(),
                 read_history=read_history,
                 assert_lease_owned=assert_lease_owned,
             )
         if state is not None:
-            persist(symbol, state, estimate=True, assert_lease_owned=assert_lease_owned)
+            persist(symbol, state, assert_lease_owned=assert_lease_owned)

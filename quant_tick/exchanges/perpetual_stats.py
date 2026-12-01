@@ -27,8 +27,8 @@ from .bybit.constants import MARKET_HISTORY_INTERVAL as BYBIT_INTERVAL
 from .bybit.funding import bybit_market_history
 from .hyperliquid.api import normalize_coin
 from .hyperliquid.prices import price_context
-from .liquidation_snapshots import collect as collect_liquidation_snapshot
 from .liquidation_snapshots import collect_history as collect_liquidation_history
+from .liquidation_snapshots import collect_parameters as collect_liquidation_parameters
 from .phoenix.constants import MARKET_HISTORY_INTERVAL as PHOENIX_INTERVAL
 from .phoenix.history import PhoenixPositionHistory
 from .phoenix.liquidation_history import history_reader
@@ -167,9 +167,8 @@ def perpetual_stats(
     Hyperliquid requests reaching the current hour also stage its live price
     context; the row remains partial until that hour's positioning is complete.
     Liquidation estimates are repaired independently of completed flow rows.
-    Rich live snapshots remain separate comparison evidence. Phoenix estimates
-    require its position replay to commit the hourly cohort first, including
-    the current hour's boundary. Native daily pages are shared only within this
+    Phoenix estimates require position replay to commit the hourly cohort first,
+    including the current hour's boundary. Native daily pages are shared within this
     run so later collection and explicit retries can recover lagging history.
     """
     if symbol.exchange == Exchange.HYPERLIQUID and not quicknode_available():
@@ -194,7 +193,7 @@ def perpetual_stats(
     frequency = perpetual_stats_frequency(symbol)
     now = pd.Timestamp(get_current_time())
     if timestamp_from <= now and now.floor("h") < timestamp_to:
-        collect_liquidation_snapshot(symbol, assert_lease_owned=assert_lease_owned)
+        collect_liquidation_parameters(symbol, assert_lease_owned=assert_lease_owned)
     if symbol.exchange == Exchange.HYPERLIQUID:
         current_hour = now.floor("h")
         if timestamp_from <= now and current_hour < timestamp_to:
@@ -238,8 +237,7 @@ def perpetual_stats(
         persistence_frequency=persistence_frequency,
     )
     if timestamp_to <= timestamp_from:
-        if symbol.exchange == Exchange.PHOENIX:
-            repair_liquidation(timestamp_from, requested_timestamp_to)
+        repair_liquidation(timestamp_from, requested_timestamp_to)
         return
 
     fetch_window = PERPETUAL_STATS_FETCH_WINDOW
@@ -260,9 +258,7 @@ def perpetual_stats(
         reverse=True,
     ):
         liquidation_end = (
-            requested_timestamp_to
-            if symbol.exchange == Exchange.PHOENIX and chunk_to == timestamp_to
-            else chunk_to
+            requested_timestamp_to if chunk_to == timestamp_to else chunk_to
         )
         windows = [(chunk_from, chunk_to)]
         if not retry:
@@ -335,5 +331,6 @@ def perpetual_stats(
                     timestamp__lt=chunk_to,
                 ).exists()
             ):
+                repair_liquidation(chunk_from, liquidation_end)
                 return
         repair_liquidation(chunk_from, liquidation_end)

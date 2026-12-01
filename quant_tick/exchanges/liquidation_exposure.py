@@ -21,7 +21,7 @@ already-breached positions are reported separately from newly exposed ones.
 from decimal import Decimal
 
 BANDS = (1, 2, 3, 4, 5)
-VERSION = 3
+VERSION = 4
 
 
 def summarize(positions, observations):

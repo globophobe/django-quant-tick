@@ -1,11 +1,10 @@
 """Recoverable BTC stress using portfolio equity and all-market positions.
 
 Both current collection and historical retries use the native hour-end state,
-matched to the position checkpoint at that boundary. Mid-hour live portfolios
-remain separate reference evidence. Only BTC moves; positive unrealized profit
-discounts and size-dependent margin apply across the portfolio. Resting-order
-reserves and spot collateral cannot be reconstructed here. This is an estimate,
-not a protocol liquidation price.
+matched to the position checkpoint at that boundary. Only BTC moves; positive
+unrealized profit discounts and size-dependent margin apply across the portfolio.
+Resting-order reserves and spot collateral cannot be reconstructed here. This is
+an estimate, not a protocol liquidation price.
 
 Historical cohorts come from validated position replay, never today's holders.
 Prefer risk parameters observed before the hour; otherwise use the earliest
@@ -192,11 +191,11 @@ def historical_account(equity, series, hour, size, markets):
 
 
 def fetch_snapshot(
-    hour, replay, reference, *, read_history=None, assert_lease_owned=None
+    hour, replay, parameters, *, read_history=None, assert_lease_owned=None
 ):
     read_history = read_history or account_history
-    parameters_time = pd.Timestamp(reference["summary"]["reference_timestamp"])
-    markets = {row["symbol"]: row for row in reference["markets"].values()}
+    parameters_time = pd.Timestamp(parameters["timestamp"])
+    markets = parameters["markets"]
     scale = Decimal(10) ** -replay["base_lot_decimals"]
     sizes = {key: Decimal(value) * scale for key, value in replay["positions"].items()}
     day = (hour - pd.Timedelta(seconds=1)).floor("D")
@@ -240,7 +239,7 @@ def fetch_snapshot(
             "available_at": max(available, default=get_current_time()),
             "parameters_timestamp": parameters_time,
             "markets": markets,
-            "quote_decimals": reference["quote_decimals"],
+            "quote_decimals": parameters["quote_decimals"],
             "sizes": sizes,
             "accounts": accounts,
             "native_history": raw,

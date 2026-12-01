@@ -904,6 +904,9 @@ class PhoenixReversePositionsTest(SimpleTestCase):
 )
 class PhoenixHistoryCollectionTest(TestCase):
     def setUp(self):
+        self.enterContext(
+            patch("quant_tick.exchanges.liquidation_snapshots.collect_parameters")
+        )
         self.symbol = Symbol.objects.create(
             exchange=Exchange.PHOENIX,
             api_symbol="BTC",
@@ -1453,7 +1456,7 @@ class PhoenixHistoryCollectionTest(TestCase):
     def test_existing_native_rows_receive_reconstruction_without_retry(self):
         unrelated = Checkpoint.objects.create(
             symbol=self.symbol,
-            checkpoint_type=CheckpointType.LIQUIDATION_ESTIMATE,
+            checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
             timestamp=self.end,
             json_data={"cursor": "unchanged"},
         )
