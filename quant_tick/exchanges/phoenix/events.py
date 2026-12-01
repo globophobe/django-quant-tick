@@ -68,6 +68,15 @@ LAYOUTS = {
 }
 
 
+def encode58(value):
+    number = int.from_bytes(value, "big")
+    digits = ""
+    while number:
+        number, digit = divmod(number, 58)
+        digits = ALPHABET[digit] + digits
+    return "1" * (len(value) - len(value.lstrip(b"\0"))) + digits
+
+
 def decode58(value):
     number = 0
     for char in value:

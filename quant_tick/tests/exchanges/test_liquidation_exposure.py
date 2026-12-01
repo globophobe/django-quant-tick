@@ -20,6 +20,8 @@ from quant_tick.exchanges.liquidation_exposure import VERSION, summarize
 from quant_tick.exchanges.perpetual_stats import perpetual_stats
 from quant_tick.exchanges.phoenix import accounts
 from quant_tick.exchanges.phoenix import liquidation as phoenix
+from quant_tick.exchanges.phoenix import liquidation_history as phoenix_archive
+from quant_tick.exchanges.quicknode import liquidation as archive
 from quant_tick.exchanges.quicknode import portfolios
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
@@ -73,7 +75,11 @@ class LiquidationMathTest(SimpleTestCase):
                     "buffers": list(map(Decimal, values)),
                 }
                 for key, values in enumerate(
-                    ((10, 1, -1, -2), (10, -1, -2, -3), (0, -1, -2, -3))
+                    (
+                        (10, 1, 0, -1, -2, -3),
+                        (10, -1, -2, -3, -4, -5),
+                        (0, -1, -2, -3, -4, -5),
+                    )
                 )
             }
             rows[3] = {
@@ -134,8 +140,8 @@ class HyperliquidLiquidationTest(SimpleTestCase):
 
     def test_cross_isolated_and_both_shock_directions(self):
         for sign, expected in (
-            (1, (30, "20.5", "1.5", "-17.5")),
-            (-1, (30, "19.5", "-1.5", "-22.5")),
+            (1, (30, "20.5", "11", "1.5", "-8", "-17.5")),
+            (-1, (30, "19.5", "9", "-1.5", "-12", "-22.5")),
         ):
             for margin_mode in ("cross", "isolated"):
                 state = portfolio(sign)
@@ -174,7 +180,8 @@ class HyperliquidLiquidationTest(SimpleTestCase):
         dexes = [None, {"name": "xyz"}, {"name": "other"}]
         result = hyperliquid.observe(state, metas, dexes, self.received)
         self.assertEqual(
-            result["buffers"], list(map(Decimal, (10, "0.5", "-18.5", "-37.5")))
+            result["buffers"],
+            list(map(Decimal, (10, "0.5", "-9", "-18.5", "-28", "-37.5"))),
         )
         del state["clearinghouseState"]["xyz"]
         self.assertEqual(
@@ -404,6 +411,21 @@ class PhoenixLiquidationTest(SimpleTestCase):
             result["quote_decimals"],
         )
         self.assertEqual(check, next(iter(result["observations"].values())))
+        estimate = phoenix_archive.from_snapshot(result)
+        for key, observation in estimate["observations"].items():
+            original = result["observations"][key]
+            if "unknown" in original:
+                self.assertEqual(observation["unknown"], original["unknown"])
+            else:
+                # Removing order reserves cannot reduce maintenance headroom.
+                self.assertTrue(
+                    all(
+                        a >= b
+                        for a, b in zip(
+                            observation["buffers"], original["buffers"], strict=True
+                        )
+                    )
+                )
 
     def test_full_portfolio_buffers_match_official_sdk_for_captured_accounts(self):
         raw = fixture("phoenix/accounts.json.gz")["result"]
@@ -422,7 +444,7 @@ class PhoenixLiquidationTest(SimpleTestCase):
             if key.hex() in expected:
                 self.assertNotIn("unknown", result)
                 self.assertEqual(
-                    [v * 10**quote_decimals for v in result["buffers"]],
+                    [result["buffers"][b] * 10**quote_decimals for b in (0, 1, 3, 5)],
                     expected[key.hex()],
                 )
                 matched += 1
@@ -591,10 +613,10 @@ class LiquidationPersistenceTest(TestCase):
                 "get_current_time",
                 return_value=self.hour + pd.Timedelta(minutes=10),
             ),
-            patch.object(snapshots, "hyperliquid_snapshot") as fetch,
+            patch.object(snapshots, "collect_history") as fetch,
         ):
             snapshots.collect(self.symbol)
-        fetch.assert_not_called()
+        fetch.assert_called_once()
 
     def test_failed_write_preserves_prior_checkpoint_and_removes_only_new_file(self):
         snapshots.persist(self.symbol, self.state)
@@ -635,6 +657,95 @@ class LiquidationPersistenceTest(TestCase):
         _, files = default_storage.listdir(str(Path(original.file_data.name).parent))
         self.assertEqual(files, [Path(original.file_data.name).name])
 
+    def test_estimate_retry_preserves_reference_and_rolls_back_failed_replacement(self):
+        snapshots.persist(self.symbol, self.state)
+        reference = Checkpoint.objects.get()
+        state = deepcopy(self.state)
+        state["timestamp"] = self.hour
+        state["summary"]["method"] = phoenix_archive.METHOD
+        snapshots.persist(self.symbol, state, estimate=True)
+        estimate = Checkpoint.objects.get(
+            checkpoint_type=CheckpointType.LIQUIDATION_ESTIMATE
+        )
+        self.assertNotEqual(reference.pk, estimate.pk)
+        state["summary"]["long"]["coverage"] = Decimal("0.9")
+        with (
+            patch.object(
+                PerpetualStatsData, "save", side_effect=RuntimeError("write failed")
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            snapshots.persist(self.symbol, state, estimate=True)
+        self.assertTrue(default_storage.exists(estimate.file_data.name))
+        with self.captureOnCommitCallbacks(execute=True):
+            snapshots.persist(self.symbol, state, estimate=True)
+        self.assertFalse(default_storage.exists(estimate.file_data.name))
+        self.assertTrue(default_storage.exists(reference.file_data.name))
+        reference.refresh_from_db()
+        row = PerpetualStatsData.objects.get()
+        self.assertEqual(
+            json.loads(json.dumps(row.json_data["liquidation_exposure"], default=str)),
+            reference.json_data["summary"],
+        )
+        self.assertEqual(
+            row.json_data["liquidation_exposure_estimate"]["long"]["coverage"],
+            Decimal("0.9"),
+        )
+
+    def test_history_retry_is_independent_of_existing_statistics(self):
+        snapshots.persist(self.symbol, self.state)
+        reference = Checkpoint.objects.get()
+        state = deepcopy(self.state)
+        state.update(timestamp=self.hour, available_at=self.hour)
+        state["summary"].update(method=archive.METHOD, version=VERSION)
+        with (
+            patch.object(
+                snapshots,
+                "get_current_time",
+                return_value=self.hour + pd.Timedelta(hours=1),
+            ),
+            patch.object(archive, "anchors", return_value={self.hour: {}}),
+            patch.object(archive, "fetch_snapshot", return_value=state) as fetch,
+        ):
+            for retry, count in ((False, 1), (False, 1), (True, 2)):
+                snapshots.collect_history(
+                    self.symbol,
+                    self.hour,
+                    self.hour + pd.Timedelta(hours=1),
+                    retry=retry,
+                )
+                self.assertEqual(fetch.call_count, count)
+        self.assertTrue(default_storage.exists(reference.file_data.name))
+
+    def test_phoenix_history_uses_replayed_cohort_and_recorded_parameter_evidence(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        self.symbol.save()
+        snapshots.persist(self.symbol, self.state)
+        replay = Checkpoint.objects.create(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=self.hour,
+            json_data={"positions": {"old_account": 1}},
+        )
+        with (
+            patch.object(
+                snapshots,
+                "get_current_time",
+                return_value=self.hour + pd.Timedelta(hours=2),
+            ),
+            patch.object(phoenix_archive, "fetch_snapshot", return_value=None) as fetch,
+        ):
+            snapshots.collect_history(
+                self.symbol, self.hour, self.hour + pd.Timedelta(hours=1), retry=True
+            )
+            self.assertEqual(fetch.call_args.args[1], replay.json_data)
+            replay.timestamp += pd.Timedelta(hours=1)
+            replay.save()
+            snapshots.collect_history(
+                self.symbol, self.hour, self.hour + pd.Timedelta(hours=2), retry=True
+            )
+            self.assertEqual(fetch.call_args.args[1], replay.json_data)
+
     def test_checkpoint_deletion_only_removes_file_after_commit(self):
         snapshots.persist(self.symbol, self.state)
         checkpoint = Checkpoint.objects.get()
@@ -662,10 +773,247 @@ class LiquidationPersistenceTest(TestCase):
                 module + ".price_context", return_value={"price_timestamp": self.hour}
             ),
             patch(module + ".collect_liquidation_snapshot") as collect,
+            patch(module + ".collect_liquidation_history") as history,
         ):
             perpetual_stats(
                 self.symbol, self.hour - pd.Timedelta(hours=1), self.hour, retry=True
             )
             collect.assert_not_called()
+            history.assert_called_once_with(
+                self.symbol,
+                self.hour - pd.Timedelta(hours=1),
+                self.hour,
+                retry=True,
+                assert_lease_owned=None,
+            )
             perpetual_stats(self.symbol, self.hour, self.hour + pd.Timedelta(minutes=5))
             collect.assert_called_once_with(self.symbol, assert_lease_owned=None)
+
+
+class RecoverableLiquidationTest(SimpleTestCase):
+    def test_bounded_archive_fetch_matches_research_fixture_and_rejects_incomplete_inputs(
+        self,
+    ):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        hour = pd.Timestamp(data["hour"])
+        for fault in (None, "missing_spot", "late", "duplicate"):
+            current = deepcopy(data)
+            if fault == "late":
+                current["spot_index"][0]["indexed_at"] = (
+                    hour + pd.Timedelta(seconds=1)
+                ).isoformat()
+            elif fault == "missing_spot":
+                current["spot_index"][0]["rows"] = 0
+            elif fault == "duplicate":
+                current["positions"].append(current["positions"][0])
+            responses = [
+                [current["totals"]],
+                current["cohort"],
+                current["positions"],
+                current["spot_index"],
+                current["spot"],
+                current["marks"],
+            ]
+            with (
+                patch.object(archive, "ACCOUNT_LIMIT", 10),
+                patch.object(
+                    archive,
+                    "risk_metadata",
+                    return_value={
+                        "metas": data["metas"],
+                        "fetched_at": data["metadata_fetched_at"],
+                    },
+                ),
+                patch.object(archive, "query", side_effect=responses) as query,
+            ):
+                if fault == "duplicate":
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        archive.fetch_snapshot(hour, data["anchor"])
+                    continue
+                result = archive.fetch_snapshot(hour, data["anchor"])
+            for call in query.call_args_list:
+                self.assertIn("LIMIT", call.args[0])
+            if fault:
+                self.assertIsNone(result)
+            else:
+                for user, values in data["expected"].items():
+                    self.assertEqual(
+                        result["observations"][user]["buffers"],
+                        list(map(Decimal, values)),
+                    )
+
+    def test_phoenix_native_hourly_fixture_uses_boundary_values_and_raw_lot_units(self):
+        data = fixture("phoenix/liquidation-history.json.gz")
+        _, raw_markets, quote_decimals = phoenix.portfolios(
+            fixture("phoenix/accounts.json.gz")["result"]
+        )
+        markets = {row["symbol"]: row for row in raw_markets.values()}
+        hour = pd.Timestamp("2026-11-17T12:00Z")
+        account = phoenix_archive.historical_account(
+            data["equity"], data["positions"], hour, Decimal("-12.3281"), markets
+        )
+        result = phoenix_archive.observe(account, markets, quote_decimals)
+        self.assertEqual(result["price"], Decimal(64973))
+        self.assertEqual(
+            result["buffers"],
+            list(
+                map(
+                    Decimal,
+                    (
+                        "44277.286555",
+                        "36163.855742",
+                        "28050.424930",
+                        "19936.994117",
+                        "11836.045506",
+                        "3722.614694",
+                    ),
+                )
+            ),
+        )
+        state = {
+            "sizes": {"account": "-12.3281"},
+            "accounts": {"account": account},
+            "markets": markets,
+            "quote_decimals": quote_decimals,
+            "reference_timestamp": hour,
+            "parameters_timestamp": hour + pd.Timedelta(days=14),
+            "available_at": hour + pd.Timedelta(days=14),
+            "input_source": "native_history",
+        }
+        result = phoenix_archive.summarize_state(state)
+        self.assertFalse(result["summary"]["parameters_observed_before_hour"])
+        self.assertFalse(result["summary"]["historical_availability_verified"])
+
+    def test_hyperliquid_balances_isolated_margin_and_both_stress_directions(self):
+        for sign in (1, -1):
+            btc = {
+                "user": "a",
+                "clearinghouse": 0,
+                "coin": "BTC",
+                "size": sign,
+                "margin": 0,
+                "margin_mode": None,
+                "usdc_balance": (80 - sign * 1000) * 10**6,
+            }
+            model = archive.Portfolio(
+                {
+                    "metas": [
+                        {
+                            "collateralToken": 0,
+                            "universe": [{"name": "BTC", "szDecimals": 0}],
+                            "marginTables": [],
+                        }
+                    ],
+                    "marks": [
+                        {"clearinghouse": 0, "coin": "BTC", "mark_px": 1000 * 10**6}
+                    ],
+                    "positions": [btc],
+                    "spot": [{"user": "a", "total": 20 * 10**8}],
+                }
+            )
+            result = model.observe(btc)
+            expected = [
+                Decimal(100)
+                + Decimal(sign) * (Decimal(1000) * (1 - Decimal(sign * b) / 100) - 1000)
+                - Decimal(1000) * (1 - Decimal(sign * b) / 100) / 40
+                for b in range(6)
+            ]
+            self.assertEqual(result["buffers"], expected)
+            btc["margin_mode"] = "isolated"
+            btc["isolated_margin_raw"] = (80 - sign * 1000) * 10**6
+            self.assertEqual(model.observe(btc)["buffers"][0], Decimal(55))
+            model.marks.clear()
+            self.assertIn("unknown", model.observe(btc))
+
+    def test_archive_anchor_waits_for_tables_and_observation_availability(self):
+        hour = pd.Timestamp("2026-11-29T12:00Z")
+        row = {
+            "block_number": 100,
+            "snapshot_time": hour - pd.Timedelta(minutes=5),
+            "indexed_at": hour - pd.Timedelta(minutes=3),
+        }
+        for blocks, indexed, present in (
+            ((101, 101, 101), row["indexed_at"], True),
+            ((101, 100, 101), row["indexed_at"], False),
+            ((101, 101, 101), hour + pd.Timedelta(seconds=1), False),
+        ):
+            with patch.object(
+                archive,
+                "query",
+                side_effect=[
+                    [{**row, "indexed_at": indexed}],
+                    *[[{"block_number": b}] for b in blocks],
+                ],
+            ):
+                self.assertEqual(
+                    bool(archive.anchors(hour, hour + pd.Timedelta(hours=1))), present
+                )
+
+    def test_phoenix_live_and_history_share_math_and_missing_inputs_stay_unknown(self):
+        markets = {
+            "BTC": {
+                "tick_size": 1,
+                "decimals": 0,
+                "tiers": [(1000, 20, 0)] * 4,
+                "upnl_factor": 10000,
+                "maintenance_factor": 5000,
+            }
+        }
+        hour = pd.Timestamp("2026-11-29T12:00Z")
+        clock = {
+            "timestamp": int(hour.timestamp()),
+            "startTime": int(hour.timestamp()) - 3600,
+            "endTime": int(hour.timestamp()) - 1,
+        }
+        for sign in (1, -1):
+            native = [
+                {
+                    "symbol": "BTC",
+                    "tickSize": 1,
+                    "baseDecimals": 0,
+                    "points": [
+                        {
+                            **clock,
+                            "baseLots": sign,
+                            "virtualQuoteLots": -sign * 1000,
+                            "markPrice": 1000,
+                        }
+                    ],
+                }
+            ]
+            values = [{**clock, "value": 60, "spotCollaterals": None}]
+            historical = phoenix_archive.historical_account(
+                values, native, hour, Decimal(sign), markets
+            )
+            live = {
+                "equity": Decimal(60),
+                "positions": {
+                    "BTC": {"size": sign, "quote": -sign * 1000, "ticks": 1000}
+                },
+            }
+            self.assertEqual(historical, live)
+            buffers = phoenix_archive.observe(live, markets, 0)["buffers"]
+            self.assertEqual(
+                buffers, phoenix_archive.observe(historical, markets, 0)["buffers"]
+            )
+            self.assertGreater(buffers[0], 0)
+            self.assertLess(buffers[-1], 0)
+            self.assertIn(
+                "unknown",
+                phoenix_archive.historical_account(
+                    values, native, hour, Decimal(2 * sign), markets
+                ),
+            )
+            self.assertIn(
+                "unknown",
+                phoenix_archive.historical_account(
+                    [], native, hour, Decimal(sign), markets
+                ),
+            )
+            values[0]["spotCollaterals"] = [{"asset": "BTC"}]
+            self.assertEqual(
+                phoenix_archive.historical_account(
+                    values, native, hour, Decimal(sign), markets
+                )["unknown"],
+                "unsupported_spot_collateral",
+            )

@@ -28,6 +28,7 @@ from .bybit.funding import bybit_market_history
 from .hyperliquid.api import normalize_coin
 from .hyperliquid.prices import price_context
 from .liquidation_snapshots import collect as collect_liquidation_snapshot
+from .liquidation_snapshots import collect_history as collect_liquidation_history
 from .phoenix.constants import MARKET_HISTORY_INTERVAL as PHOENIX_INTERVAL
 from .phoenix.history import PhoenixPositionHistory
 from .phoenix.market_history import phoenix_market_history
@@ -164,8 +165,9 @@ def perpetual_stats(
     scan the requested range unless the adapter explicitly reports exhaustion.
     Hyperliquid requests reaching the current hour also stage its live price
     context; the row remains partial until that hour's positioning is complete.
-    Current BTC requests also capture liquidation exposure once per availability
-    hour. Its portfolio inputs cannot be reconstructed by retrying older rows.
+    Liquidation estimates are repaired independently of completed flow rows.
+    Rich live snapshots remain separate comparison evidence. Phoenix estimates
+    require its position replay to commit the hourly cohort first.
     """
     if symbol.exchange == Exchange.HYPERLIQUID and not quicknode_available():
         return
@@ -299,6 +301,13 @@ def perpetual_stats(
             else:
                 write_statistics()
             if history_exhausted is True:
+                collect_liquidation_history(
+                    symbol,
+                    chunk_from,
+                    chunk_to,
+                    retry=retry,
+                    assert_lease_owned=assert_lease_owned,
+                )
                 return
             if (
                 not retry
@@ -311,3 +320,10 @@ def perpetual_stats(
                 ).exists()
             ):
                 return
+        collect_liquidation_history(
+            symbol,
+            chunk_from,
+            chunk_to,
+            retry=retry,
+            assert_lease_owned=assert_lease_owned,
+        )

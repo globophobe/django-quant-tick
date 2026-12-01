@@ -53,6 +53,7 @@ class CheckpointType(models.TextChoices):
     PHOENIX_POSITIONS = "phoenix_positions", "Phoenix positions"
     PHOENIX_SNAPSHOT = "phoenix_snapshot", "Phoenix snapshot"
     LIQUIDATION_EXPOSURE = "liquidation_exposure", "Liquidation exposure"
+    LIQUIDATION_ESTIMATE = "liquidation_estimate", "Liquidation estimate"
 
 
 class SampleType(models.TextChoices):

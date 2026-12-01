@@ -220,6 +220,7 @@ def fetch_snapshot():
     received = get_current_time()
     summary = {
         **summarize(census, observations),
+        "method": "portfolio_snapshot",
         "reference_timestamp": block_time,
         "reference_slot": snapshot["slot"],
         "observed_from": block_time,

@@ -1,25 +1,27 @@
-"""Forward observations of exposure under a static target-mark stress.
+"""Observed or reconstructed exposure under a static target-mark stress.
 
-Only the target perpetual mark moves, by 1%, 3% or 5%; other marks, positions,
-orders and collateral quantities are fixed. The initial adapters support quote
-collateral, not portfolios borrowing against volatile spot assets. Unsupported
-or incomplete portfolios remain unknown. Exposure is the position at risk, not
-predicted market-order volume or a simulation of successive liquidations.
+Only the target perpetual mark moves, by cumulative 1%, 2%, 3%, 4% and 5%; other
+marks, positions, orders and collateral quantities are fixed. Adapters identify
+their collateral assumptions and coverage basis. Incomplete inputs remain
+unknown. Exposure is the position at risk, not predicted market-order volume
+or a simulation of successive liquidations.
 
 Position quantities and stress buffers must describe the same observation.
-Coverage measures the supported fraction of observed position size. It is
+Coverage measures the computable fraction under the adapter's assumptions. It is
 market-wide only when the adapter observes the entire market atomically;
 otherwise selection coverage and missing observations are reported separately.
-Summaries are published in their availability hour, never backdated to the
-account-selection index or historical trade row.
+Live portfolio summaries use their availability hour. Reconstructed estimates
+retain observation and retrieval times separately, including indexing times
+where supplied. Missing historical availability is never inferred from a bar's
+timestamp.
 Sizes are BTC and values are current USDC notional. The bands are cumulative;
 already-breached positions are reported separately from newly exposed ones.
 """
 
 from decimal import Decimal
 
-BANDS = (1, 3, 5)
-VERSION = 2
+BANDS = (1, 2, 3, 4, 5)
+VERSION = 3
 
 
 def summarize(positions, observations):
