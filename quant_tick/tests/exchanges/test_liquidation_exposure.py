@@ -31,6 +31,53 @@ def fixture(name):
     return json.loads(gzip.decompress(path.read_bytes()))
 
 
+def phoenix_history_inputs(hour):
+    user = "01" * 32
+    market = {
+        "symbol": "BTC",
+        "tick_size": 1,
+        "decimals": 0,
+        "tiers": [(1000, 20, 0)] * 4,
+        "upnl_factor": 10000,
+        "maintenance_factor": 5000,
+        "mark_ticks": 1000,
+        "funding": 0,
+    }
+    reference = {
+        "version": VERSION,
+        "available_at": hour + pd.Timedelta(minutes=20),
+        "summary": {"reference_timestamp": hour + pd.Timedelta(minutes=20)},
+        "markets": {0: market},
+        "target": 0,
+        "quote_decimals": 0,
+        "portfolios": {
+            user: {
+                "collateral": 10,
+                "positions": {0: (struct.pack("<qqq", 1, -1000, 0) + bytes(40)).hex()},
+            }
+        },
+        "observations": {user: {}},
+    }
+    replay = {"positions": {user: 1}, "base_lot_decimals": 0}
+    clock = {
+        "timestamp": int(hour.timestamp()),
+        "startTime": int(hour.timestamp()) - 3600,
+        "endTime": int(hour.timestamp()) - 1,
+    }
+    equity = [{**clock, "value": 60, "spotCollaterals": None}]
+    positions = [
+        {
+            "symbol": "BTC",
+            "tickSize": 1,
+            "baseDecimals": 0,
+            "points": [
+                {**clock, "baseLots": 1, "virtualQuoteLots": -1000, "markPrice": 1000}
+            ],
+        }
+    ]
+    return reference, replay, equity, positions
+
+
 def portfolio(size, equity=80, required=None, mode="disabled"):
     size = Decimal(size)
     price = Decimal(1000)
@@ -411,21 +458,6 @@ class PhoenixLiquidationTest(SimpleTestCase):
             result["quote_decimals"],
         )
         self.assertEqual(check, next(iter(result["observations"].values())))
-        estimate = phoenix_archive.from_snapshot(result)
-        for key, observation in estimate["observations"].items():
-            original = result["observations"][key]
-            if "unknown" in original:
-                self.assertEqual(observation["unknown"], original["unknown"])
-            else:
-                # Removing order reserves cannot reduce maintenance headroom.
-                self.assertTrue(
-                    all(
-                        a >= b
-                        for a, b in zip(
-                            observation["buffers"], original["buffers"], strict=True
-                        )
-                    )
-                )
 
     def test_full_portfolio_buffers_match_official_sdk_for_captured_accounts(self):
         raw = fixture("phoenix/accounts.json.gz")["result"]
@@ -704,7 +736,7 @@ class LiquidationPersistenceTest(TestCase):
                 "get_current_time",
                 return_value=self.hour + pd.Timedelta(hours=1),
             ),
-            patch.object(archive, "anchors", return_value={self.hour: {}}),
+            patch.object(archive, "anchors", return_value={self.hour: [{}, {}]}),
             patch.object(archive, "fetch_snapshot", return_value=state) as fetch,
         ):
             for retry, count in ((False, 1), (False, 1), (True, 2)):
@@ -745,6 +777,302 @@ class LiquidationPersistenceTest(TestCase):
                 self.symbol, self.hour, self.hour + pd.Timedelta(hours=2), retry=True
             )
             self.assertEqual(fetch.call_args.args[1], replay.json_data)
+
+    def test_phoenix_current_estimate_and_retry_observe_the_same_hour_boundary(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        self.symbol.save()
+        reference, replay, equity, positions = phoenix_history_inputs(self.hour)
+        module = "quant_tick.exchanges.perpetual_stats"
+        now = reference["available_at"]
+        frame = pd.DataFrame(
+            [
+                {
+                    "timestamp": self.hour - pd.Timedelta(hours=1),
+                    "open_interest": Decimal(2),
+                    "open_interest_value": Decimal(2000),
+                }
+            ]
+        )
+
+        def commit(write_statistics):
+            # The boundary cohort becomes available only after position replay.
+            Checkpoint.objects.get_or_create(
+                symbol=self.symbol,
+                checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+                timestamp=self.hour,
+                defaults={"json_data": replay},
+            )
+            write_statistics()
+
+        with (
+            patch(module + ".get_current_time", return_value=now) as clock,
+            patch.object(
+                snapshots, "get_current_time", side_effect=lambda: clock.return_value
+            ),
+            patch.object(
+                phoenix_archive,
+                "get_current_time",
+                side_effect=lambda: clock.return_value,
+            ),
+            patch.object(snapshots, "phoenix_snapshot", return_value=reference),
+            patch.object(
+                phoenix_archive,
+                "get_phoenix_response",
+                side_effect=[equity, positions] * 3,
+            ),
+            patch(module + ".solana_available", return_value=True),
+            patch(module + ".PhoenixPositionHistory") as history,
+            patch(module + ".perpetual_stats_api", return_value=frame),
+        ):
+            history.return_value.commit.side_effect = commit
+            summaries = []
+            for start, end, retry, collected_at in (
+                (self.hour - pd.Timedelta(hours=1), now, False, now),
+                (self.hour, now, True, now),
+                (
+                    self.hour,
+                    self.hour + pd.Timedelta(hours=1),
+                    True,
+                    now + pd.Timedelta(hours=2),
+                ),
+            ):
+                clock.return_value = collected_at
+                perpetual_stats(self.symbol, start, end, retry=retry)
+                row = PerpetualStatsData.objects.get(
+                    symbol=self.symbol, timestamp=self.hour
+                )
+                summary = row.json_data["liquidation_exposure_estimate"]
+                self.assertEqual(
+                    pd.Timestamp(summary["reference_timestamp"]), self.hour
+                )
+                self.assertEqual(summary["long"]["already"]["size"], 0)
+                self.assertEqual(pd.Timestamp(summary["available_at"]), collected_at)
+                summaries.append(
+                    {k: v for k, v in summary.items() if k != "available_at"}
+                )
+            self.assertEqual(summaries[0], summaries[1])
+            self.assertEqual(summaries[1], summaries[2])
+        reference_checkpoint = Checkpoint.objects.get(
+            checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE
+        )
+        self.assertEqual(reference_checkpoint.timestamp, now)
+        self.assertEqual(
+            pd.Timestamp(
+                reference_checkpoint.read_state()["summary"]["reference_timestamp"]
+            ),
+            now,
+        )
+
+    def test_phoenix_missing_history_recovers_on_ordinary_and_explicit_retries(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        self.symbol.save()
+        reference, replay, equity, positions = phoenix_history_inputs(self.hour)
+        snapshots.persist(self.symbol, reference)
+        Checkpoint.objects.create(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=self.hour,
+            json_data=replay,
+        )
+        for retry, initial in (
+            (False, []),
+            (True, []),
+            (False, [{**equity[0], "timestamp": 0}]),
+        ):
+            with (
+                self.subTest(retry=retry),
+                patch.object(
+                    snapshots,
+                    "get_current_time",
+                    return_value=self.hour + pd.Timedelta(hours=1),
+                ),
+                patch.object(
+                    phoenix_archive,
+                    "get_current_time",
+                    return_value=self.hour + pd.Timedelta(hours=1),
+                ),
+                patch.object(
+                    phoenix_archive,
+                    "get_phoenix_response",
+                    side_effect=[initial, positions, equity, positions],
+                ) as request,
+            ):
+                snapshots.collect_history(
+                    self.symbol,
+                    self.hour,
+                    self.hour + pd.Timedelta(hours=1),
+                    retry=True,
+                )
+                row = PerpetualStatsData.objects.get(
+                    symbol=self.symbol, timestamp=self.hour
+                )
+                self.assertEqual(
+                    row.json_data["liquidation_exposure_estimate"]["long"]["coverage"],
+                    0,
+                )
+                self.assertTrue(
+                    row.json_data["liquidation_exposure_estimate"]["retryable"]
+                )
+                snapshots.collect_history(
+                    self.symbol,
+                    self.hour,
+                    self.hour + pd.Timedelta(hours=1),
+                    retry=retry,
+                )
+                row.refresh_from_db()
+                self.assertEqual(
+                    row.json_data["liquidation_exposure_estimate"]["long"]["coverage"],
+                    1,
+                )
+                self.assertFalse(
+                    row.json_data["liquidation_exposure_estimate"]["retryable"]
+                )
+                self.assertEqual(request.call_count, 4)
+                snapshots.collect_history(
+                    self.symbol, self.hour, self.hour + pd.Timedelta(hours=1)
+                )
+                self.assertEqual(request.call_count, 4)
+
+    def test_archive_history_tries_older_usable_anchors(self):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        hour = pd.Timestamp(data["hour"])
+        older = data["anchor"]
+        newer = {
+            **older,
+            "block_number": int(older["block_number"]) + 1,
+            "snapshot_time": hour - pd.Timedelta(minutes=5),
+            "indexed_at": hour - pd.Timedelta(minutes=4),
+        }
+        late = deepcopy(data)
+        for key in ("positions", "spot", "marks", "cohort"):
+            for row in late[key]:
+                row["block_number"] = newer["block_number"]
+                row["snapshot_time"] = newer["snapshot_time"]
+                row["indexed_at"] = newer["indexed_at"]
+        late["spot_index"][0]["indexed_at"] = hour + pd.Timedelta(seconds=1)
+        responses = [
+            [newer, older],
+            *[[{"block_number": newer["block_number"] + 1}]] * 3,
+            *[
+                [item["totals"]] if key == "totals" else item[key]
+                for item in (late, data)
+                for key in (
+                    "totals",
+                    "cohort",
+                    "positions",
+                    "spot_index",
+                    "spot",
+                    "marks",
+                )
+            ],
+        ]
+        with (
+            patch.object(
+                snapshots, "get_current_time", return_value=hour + pd.Timedelta(hours=1)
+            ),
+            patch.object(archive, "ACCOUNT_LIMIT", 10),
+            patch.object(
+                archive,
+                "risk_metadata",
+                return_value={
+                    "metas": data["metas"],
+                    "fetched_at": data["metadata_fetched_at"],
+                },
+            ),
+            patch.object(archive, "query", side_effect=responses) as query,
+        ):
+            snapshots.collect_history(self.symbol, hour, hour + pd.Timedelta(hours=1))
+        estimate = Checkpoint.objects.get(
+            checkpoint_type=CheckpointType.LIQUIDATION_ESTIMATE
+        )
+        self.assertEqual(estimate.read_state()["anchor"], data["anchor"])
+        self.assertEqual(query.call_count, 16)
+
+    def test_phoenix_daily_pages_are_shared_across_chunks_but_refreshed_next_run(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        self.symbol.save()
+        reference, replay, equity, positions = phoenix_history_inputs(self.hour)
+        start, end = (
+            self.hour - pd.Timedelta(hours=1),
+            self.hour + pd.Timedelta(hours=1),
+        )
+        equity.append(
+            {
+                **equity[0],
+                **{
+                    key: equity[0][key] - 3600
+                    for key in ("timestamp", "startTime", "endTime")
+                },
+            }
+        )
+        point = positions[0]["points"][0]
+        positions[0]["points"].append(
+            {
+                **point,
+                **{
+                    key: point[key] - 3600
+                    for key in ("timestamp", "startTime", "endTime")
+                },
+            }
+        )
+        snapshots.persist(self.symbol, reference)
+        for hour in (start, self.hour):
+            Checkpoint.objects.create(
+                symbol=self.symbol,
+                checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+                timestamp=hour,
+                json_data=replay,
+            )
+            PerpetualStatsData.objects.update_or_create(
+                symbol=self.symbol,
+                frequency=60,
+                timestamp=hour,
+                defaults={
+                    "open_interest": 2,
+                    "open_interest_value": 2000,
+                    "json_data": {
+                        "cohort_replay_validated": True,
+                        "trade_position_flow_validated": True,
+                    },
+                },
+            )
+        module = "quant_tick.exchanges.perpetual_stats"
+        now = self.hour + pd.Timedelta(hours=2)
+        with (
+            patch(module + ".get_current_time", return_value=now),
+            patch.object(snapshots, "get_current_time", return_value=now),
+            patch.object(phoenix_archive, "get_current_time", return_value=now),
+            patch(module + ".solana_available", return_value=True),
+            patch(module + ".PhoenixPositionHistory") as history,
+            patch(
+                module + ".perpetual_stats_api", return_value=pd.DataFrame()
+            ) as fetch,
+            patch.object(
+                phoenix_archive,
+                "get_phoenix_response",
+                side_effect=[
+                    equity,
+                    positions,
+                    [{**point, "value": 40} for point in equity],
+                    positions,
+                ],
+            ) as request,
+        ):
+            history.return_value.commit.side_effect = lambda write: write()
+            for retry, calls, exposed in ((False, 2, 0), (True, 4, 1)):
+                perpetual_stats(self.symbol, start, end, retry=retry)
+                self.assertEqual(request.call_count, calls)
+                if not retry:
+                    fetch.assert_not_called()
+                for row in PerpetualStatsData.objects.in_range(
+                    self.symbol, 60, start, end
+                ):
+                    self.assertEqual(
+                        row.json_data["liquidation_exposure_estimate"]["long"]["2"][
+                            "size"
+                        ],
+                        exposed,
+                    )
 
     def test_checkpoint_deletion_only_removes_file_after_commit(self):
         snapshots.persist(self.symbol, self.state)
@@ -932,24 +1260,41 @@ class RecoverableLiquidationTest(SimpleTestCase):
             "snapshot_time": hour - pd.Timedelta(minutes=5),
             "indexed_at": hour - pd.Timedelta(minutes=3),
         }
-        for blocks, indexed, present in (
-            ((101, 101, 101), row["indexed_at"], True),
-            ((101, 100, 101), row["indexed_at"], False),
-            ((101, 101, 101), hour + pd.Timedelta(seconds=1), False),
+        older = {
+            "block_number": 90,
+            "snapshot_time": hour - pd.Timedelta(minutes=20),
+            "indexed_at": hour - pd.Timedelta(minutes=18),
+        }
+        expired = {
+            "block_number": 80,
+            "snapshot_time": hour - pd.Timedelta(minutes=31),
+            "indexed_at": hour - pd.Timedelta(minutes=30),
+        }
+        for blocks, indexed, expected in (
+            ((101, 101, 101), row["indexed_at"], [100, 90]),
+            ((101, 100, 101), row["indexed_at"], [90]),
+            ((101, 101, 101), hour + pd.Timedelta(seconds=1), [90]),
+            ((101, 90, 101), row["indexed_at"], []),
         ):
             with patch.object(
                 archive,
                 "query",
                 side_effect=[
-                    [{**row, "indexed_at": indexed}],
+                    [{**row, "indexed_at": indexed}, older, expired],
                     *[[{"block_number": b}] for b in blocks],
                 ],
             ):
                 self.assertEqual(
-                    bool(archive.anchors(hour, hour + pd.Timedelta(hours=1))), present
+                    [
+                        candidate["block_number"]
+                        for candidate in archive.anchors(
+                            hour, hour + pd.Timedelta(hours=1)
+                        ).get(hour, [])
+                    ],
+                    expected,
                 )
 
-    def test_phoenix_live_and_history_share_math_and_missing_inputs_stay_unknown(self):
+    def test_phoenix_history_requires_complete_matching_portfolio_inputs(self):
         markets = {
             "BTC": {
                 "tick_size": 1,
@@ -985,17 +1330,14 @@ class RecoverableLiquidationTest(SimpleTestCase):
             historical = phoenix_archive.historical_account(
                 values, native, hour, Decimal(sign), markets
             )
-            live = {
+            expected = {
                 "equity": Decimal(60),
                 "positions": {
                     "BTC": {"size": sign, "quote": -sign * 1000, "ticks": 1000}
                 },
             }
-            self.assertEqual(historical, live)
-            buffers = phoenix_archive.observe(live, markets, 0)["buffers"]
-            self.assertEqual(
-                buffers, phoenix_archive.observe(historical, markets, 0)["buffers"]
-            )
+            self.assertEqual(historical, expected)
+            buffers = phoenix_archive.observe(historical, markets, 0)["buffers"]
             self.assertGreater(buffers[0], 0)
             self.assertLess(buffers[-1], 0)
             self.assertIn(

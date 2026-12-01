@@ -2,7 +2,8 @@
 
 Rich live observations remain immutable comparison evidence. Estimates use a
 separate checkpoint type and summary key, so historical retries replace only
-the estimate. Phoenix history requires a validated position checkpoint. Prefer
+the estimate. Phoenix estimates always observe the hourly boundary and require
+a validated position checkpoint, including during current collection. Prefer
 preceding risk parameters; when none exist, explicitly label the earliest
 recorded parameters as a historical assumption. Never use today's holders.
 """
@@ -125,29 +126,11 @@ def collect(symbol, *, assert_lease_owned=None):
                 hour + pd.Timedelta(hours=1),
                 assert_lease_owned=assert_lease_owned,
             )
-        elif not Checkpoint.objects.filter(
-            symbol=symbol,
-            checkpoint_type=CheckpointType.LIQUIDATION_ESTIMATE,
-            timestamp=hour,
-        ).exists():
-            persist(
-                symbol,
-                phoenix_archive.from_snapshot(reference.read_state()),
-                estimate=True,
-                assert_lease_owned=assert_lease_owned,
-            )
         return
     logger.info("%s: liquidation exposure %s", symbol, hour)
     state = adapters[symbol.exchange]()
     if state is not None:
         persist(symbol, state, assert_lease_owned=assert_lease_owned)
-        if symbol.exchange == Exchange.PHOENIX:
-            persist(
-                symbol,
-                phoenix_archive.from_snapshot(state),
-                estimate=True,
-                assert_lease_owned=assert_lease_owned,
-            )
     if symbol.exchange == Exchange.HYPERLIQUID:
         collect_history(
             symbol,
@@ -157,7 +140,9 @@ def collect(symbol, *, assert_lease_owned=None):
         )
 
 
-def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None):
+def collect_history(
+    symbol, start, end, *, retry=False, read_history=None, assert_lease_owned=None
+):
     if symbol.api_symbol != "BTC":
         return
     if symbol.exchange not in (Exchange.HYPERLIQUID, Exchange.PHOENIX):
@@ -169,18 +154,21 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
     )
     pending = set(pd.date_range(start, end, freq="h", inclusive="left"))
     if not retry:
-        pending.difference_update(
-            PerpetualStatsData.objects.in_range(symbol, 60, start, end)
-            .filter(
-                json_data__liquidation_exposure_estimate__version=VERSION,
-            )
-            .values_list("timestamp", flat=True)
+        completed = PerpetualStatsData.objects.in_range(symbol, 60, start, end).filter(
+            json_data__liquidation_exposure_estimate__version=VERSION,
         )
+        if symbol.exchange == Exchange.PHOENIX:
+            completed = completed.filter(
+                json_data__liquidation_exposure_estimate__input_source="native_history",
+                json_data__liquidation_exposure_estimate__retryable=False,
+            )
+        pending.difference_update(completed.values_list("timestamp", flat=True))
     if not pending:
         return
     if symbol.exchange == Exchange.HYPERLIQUID:
         candidates = archive.anchors(min(pending), max(pending) + pd.Timedelta(hours=1))
     else:
+        read_history = read_history or phoenix_archive.history_reader()
         candidates = dict(
             Checkpoint.objects.filter(
                 symbol=symbol,
@@ -195,7 +183,13 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
             assert_lease_owned()
         logger.info("%s: liquidation exposure %s", symbol, hour)
         if symbol.exchange == Exchange.HYPERLIQUID:
-            state = archive.fetch_snapshot(hour, candidates[hour])
+            state = None
+            for anchor in candidates[hour]:
+                if assert_lease_owned:
+                    assert_lease_owned()
+                state = archive.fetch_snapshot(hour, anchor)
+                if state is not None:
+                    break
         else:
             # Position checkpoints can be converted concurrently; read under the
             # same row lock as their writer. Reference inputs are immutable.
@@ -228,6 +222,7 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
                 hour,
                 replay,
                 reference.read_state(),
+                read_history=read_history,
                 assert_lease_owned=assert_lease_owned,
             )
         if state is not None:

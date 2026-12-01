@@ -48,10 +48,11 @@ def risk_metadata(day):
 
 
 def anchors(start, end):
-    """Choose the latest fresh state before each hourly observation boundary.
+    """List fresh candidate states newest first for each observation boundary.
 
-    Wait for every table to advance beyond the selected block before reading
-    its rows. A missing/lagging table leaves the hour eligible for later repair.
+    Wait for every table to advance beyond each block before reading its rows.
+    Portfolio and spot availability are checked when fetching each candidate;
+    the collector tries older candidates when the newer inputs were late.
     """
     rows = query(
         "SELECT block_number,snapshot_time,indexed_at "
@@ -81,8 +82,7 @@ def anchors(start, end):
                 and pd.Timedelta(0) <= hour - moment <= MAX_AGE
                 and moment <= timestamp(row["indexed_at"]) <= hour
             ):
-                result[hour] = row
-                break
+                result.setdefault(hour, []).append(row)
     return result
 
 

@@ -31,6 +31,7 @@ from .liquidation_snapshots import collect as collect_liquidation_snapshot
 from .liquidation_snapshots import collect_history as collect_liquidation_history
 from .phoenix.constants import MARKET_HISTORY_INTERVAL as PHOENIX_INTERVAL
 from .phoenix.history import PhoenixPositionHistory
+from .phoenix.liquidation_history import history_reader
 from .phoenix.market_history import phoenix_market_history
 from .quicknode.api import available as quicknode_available
 from .quicknode.market_history import quicknode_market_history
@@ -167,7 +168,9 @@ def perpetual_stats(
     context; the row remains partial until that hour's positioning is complete.
     Liquidation estimates are repaired independently of completed flow rows.
     Rich live snapshots remain separate comparison evidence. Phoenix estimates
-    require its position replay to commit the hourly cohort first.
+    require its position replay to commit the hourly cohort first, including
+    the current hour's boundary. Native daily pages are shared only within this
+    run so later collection and explicit retries can recover lagging history.
     """
     if symbol.exchange == Exchange.HYPERLIQUID and not quicknode_available():
         return
@@ -176,6 +179,18 @@ def perpetual_stats(
         return
     timestamp_from, timestamp_to = timestamp_range
     requested_timestamp_to = timestamp_to
+    history_options = (
+        {"read_history": history_reader()}
+        if symbol.exchange == Exchange.PHOENIX
+        else {}
+    )
+    repair_liquidation = partial(
+        collect_liquidation_history,
+        symbol,
+        retry=retry,
+        assert_lease_owned=assert_lease_owned,
+        **history_options,
+    )
     frequency = perpetual_stats_frequency(symbol)
     now = pd.Timestamp(get_current_time())
     if timestamp_from <= now and now.floor("h") < timestamp_to:
@@ -223,6 +238,8 @@ def perpetual_stats(
         persistence_frequency=persistence_frequency,
     )
     if timestamp_to <= timestamp_from:
+        if symbol.exchange == Exchange.PHOENIX:
+            repair_liquidation(timestamp_from, requested_timestamp_to)
         return
 
     fetch_window = PERPETUAL_STATS_FETCH_WINDOW
@@ -242,6 +259,11 @@ def perpetual_stats(
         value=fetch_window,
         reverse=True,
     ):
+        liquidation_end = (
+            requested_timestamp_to
+            if symbol.exchange == Exchange.PHOENIX and chunk_to == timestamp_to
+            else chunk_to
+        )
         windows = [(chunk_from, chunk_to)]
         if not retry:
             queryset = PerpetualStatsData.objects.in_range(
@@ -301,13 +323,7 @@ def perpetual_stats(
             else:
                 write_statistics()
             if history_exhausted is True:
-                collect_liquidation_history(
-                    symbol,
-                    chunk_from,
-                    chunk_to,
-                    retry=retry,
-                    assert_lease_owned=assert_lease_owned,
-                )
+                repair_liquidation(chunk_from, liquidation_end)
                 return
             if (
                 not retry
@@ -320,10 +336,4 @@ def perpetual_stats(
                 ).exists()
             ):
                 return
-        collect_liquidation_history(
-            symbol,
-            chunk_from,
-            chunk_to,
-            retry=retry,
-            assert_lease_owned=assert_lease_owned,
-        )
+        repair_liquidation(chunk_from, liquidation_end)

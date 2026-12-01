@@ -1,9 +1,11 @@
 """Recoverable BTC stress using portfolio equity and all-market positions.
 
-The same calculation consumes an atomic live snapshot or native hourly history.
-Only BTC moves; positive unrealized profit discounts and size-dependent margin
-apply across the portfolio. Resting-order reserves and spot collateral cannot
-be reconstructed here. This is an estimate, not a protocol liquidation price.
+Both current collection and historical retries use the native hour-end state,
+matched to the position checkpoint at that boundary. Mid-hour live portfolios
+remain separate reference evidence. Only BTC moves; positive unrealized profit
+discounts and size-dependent margin apply across the portfolio. Resting-order
+reserves and spot collateral cannot be reconstructed here. This is an estimate,
+not a protocol liquidation price.
 
 Historical cohorts come from validated position replay, never today's holders.
 Prefer risk parameters observed before the hour; otherwise use the earliest
@@ -23,7 +25,6 @@ from quant_tick.lib import get_current_time
 
 from ..liquidation_exposure import BANDS, VERSION, summarize
 from ..quicknode.api import number
-from .accounts import unpack
 from .api import get_phoenix_response, to_millis
 from .events import encode58
 from .liquidation import ceil_div, margin
@@ -74,6 +75,7 @@ def observe(account, markets, quote_decimals):
 
 
 def summarize_state(state):
+    """Retry missing inputs; unsupported collateral/units stay explicitly unknown."""
     sizes = {key: number(value) for key, value in state["sizes"].items()}
     observations = {
         key: {
@@ -96,67 +98,25 @@ def summarize_state(state):
         "coverage_basis": "computable_observed_positions",
         "order_reserves_included": False,
         "historical_availability_verified": False,
-        "collateral_composition_verified": state["input_source"] == "program_accounts",
+        "collateral_composition_verified": False,
         "input_source": state["input_source"],
+        "retryable": any(
+            row.get("unknown")
+            and row["unknown"]
+            not in {"unsupported_spot_collateral", "changed_market_units"}
+            for row in observations.values()
+        ),
     }
     state["observations"] = observations
     return state
 
 
-def from_snapshot(reference):
-    """Reduce already-fetched live portfolios to the inputs history can provide."""
-    markets = {int(key): value for key, value in reference["markets"].items()}
-    target = reference["target"]
-    accounts, sizes = {}, {}
-    for user, portfolio in reference["portfolios"].items():
-        positions = {
-            int(key): bytes.fromhex(raw) for key, raw in portfolio["positions"].items()
-        }
-        sizes[user] = (
-            Decimal(unpack("q", positions[target], 0)[0])
-            * Decimal(10) ** -markets[target]["decimals"]
-        )
-        original = reference["observations"][user]
-        if original.get("unknown"):
-            accounts[user] = {"unknown": original["unknown"]}
-            continue
-        equity = portfolio["collateral"]
-        rows = {}
-        for asset, raw in positions.items():
-            if not any(raw) or asset == 0xFFFF0001:
-                continue
-            params = markets[asset]
-            size, quote, funding = unpack("qqq", raw, 0)
-            ticks = params["mark_ticks"]
-            equity += (
-                size * ticks * params["tick_size"]
-                + quote
-                - (params["funding"] - funding) * size
-            )
-            rows[params["symbol"]] = {"size": size, "quote": quote, "ticks": ticks}
-        accounts[user] = {
-            "equity": Decimal(equity) * Decimal(10) ** -reference["quote_decimals"],
-            "positions": rows,
-        }
-    return summarize_state(
-        {
-            "version": VERSION,
-            "timestamp": pd.Timestamp(reference["available_at"]).floor("h"),
-            "reference_timestamp": reference["summary"]["reference_timestamp"],
-            "available_at": reference["available_at"],
-            "parameters_timestamp": reference["summary"]["reference_timestamp"],
-            "markets": {row["symbol"]: row for row in markets.values()},
-            "quote_decimals": reference["quote_decimals"],
-            "sizes": sizes,
-            "accounts": accounts,
-            "input_source": "program_accounts",
-        }
-    )
+def history_reader():
+    """Share daily pages within one collection run; subsequent runs read fresh."""
+    return lru_cache(maxsize=2048)(account_history)
 
 
-@lru_cache(maxsize=2048)
 def account_history(user, day, end):
-    """Reuse bounded daily pages while the collector moves backward hour by hour."""
     params = {
         "resolution": "1h",
         "startTime": to_millis(day),
@@ -231,7 +191,10 @@ def historical_account(equity, series, hour, size, markets):
         return {"unknown": str(exc)}
 
 
-def fetch_snapshot(hour, replay, reference, *, assert_lease_owned=None):
+def fetch_snapshot(
+    hour, replay, reference, *, read_history=None, assert_lease_owned=None
+):
+    read_history = read_history or account_history
     parameters_time = pd.Timestamp(reference["summary"]["reference_timestamp"])
     markets = {row["symbol"]: row for row in reference["markets"].values()}
     scale = Decimal(10) ** -replay["base_lot_decimals"]
@@ -249,9 +212,7 @@ def fetch_snapshot(hour, replay, reference, *, assert_lease_owned=None):
                 index,
                 len(sizes),
             )
-        equity, series, received = account_history(
-            encode58(bytes.fromhex(user)), day, end
-        )
+        equity, series, received = read_history(encode58(bytes.fromhex(user)), day, end)
         accounts[user] = historical_account(equity, series, hour, size, markets)
         # Retain the actual evidence, including missing/unsupported observations.
         raw[user] = {
