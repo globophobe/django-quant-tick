@@ -697,7 +697,7 @@ class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
         self.assertEqual(stored["price_block"], mark["price_block"])
         self.assertIsNone(stored["oracle_price"])
 
-    def test_older_live_context_cannot_replace_a_newer_observation(self):
+    def test_latest_live_context_replaces_all_price_fields_together(self):
         fresh = {
             "timestamp": START,
             "mark_price": Decimal(62001),
@@ -713,17 +713,21 @@ class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
             "mid_price": Decimal(61002),
             "price_timestamp": START + pd.Timedelta(minutes=40),
         }
-        for observation in (fresh, older):
-            PerpetualStatsData.write(
-                self.symbol, 60, START, END, pd.DataFrame([observation])
-            )
-        stored = PerpetualStatsData.objects.get(timestamp=START).to_row()
-        self.assertEqual(stored["mark_price"], fresh["mark_price"])
-        self.assertEqual(stored["oracle_price"], fresh["oracle_price"])
-        self.assertIsNone(stored["mid_price"])
-        self.assertEqual(
-            pd.Timestamp(stored["price_timestamp"]), fresh["price_timestamp"]
-        )
+        for observations in ((fresh, older), (older, fresh)):
+            with self.subTest(newer_first=observations[0] is fresh):
+                PerpetualStatsData.objects.filter(symbol=self.symbol).delete()
+                for observation in observations:
+                    PerpetualStatsData.write(
+                        self.symbol, 60, START, END, pd.DataFrame([observation])
+                    )
+                stored = PerpetualStatsData.objects.get(timestamp=START).to_row()
+                self.assertEqual(stored["mark_price"], fresh["mark_price"])
+                self.assertEqual(stored["oracle_price"], fresh["oracle_price"])
+                self.assertIsNone(stored["mid_price"])
+                self.assertIsNone(stored["price_block"])
+                self.assertEqual(
+                    pd.Timestamp(stored["price_timestamp"]), fresh["price_timestamp"]
+                )
 
     def test_older_data_is_preserved_and_new_metadata_survives_export(self):
         row = collect()[0]
