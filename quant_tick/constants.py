@@ -49,6 +49,13 @@ class TaskType(models.TextChoices):
     COMPACT = "compact", "Compact"
 
 
+class CheckpointType(models.TextChoices):
+    PHOENIX_POSITIONS = "phoenix_positions", "Phoenix positions"
+    PHOENIX_SNAPSHOT = "phoenix_snapshot", "Phoenix snapshot"
+    LIQUIDATION_EXPOSURE = "liquidation_exposure", "Liquidation exposure"
+    PHOENIX_RISK_PARAMETERS = "phoenix_risk_parameters", "Phoenix risk parameters"
+
+
 class SampleType(models.TextChoices):
     """Sampling inputs for non-time-based candles."""
 
