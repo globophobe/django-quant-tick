@@ -466,31 +466,57 @@ class LiquidationPersistenceTest(TestCase):
                 perpetual_stats(self.symbol, hour, hour + pd.Timedelta(hours=2))
                 self.assertEqual(query.call_count, 10)
                 statistics.assert_not_called()
-            previous = Checkpoint.objects.get(symbol=self.symbol, timestamp=hour)
-            query.reset_mock(side_effect=True)
-            query.side_effect = responses
             statistics.return_value = pd.DataFrame(
                 [{"timestamp": hour, "open_interest": Decimal(10)}]
             )
             end = hour + pd.Timedelta(hours=1)
-            with self.captureOnCommitCallbacks(execute=True):
-                call_command(
-                    "perpetual_stats",
-                    "--code-name",
-                    self.symbol.code_name,
-                    "--date-from",
-                    hour.strftime("%Y-%m-%d"),
-                    "--time-from",
-                    hour.strftime("%H:%M"),
-                    "--date-to",
-                    end.strftime("%Y-%m-%d"),
-                    "--time-to",
-                    end.strftime("%H:%M"),
-                    "--retry",
-                )
-            statistics.assert_called_once_with(self.symbol, hour, end)
-            self.assertEqual(query.call_count, 10)
-            self.assertFalse(default_storage.exists(previous.file_data.name))
+            for missing_margin in (True, False):
+                previous = Checkpoint.objects.get(symbol=self.symbol, timestamp=hour)
+                query.reset_mock(side_effect=True)
+                current = deepcopy(responses)
+                if missing_margin:
+                    for row in (*current[5], *current[6]):
+                        for key in (
+                            "global_asset_idx",
+                            "local_asset_idx",
+                            "margin_mode",
+                            "leverage",
+                            "isolated_margin_raw",
+                        ):
+                            row[key] = None
+                query.side_effect = current
+                statistics.reset_mock()
+                with self.captureOnCommitCallbacks(execute=True):
+                    call_command(
+                        "perpetual_stats",
+                        "--code-name",
+                        self.symbol.code_name,
+                        "--date-from",
+                        hour.strftime("%Y-%m-%d"),
+                        "--time-from",
+                        hour.strftime("%H:%M"),
+                        "--date-to",
+                        end.strftime("%Y-%m-%d"),
+                        "--time-to",
+                        end.strftime("%H:%M"),
+                        "--retry",
+                    )
+                statistics.assert_called_once_with(self.symbol, hour, end)
+                self.assertEqual(query.call_count, 10)
+                self.assertFalse(default_storage.exists(previous.file_data.name))
+                if missing_margin:
+                    saved = Checkpoint.objects.get(timestamp=hour).read_state()
+                    summary = PerpetualStatsData.objects.get(timestamp=hour).json_data[
+                        "liquidation_exposure"
+                    ]
+                    for side in ("long", "short"):
+                        self.assertEqual(summary[side]["coverage"], 0)
+                        self.assertEqual(
+                            json.loads(json.dumps(summary[side], default=str)),
+                            saved["summary"][side],
+                        )
+                        self.assertIsNone(summary[side]["already"]["size"])
+                        self.assertIsNone(summary[side]["1"]["size"])
         self.assertEqual(Checkpoint.objects.count(), 2)
         self.assertEqual(completed.read_state(), original)
         repaired = Checkpoint.objects.get(symbol=self.symbol, timestamp=hour)
@@ -1030,8 +1056,19 @@ class RecoverableLiquidationTest(SimpleTestCase):
             "user",
             "index_before_snapshot",
             "duplicate",
+            "missing_margin_fields",
         ):
             current = deepcopy(data)
+            if fault == "missing_margin_fields":
+                for row in (*current["cohort"], *current["positions"]):
+                    for key in (
+                        "global_asset_idx",
+                        "local_asset_idx",
+                        "margin_mode",
+                        "leverage",
+                        "isolated_margin_raw",
+                    ):
+                        row[key] = None
             # Rows from one block can be timestamped across several seconds.
             for key in ("cohort", "positions", "spot", "marks"):
                 for row in current[key]:
@@ -1105,7 +1142,21 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 self.assertIn("LIMIT", call.args[0])
             if fault in ("unbalanced", "empty_census"):
                 self.assertEqual(query.call_count, 1)
-            if fault not in (None, "staggered", "late"):
+            if fault == "missing_margin_fields":
+                self.assertEqual(query.call_count, 6)
+                for observed in result["observations"].values():
+                    self.assertEqual(observed["unknown"], "missing_margin_mode")
+                    self.assertNotIn("buffers", observed)
+                for side in ("long", "short"):
+                    summary = result["summary"][side]
+                    self.assertEqual(summary["coverage"], 0)
+                    self.assertEqual(
+                        summary["unknown_by_reason"],
+                        {"missing_margin_mode": summary["observed_size"]},
+                    )
+                    for band in ("already", "1", "2", "3", "4", "5"):
+                        self.assertIsNone(summary[band]["size"])
+            elif fault not in (None, "staggered", "late"):
                 self.assertIsNone(result)
             else:
                 if fault == "late":
@@ -1158,6 +1209,8 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 "size": sign,
                 "margin": 0,
                 "margin_mode": None,
+                "global_asset_idx": 0,
+                "local_asset_idx": 0,
                 "usdc_balance": (80 - sign * 1000) * 10**6,
             }
             model = archive.Portfolio(
@@ -1187,6 +1240,19 @@ class RecoverableLiquidationTest(SimpleTestCase):
             btc["margin_mode"] = "isolated"
             btc["isolated_margin_raw"] = (80 - sign * 1000) * 10**6
             self.assertEqual(model.observe(btc)["buffers"][0], Decimal(55))
+            btc["isolated_margin_raw"] = None
+            self.assertEqual(model.observe(btc), {"unknown": "missing_isolated_margin"})
+            btc["margin_mode"] = None
+            for key in ("global_asset_idx", "local_asset_idx"):
+                btc[key] = None
+                self.assertEqual(model.observe(btc), {"unknown": "missing_margin_mode"})
+                btc[key] = 0
+            self.assertEqual(model.observe(btc)["buffers"], expected)
+            other = {**btc, "coin": "ETH", "global_asset_idx": None}
+            model.positions["a"].append(other)
+            self.assertEqual(model.observe(btc), {"unknown": "missing_margin_mode"})
+            other["margin_mode"] = "isolated"
+            self.assertEqual(model.observe(btc)["buffers"], expected)
             model.marks.clear()
             self.assertIn("unknown", model.observe(btc))
 

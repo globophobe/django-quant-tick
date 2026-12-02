@@ -7,9 +7,11 @@ It can understate exposure when collateral is not shared. Cash on unoccupied
 DEXes is unavailable in older snapshots and is omitted consistently.
 
 Only BTC's mark moves. Decode the archived margin-table ID, using the metadata
-table definition rather than today's asset assignment. The observed legacy
-encoding uses null for cross margin and table zero for flat 20x. Missing prices,
-tables or portfolio inputs remain unknown. Save metadata with the raw inputs.
+table definition rather than today's asset assignment; table zero uses flat 20x.
+Null margin mode denotes default cross only in decoded rows with global and
+local asset indices. Older rows omit these fields and isolated collateral, so
+their margin mode is unknown. Missing prices, tables or portfolio inputs remain
+unknown. Save metadata with the raw inputs.
 
 Both live collection and backfill select state observed at or before the hour.
 Later indexing does not change when that state existed. Preserve the latest
@@ -44,6 +46,17 @@ MAX_AGE = pd.Timedelta(minutes=30)
 POSITION_LIMIT = 20000
 MARK_LIMIT = 2000
 logger = logging.getLogger(__name__)
+
+
+def margin_mode(row):
+    mode = row["margin_mode"]
+    if mode is None:
+        if any(row.get(key) is None for key in ("global_asset_idx", "local_asset_idx")):
+            raise ValueError("missing_margin_mode")
+        mode = "cross"
+    if mode not in ("cross", "isolated"):
+        raise ValueError("unknown_margin_mode")
+    return mode
 
 
 @lru_cache(maxsize=1)
@@ -132,13 +145,15 @@ class Portfolio:
         return size, price, tiers
 
     def buffers(self, btc, shared):
+        mode = margin_mode(btc)
         size, price, tiers = self.position(btc)
         target_margin = maintenance(size, price, tiers)
-        mode = btc["margin_mode"] or "cross"
         if mode == "isolated":
+            if btc.get("isolated_margin_raw") is None:
+                raise ValueError("missing_isolated_margin")
             equity = number(btc["isolated_margin_raw"]) / 10**6 + size * price
             required = target_margin
-        elif mode == "cross":
+        else:
             indices = self.usdc_dexes if shared else {0}
             equity = self.spot.get(btc["user"], Decimal(0)) if shared else Decimal(0)
             required, cash = Decimal(0), {}
@@ -153,16 +168,12 @@ class Portfolio:
                 if dex in cash and cash[dex] != balance:
                     raise ValueError("inconsistent_cash_balance")
                 cash[dex] = balance
-                if not row["size"] or row["margin_mode"] == "isolated":
+                if not row["size"] or margin_mode(row) == "isolated":
                     continue
-                if row["margin_mode"] not in (None, "cross"):
-                    raise ValueError("unknown_margin_mode")
                 qty, mark, table = self.position(row)
                 equity += qty * mark
                 required += maintenance(qty, mark, table)
             equity += sum(cash.values(), Decimal(0)) / 10**6
-        else:
-            raise ValueError("unknown_margin_mode")
         direction = 1 if size > 0 else -1
         values = []
         for band in (0, *BANDS):
