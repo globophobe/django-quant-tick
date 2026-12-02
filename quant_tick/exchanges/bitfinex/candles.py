@@ -143,7 +143,7 @@ def bitfinex_candles(
     resolution: str | int | None = None,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Get candles."""
+    """Resample traded intervals, accounting for omitted zero-trade source bars."""
     requested = resolution if resolution is not None else time_frame
     target_minutes, fetch_time_frame = get_bitfinex_fetch_time_frame(requested)
     data_frame = fetch_bitfinex_candles(
@@ -163,4 +163,5 @@ def bitfinex_candles(
         timestamp_to=timestamp_to,
         resolution_minutes=target_minutes,
         source_resolution_minutes=parse_fixed_resolution_minutes(fetch_time_frame),
+        missing_candles_are_zero=True,
     )

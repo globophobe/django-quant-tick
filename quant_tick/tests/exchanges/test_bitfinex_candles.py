@@ -70,6 +70,28 @@ class BitfinexCandleTest(SimpleTestCase):
         self.assertEqual(candle.close, Decimal(3))
         self.assertEqual(candle.notional, Decimal(20))
 
+        for hour in range(2):
+            quiet_hour = source_candles.iloc[[hour]]
+            with (
+                self.subTest(traded_hour=hour),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.fetch_bitfinex_candles",
+                    return_value=quiet_hour,
+                ),
+            ):
+                result = bitfinex_candles(
+                    "tBTCUSD", timestamp_from, timestamp_to, resolution="2h"
+                )
+                self.assertEqual(list(result.index), [timestamp_from])
+                self.assertEqual(result.iloc[0].to_dict(), quiet_hour.iloc[0].to_dict())
+                unfinished = bitfinex_candles(
+                    "tBTCUSD",
+                    timestamp_from,
+                    timestamp_to - pd.Timedelta(minutes=30),
+                    resolution="2h",
+                )
+                self.assertTrue(unfinished.empty)
+
     def test_candles_api_passes_resolution_to_bitfinex(self):
         symbol = SimpleNamespace(exchange=Exchange.BITFINEX, api_symbol="tBTCUSD")
         timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
