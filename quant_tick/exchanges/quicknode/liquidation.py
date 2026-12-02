@@ -10,8 +10,10 @@ Only BTC's mark moves. Decode the archived margin-table ID, using the metadata
 table definition rather than today's asset assignment; table zero uses flat 20x.
 Null margin mode denotes default cross only in decoded rows with global and
 local asset indices. Older rows omit these fields and isolated collateral, so
-their margin mode is unknown. Missing prices, tables or portfolio inputs remain
-unknown. Save metadata with the raw inputs.
+their margin mode is unknown. Decoded inputs begin at block 1162110000 on
+2026-09-26 19:05:55 UTC, so hourly estimates start at 20:00 UTC. Missing prices,
+tables or portfolio inputs within supported history remain unknown. Save
+metadata with the raw inputs.
 
 Both live collection and backfill select state observed at or before the hour.
 Later indexing does not change when that state existed. Preserve the latest
@@ -42,6 +44,7 @@ TABLES = (
     "hyperliquid_oracle_prices",
 )
 ACCOUNT_LIMIT = 1000
+HISTORY_START = pd.Timestamp("2026-09-26T20:00:00Z")
 MAX_AGE = pd.Timedelta(minutes=30)
 POSITION_LIMIT = 20000
 MARK_LIMIT = 2000
