@@ -734,22 +734,32 @@ class LiquidationPersistenceTest(TestCase):
             indexed_at=hour + pd.Timedelta(seconds=2),
         )
         future["spot_index"][0]["indexed_at"] = hour + pd.Timedelta(seconds=2)
-        responses = [
-            [newer, older],
-            *[[{"block_number": newer["block_number"] + 1}]] * 3,
-            *[
-                [item["totals"]] if key == "totals" else item[key]
-                for item in (future, data)
-                for key in (
-                    "totals",
-                    "cohort",
-                    "positions",
-                    "spot_index",
-                    "spot",
-                    "marks",
-                )
-            ],
+        index = [[newer, older], *[[{"block_number": newer["block_number"] + 1}]] * 3]
+        inputs = [
+            [data["totals"]],
+            data["cohort"],
+            data["positions"],
+            data["spot_index"],
+            data["spot"],
+            data["marks"],
         ]
+        unbalanced = {
+            **data["totals"],
+            "long_size": str(Decimal(data["totals"]["long_size"]) - 1),
+        }
+        empty = {**data["totals"], "long_size": 0, "short_size": 0}
+        rejected = {
+            "future": [
+                [future["totals"]],
+                future["cohort"],
+                future["positions"],
+                future["spot_index"],
+                future["spot"],
+                future["marks"],
+            ],
+            "unbalanced": [[unbalanced]],
+            "empty": [[empty]],
+        }
         with (
             patch.object(
                 snapshots, "get_current_time", return_value=hour + pd.Timedelta(hours=1)
@@ -763,14 +773,36 @@ class LiquidationPersistenceTest(TestCase):
                     "fetched_at": data["metadata_fetched_at"],
                 },
             ),
-            patch.object(archive, "query", side_effect=responses) as query,
+            patch.object(archive, "query") as query,
         ):
-            snapshots.collect_history(self.symbol, hour, hour + pd.Timedelta(hours=1))
-        estimate = Checkpoint.objects.get(
-            checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE
-        )
-        self.assertEqual(estimate.read_state()["anchor"], data["anchor"])
-        self.assertEqual(query.call_count, 16)
+            for reason, bad_inputs in rejected.items():
+                with (
+                    self.subTest(reason=reason),
+                    self.captureOnCommitCallbacks(execute=True),
+                ):
+                    query.reset_mock(side_effect=True)
+                    query.side_effect = [*index, *bad_inputs, *inputs]
+                    snapshots.collect_history(
+                        self.symbol, hour, hour + pd.Timedelta(hours=1), retry=True
+                    )
+                    estimate = Checkpoint.objects.get(
+                        checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE
+                    )
+                    self.assertEqual(estimate.read_state()["anchor"], data["anchor"])
+                    self.assertEqual(query.call_count, 10 + len(bad_inputs))
+            previous = estimate.read_state()
+            row = PerpetualStatsData.objects.get()
+            previous_summary = row.json_data
+            query.reset_mock(side_effect=True)
+            query.side_effect = [*index, [unbalanced], [empty]]
+            snapshots.collect_history(
+                self.symbol, hour, hour + pd.Timedelta(hours=1), retry=True
+            )
+            row.refresh_from_db()
+            self.assertEqual(query.call_count, 6)
+            self.assertEqual(row.json_data, previous_summary)
+            self.assertEqual(Checkpoint.objects.get().pk, estimate.pk)
+            self.assertEqual(estimate.read_state(), previous)
 
     def test_phoenix_prices_are_bulk_reads_and_retry_fetches_fresh_inputs(self):
         self.symbol.exchange = Exchange.PHOENIX
@@ -988,6 +1020,8 @@ class RecoverableLiquidationTest(SimpleTestCase):
         for fault in (
             None,
             "staggered",
+            "unbalanced",
+            "empty_census",
             "missing_spot",
             "late",
             "stale",
@@ -1011,6 +1045,12 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 current["spot_index"][0]["indexed_at"] = (
                     hour + pd.Timedelta(seconds=1)
                 ).isoformat()
+            elif fault == "unbalanced":
+                current["totals"]["long_size"] = str(
+                    Decimal(current["totals"]["long_size"]) - 1
+                )
+            elif fault == "empty_census":
+                current["totals"].update(long_size=0, short_size=0)
             elif fault == "stale":
                 current["marks"][0]["snapshot_time"] = (
                     hour - archive.MAX_AGE - pd.Timedelta(seconds=1)
@@ -1063,6 +1103,8 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 result = archive.fetch_snapshot(hour, data["anchor"])
             for call in query.call_args_list:
                 self.assertIn("LIMIT", call.args[0])
+            if fault in ("unbalanced", "empty_census"):
+                self.assertEqual(query.call_count, 1)
             if fault not in (None, "staggered", "late"):
                 self.assertIsNone(result)
             else:

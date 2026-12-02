@@ -17,6 +17,7 @@ input indexing time as available_at; it is not proof of historical availability
 of the complete estimate, which also uses the saved metadata catalog.
 """
 
+import logging
 import re
 from collections import defaultdict
 from decimal import Decimal
@@ -42,6 +43,7 @@ ACCOUNT_LIMIT = 1000
 MAX_AGE = pd.Timedelta(minutes=30)
 POSITION_LIMIT = 20000
 MARK_LIMIT = 2000
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -194,6 +196,8 @@ def fetch_snapshot(hour, anchor):
 
     QuickNode's snapshot_time can differ across dates within the same block.
     Read the complete block before checking freshness and indexing times.
+    An empty or unbalanced census rejects this candidate, allowing collection
+    to try another fresh block without publishing incomplete positions.
     """
     block = int(anchor["block_number"])
     moment = timestamp(anchor["snapshot_time"])
@@ -206,10 +210,16 @@ def fetch_snapshot(hour, anchor):
     if len(totals) != 1:
         raise ValueError("QuickNode omitted the liquidation position census")
     totals = totals[0]
-    if number(totals["long_size"]) <= 0 or number(totals["long_size"]) != number(
-        totals["short_size"]
-    ):
-        raise ValueError("QuickNode liquidation positions do not balance")
+    long_size, short_size = number(totals["long_size"]), number(totals["short_size"])
+    if long_size <= 0 or long_size != short_size:
+        logger.warning(
+            "QuickNode rejected liquidation snapshot %s: "
+            "empty or unbalanced positions (raw long=%s, short=%s)",
+            block,
+            long_size,
+            short_size,
+        )
+        return None
     cohort = query(
         f"SELECT * FROM {TABLES[0]} FINAL WHERE block_number={block} "
         "AND clearinghouse=0 AND coin='BTC' AND size!=0 "

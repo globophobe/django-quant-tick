@@ -186,6 +186,10 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
                 state = archive.fetch_snapshot(hour, anchor)
                 if state is not None:
                     break
+            if state is None:
+                logger.warning(
+                    "%s: no usable liquidation snapshot for %s", symbol, hour
+                )
         else:
             # Position checkpoints can be converted concurrently; read under the
             # same row lock as their writer. Risk parameters are immutable.
