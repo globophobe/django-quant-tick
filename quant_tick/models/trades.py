@@ -1,6 +1,9 @@
 import datetime
+import logging
 from collections.abc import Callable
+from functools import cached_property, partial
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 from django.db import models, transaction
@@ -26,6 +29,8 @@ from quant_tick.testing import is_test
 
 from .base import AbstractDataStorage, JSONField
 from .symbols import Symbol
+
+logger = logging.getLogger(__name__)
 
 
 def upload_raw_data_to(instance: "TradeData", filename: str) -> str:
@@ -109,7 +114,7 @@ class TradeDataQuerySet(QuerySet):
         timestamp_to: datetime.datetime,
         frequency: Frequency | tuple[Frequency, ...],
     ) -> int:
-        """Delete overlapping rows and their stored files for the range."""
+        """Delete overlapping rows; release their files only after commit."""
         objs = list(self.overlapping(symbol, timestamp_from, timestamp_to, frequency))
         if not objs:
             return 0
@@ -119,7 +124,13 @@ class TradeDataQuerySet(QuerySet):
                 obj.delete()
         for obj in objs:
             for file_data in FileData:
-                getattr(obj, file_data).delete(save=False)
+                field = getattr(obj, file_data)
+                if field.name:
+                    transaction.on_commit(
+                        partial(field.storage.delete, field.name),
+                        using=self.db,
+                        robust=True,
+                    )
         return len(objs)
 
 
@@ -155,17 +166,17 @@ class TradeData(AbstractDataStorage):
     ok = models.BooleanField(_("ok"), null=True, default=False, db_index=True)
     objects = TradeDataQuerySet.as_manager()
 
-    def upload_path(self, directory: str, filename: str) -> str:
-        """Upload path.
+    @cached_property
+    def file_token(self):
+        return uuid4().hex
 
-        Example:
-        trades / coinbase / BTCUSD / blaring-crocodile / raw / 2022-01-01 / 0000-1m.parquet
-        """
+    def upload_path(self, directory: str, filename: str) -> str:
+        """Use distinct names so a failed replacement cannot overwrite old files."""
         path = ["test-trades"] if is_test() else ["trades"]
         path += self.symbol.upload_path + [directory, self.timestamp.date().isoformat()]
         timestamp = self.timestamp.time().strftime("%H%M")
         ext = Path(filename).suffix
-        path.append(f"{timestamp}-{int(self.frequency)}m{ext}")
+        path.append(f"{timestamp}-{int(self.frequency)}m-{self.file_token}{ext}")
         return "/".join(path)
 
     def get_candle_source_data(self) -> str | None:
@@ -336,27 +347,33 @@ class TradeData(AbstractDataStorage):
             filtered_trades=filtered_trades,
         )
 
-        with transaction.atomic():
-            if assert_lease_owned is not None:
-                assert_lease_owned()
-            cls.objects.cleanup(
-                symbol,
-                timestamp_from,
-                timestamp_to,
-                (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-            )
-            obj = TradeData(
-                symbol=symbol,
-                timestamp=timestamp_from,
-                frequency=frequency,
-            )
-            return cls._save_trade_data(
-                obj,
-                filter_by_timestamp(candles, timestamp_from, timestamp_to),
-                raw_trades=raw_trades,
-                aggregated_trades=aggregated_trades,
-                filtered_trades=filtered_trades,
-            )
+        obj = TradeData(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
+        try:
+            with transaction.atomic():
+                if assert_lease_owned is not None:
+                    assert_lease_owned()
+                cls.objects.cleanup(
+                    symbol,
+                    timestamp_from,
+                    timestamp_to,
+                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+                )
+                return cls._save_trade_data(
+                    obj,
+                    filter_by_timestamp(candles, timestamp_from, timestamp_to),
+                    raw_trades=raw_trades,
+                    aggregated_trades=aggregated_trades,
+                    filtered_trades=filtered_trades,
+                )
+        except Exception:
+            for file_data in FileData:
+                field = getattr(obj, file_data)
+                if field.name and field._committed:
+                    try:
+                        field.storage.delete(field.name)
+                    except Exception:
+                        logger.exception("Stored file cleanup failed: %s", field.name)
+            raise
 
     @classmethod
     def _prepare_partition_data(

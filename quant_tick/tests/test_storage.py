@@ -143,9 +143,9 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(data.frequency, Frequency.HOUR)
         self.assertEqual(data.uid, first.uid)
         self.assertEqual(set(data.json_data), {"candle"})
-        self.assertEqual(
+        self.assertRegex(
             Path(data.raw_data.name).name,
-            f"{timestamp_from:%H%M}-{int(Frequency.HOUR)}m.parquet",
+            rf"^{timestamp_from:%H%M}-{int(Frequency.HOUR)}m-[0-9a-f]{{32}}\.parquet$",
         )
         self.assertTrue(data.get_data_frame(FileData.RAW).equals(raw))
         for storage, name in source_files:
@@ -247,13 +247,6 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         source_files = [
             (row.raw_data.storage, row.raw_data.name) for row in source_rows
         ]
-        target = TradeData(
-            symbol=symbol,
-            timestamp=timestamp_from,
-            frequency=Frequency.HOUR,
-        )
-        target_name = target.upload_path("raw", "data.parquet")
-
         original_delete = TradeData.delete
         delete_calls = 0
 
@@ -292,7 +285,14 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
             )
             for storage, name in source_files:
                 self.assertTrue(storage.exists(name))
-            self.assertTrue(source_files[0][0].exists(target_name))
+            storage, source_name = source_files[0]
+            _, names = storage.listdir(str(Path(source_name).parent))
+            unlinked = set(names) - {Path(name).name for _, name in source_files}
+            self.assertEqual(len(unlinked), 1)
+            self.assertRegex(
+                unlinked.pop(),
+                rf"^{timestamp_from:%H%M}-{int(Frequency.HOUR)}m-[0-9a-f]{{32}}\.parquet$",
+            )
         finally:
             shutil.rmtree(Path("test-trades"), ignore_errors=True)
 

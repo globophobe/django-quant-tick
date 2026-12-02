@@ -4,11 +4,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
+from django.db import transaction
 from django.test import TestCase
 
 from quant_tick.constants import Exchange, FileData, Frequency, SymbolType
 from quant_tick.lib import get_min_time
 from quant_tick.models import TradeData
+from quant_tick.storage import clean_unlinked_trade_data_files
 
 from ..base import BaseWriteTradeDataTest
 
@@ -451,20 +453,21 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         symbol = self.get_symbol(save_raw=True)
         raw = self.get_raw(self.timestamp_from)
         for i in range(2):
-            TradeData.write(
-                symbol,
-                self.timestamp_from,
-                self.timestamp_to,
-                pd.DataFrame([]),
-                raw_trades=raw,
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                TradeData.write(
+                    symbol,
+                    self.timestamp_from,
+                    self.timestamp_to,
+                    pd.DataFrame([]),
+                    raw_trades=raw,
+                )
         trade_data = TradeData.objects.all()
         self.assertEqual(trade_data.count(), 1)
         t = trade_data[0]
         filename = Path(t.raw_data.name).name
-        self.assertEqual(
+        self.assertRegex(
             filename,
-            f"{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m.parquet",
+            rf"^{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m-[0-9a-f]{{32}}\.parquet$",
         )
 
         storage = t.raw_data.storage
@@ -480,24 +483,139 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         fname = files[0]
         self.assertEqual(filename, fname)
 
+    def test_failed_replacement_preserves_validated_files_until_commit(self):
+        original_save = TradeData.save
+
+        def fail_after_upload(instance, *args, **kwargs):
+            original_save(instance, *args, **kwargs)
+            raise OSError("replacement failed")
+
+        for failure in ("upload", "database"):
+            with self.subTest(failure=failure):
+                symbol = self.get_symbol(
+                    api_symbol=failure, save_raw=True, save_aggregated=True
+                )
+                raw = self.get_raw_validation_data("original")
+                candles = self.get_exchange_candles("10")
+                original = TradeData.write(
+                    symbol,
+                    self.timestamp_from,
+                    self.timestamp_to,
+                    candles,
+                    raw_trades=raw,
+                )[0]
+                self.assertTrue(original.ok)
+                originals = {
+                    field: getattr(original, field).name
+                    for field in (FileData.RAW, FileData.AGGREGATED)
+                }
+                storage = original.raw_data.storage
+                contents = {}
+                for name in originals.values():
+                    with storage.open(name, "rb") as stream:
+                        contents[name] = stream.read()
+                save = storage.save
+                calls = []
+
+                def upload(
+                    name,
+                    content,
+                    *,
+                    calls=calls,
+                    originals=originals,
+                    failure=failure,
+                    save=save,
+                    **kwargs,
+                ):
+                    calls.append(name)
+                    self.assertNotIn(name, originals.values())
+                    if failure == "upload" and len(calls) == 2:
+                        raise OSError("replacement failed")
+                    return save(name, content, **kwargs)
+
+                with (
+                    self.captureOnCommitCallbacks(execute=True),
+                    patch.object(storage, "save", side_effect=upload),
+                    patch.object(
+                        TradeData,
+                        "save",
+                        autospec=True,
+                        side_effect=fail_after_upload
+                        if failure == "database"
+                        else original_save,
+                    ),
+                    self.assertRaisesRegex(OSError, "replacement failed"),
+                ):
+                    TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        candles,
+                        raw_trades=self.get_raw_validation_data("replacement"),
+                    )
+                restored = TradeData.objects.get(pk=original.pk)
+                self.assertTrue(restored.ok)
+                for field, name in originals.items():
+                    self.assertEqual(getattr(restored, field).name, name)
+                    with storage.open(name, "rb") as stream:
+                        self.assertEqual(stream.read(), contents[name])
+                    self.assertFalse(restored.get_data_frame(field).empty)
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    replacement = TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        candles,
+                        raw_trades=self.get_raw_validation_data("success"),
+                    )[0]
+                    for name in originals.values():
+                        self.assertTrue(storage.exists(name))
+                self.assertTrue(replacement.ok)
+                for field, name in originals.items():
+                    self.assertFalse(storage.exists(name))
+                    current = getattr(replacement, field)
+                    self.assertTrue(storage.exists(current.name))
+                    _, files = storage.listdir(str(Path(current.name).parent))
+                    self.assertEqual(files, [Path(current.name).name])
+
+                with (
+                    self.assertRaisesRegex(RuntimeError, "outer rollback"),
+                    transaction.atomic(),
+                ):
+                    TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        candles,
+                        raw_trades=self.get_raw_validation_data("rolled-back"),
+                    )
+                    raise RuntimeError("outer rollback")
+                self.assertTrue(TradeData.objects.filter(pk=replacement.pk).exists())
+                self.assertFalse(replacement.get_data_frame(FileData.RAW).empty)
+                clean_unlinked_trade_data_files(
+                    symbol, self.timestamp_from, self.timestamp_to
+                )
+
     def test_retry_aggregated_trade(self):
         symbol = self.get_symbol(save_aggregated=True)
         aggregated = self.get_aggregated(self.timestamp_from)
         for i in range(2):
-            TradeData.write(
-                symbol,
-                self.timestamp_from,
-                self.timestamp_to,
-                pd.DataFrame([]),
-                aggregated_trades=aggregated,
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                TradeData.write(
+                    symbol,
+                    self.timestamp_from,
+                    self.timestamp_to,
+                    pd.DataFrame([]),
+                    aggregated_trades=aggregated,
+                )
         trade_data = TradeData.objects.all()
         self.assertEqual(trade_data.count(), 1)
         t = trade_data[0]
         _, filename = os.path.split(t.aggregated_data.name)
-        self.assertEqual(
+        self.assertRegex(
             filename,
-            f"{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m.parquet",
+            rf"^{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m-[0-9a-f]{{32}}\.parquet$",
         )
 
         storage = t.aggregated_data.storage

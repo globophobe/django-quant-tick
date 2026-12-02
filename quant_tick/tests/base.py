@@ -129,6 +129,11 @@ class BaseSymbolTest:
 
 
 class BaseWriteTradeDataTest(BaseRandomTradeTest, BaseSymbolTest):
+    def setUp(self):
+        super().setUp()
+        self.file_cleanup = self.captureOnCommitCallbacks(execute=True)
+        self.file_cleanup.__enter__()
+
     def get_raw(
         self,
         timestamp: datetime,
@@ -176,6 +181,7 @@ class BaseWriteTradeDataTest(BaseRandomTradeTest, BaseSymbolTest):
         )
 
     def tearDown(self):
+        self.file_cleanup.__exit__(None, None, None)
         # Files
         for obj in TradeData.objects.all():
             obj.delete()
