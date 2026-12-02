@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import Exchange, SymbolType
@@ -217,6 +218,93 @@ class HyperliquidCandleTest(SimpleTestCase):
 
 
 class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": ""})
+    def test_retry_preserves_history_before_provider_coverage(self):
+        now = pd.Timestamp("2026-12-02T12:00:00Z")
+        cutoff = now - pd.Timedelta(hours=5000)
+        start, end = cutoff - pd.Timedelta(hours=2), cutoff + pd.Timedelta(hours=2)
+
+        def retry(symbol, until):
+            call_command(
+                "exchange_candles",
+                "--code-name",
+                symbol.code_name,
+                "--date-from",
+                start.strftime("%Y-%m-%d"),
+                "--time-from",
+                start.strftime("%H:%M"),
+                "--date-to",
+                until.strftime("%Y-%m-%d"),
+                "--time-to",
+                until.strftime("%H:%M"),
+                "--retry",
+            )
+
+        for vendor in (False, True):
+            with self.subTest(quicknode=vendor):
+                symbol = self.get_hyperliquid_symbol()
+                original = self.get_candle_data(
+                    *pd.date_range(start, end, freq="h", inclusive="left")
+                )
+                ExchangeCandleData.write(symbol, 60, start, end, original)
+                with (
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                        return_value=now,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response"
+                    ) as native,
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.quicknode_candles"
+                    ) as paid,
+                ):
+                    retry(symbol, cutoff)
+                    native.assert_not_called()
+                    paid.assert_not_called()
+                    self.assertEqual(
+                        ExchangeCandleData.objects.filter(symbol=symbol).count(), 4
+                    )
+                    native.return_value = [
+                        {
+                            "t": int(
+                                (cutoff + pd.Timedelta(hours=1)).timestamp() * 1000
+                            ),
+                            "o": "7",
+                            "h": "7",
+                            "l": "7",
+                            "c": "7",
+                            "v": "10",
+                            "n": 1,
+                        }
+                    ]
+                    paid.return_value = self.get_candle_data(cutoff).set_index(
+                        "timestamp"
+                    )
+                    with (
+                        patch.dict(
+                            os.environ, {"QUICKNODE_API_KEY": "test" if vendor else ""}
+                        ),
+                        patch(
+                            "quant_tick.exchanges.hyperliquid.candles.history_start",
+                            return_value=cutoff - pd.Timedelta(hours=1),
+                        ),
+                    ):
+                        retry(symbol, end)
+                    if vendor:
+                        paid.assert_called_once()
+                    else:
+                        paid.assert_not_called()
+                rows = list(ExchangeCandleData.objects.filter(symbol=symbol))
+                expected = [
+                    start,
+                    cutoff if vendor else start + pd.Timedelta(hours=1),
+                    cutoff + pd.Timedelta(hours=1),
+                ]
+                self.assertEqual([row.timestamp for row in rows], expected)
+                self.assertEqual(rows[0].close, Decimal("1.5"))
+                self.assertEqual(rows[-1].close, Decimal(7))
+
     def get_candle_data(self, *timestamps: datetime) -> pd.DataFrame:
         return pd.DataFrame(
             [

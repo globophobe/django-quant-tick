@@ -69,7 +69,14 @@ class ExchangeCandleData(models.Model):
         *,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> None:
-        """Replace exchange candles for half-open timestamp range."""
+        """Replace covered candles, preserving history before provider retention.
+
+        Adapters may set coverage_start on the frame when the requested prefix
+        is unavailable. Missing bars inside the covered range are still removed.
+        """
+        timestamp_from = max(
+            timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
+        )
         rows = []
         interval = pd.Timedelta(f"{frequency}min")
         frame = normalize_timestamp_data_frame(data_frame)

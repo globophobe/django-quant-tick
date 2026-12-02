@@ -70,7 +70,8 @@ def hyperliquid_candles(
     """Prefer native bars, filling absent completed intervals from QuickNode.
 
     Provider errors propagate; they are not evidence of absent history.
-    Native observations always win overlaps.
+    Native observations always win overlaps. Frame coverage_start records the
+    earliest interval actually requested from either available provider.
     """
     frame = native_hyperliquid_candles(
         api_symbol, timestamp_from, timestamp_to, resolution
@@ -94,6 +95,7 @@ def fill_quicknode_candles(
         f"{frequency}min"
     )
     frames = [frame] if not frame.empty else []
+    coverage_start = frame.attrs.get("coverage_start", timestamp_from)
     for fetch_from, fetch_to in iter_missing(
         start, end, list(frame.index), value=f"{frequency}min"
     ):
@@ -110,6 +112,7 @@ def fill_quicknode_candles(
             if fetch is None
             else fetch(normalize_coin(api_symbol), fetch_from, fetch_to)
         )
+        coverage_start = min(coverage_start, fetch_from)
         if fallback.empty:
             continue
         fallback = fallback.loc[
@@ -120,7 +123,9 @@ def fill_quicknode_candles(
         if not fallback.empty:
             frames.append(fallback)
     # Each provider is ordered; interleave their disjoint intervals chronologically.
-    return pd.concat(frames).sort_index() if frames else frame
+    result = pd.concat(frames).sort_index() if frames else frame
+    result.attrs["coverage_start"] = coverage_start
+    return result
 
 
 def native_hyperliquid_candles(
@@ -136,12 +141,6 @@ def native_hyperliquid_candles(
             to_millis(get_current_time()) - interval_ms * CANDLE_MAX_RESULTS
         )
         start_ms = max(start_ms, retention_start - retention_start % interval_ms)
-    if end_ms <= start_ms:
-        empty = DataFrame(
-            columns=["timestamp", "open", "high", "low", "close", "notional"]
-        )
-        return empty.set_index("timestamp")
-
     cursor = start_ms
     chunk_ms = interval_ms * CANDLE_MAX_RESULTS
     rows = []
@@ -164,8 +163,9 @@ def native_hyperliquid_candles(
     if not rows:
         empty = DataFrame(
             columns=["timestamp", "open", "high", "low", "close", "notional"]
-        )
-        return empty.set_index("timestamp")
+        ).set_index("timestamp")
+        empty.attrs["coverage_start"] = pd.Timestamp(start_ms, unit="ms", tz="UTC")
+        return empty
 
     df = DataFrame(
         {
@@ -184,9 +184,11 @@ def native_hyperliquid_candles(
             ],
         }
     )
-    return candles_to_data_frame(
+    frame = candles_to_data_frame(
         timestamp_from,
         timestamp_to,
         df.to_dict("records"),
         reverse=False,
     )
+    frame.attrs["coverage_start"] = pd.Timestamp(start_ms, unit="ms", tz="UTC")
+    return frame
