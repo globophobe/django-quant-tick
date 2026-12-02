@@ -10,6 +10,11 @@ Only BTC's mark moves. Decode the archived margin-table ID, using the metadata
 table definition rather than today's asset assignment. The observed legacy
 encoding uses null for cross margin and table zero for flat 20x. Missing prices,
 tables or portfolio inputs remain unknown. Save metadata with the raw inputs.
+
+Both live collection and backfill select state observed at or before the hour.
+Later indexing does not change when that state existed. Preserve the latest
+input indexing time as available_at; it is not proof of historical availability
+of the complete estimate, which also uses the saved metadata catalog.
 """
 
 import re
@@ -51,8 +56,8 @@ def anchors(start, end):
     """List fresh candidate states newest first for each observation boundary.
 
     Wait for every table to advance beyond each block before reading its rows.
-    Portfolio and spot availability are checked when fetching each candidate;
-    the collector tries older candidates when the newer inputs were late.
+    Check the complete portfolio and spot inputs when fetching each candidate;
+    the collector tries older candidates when the newer state is unusable.
     """
     rows = query(
         "SELECT block_number,snapshot_time,indexed_at "
@@ -80,7 +85,7 @@ def anchors(start, end):
             if (
                 int(row["block_number"]) < watermark
                 and pd.Timedelta(0) <= hour - moment <= MAX_AGE
-                and moment <= timestamp(row["indexed_at"]) <= hour
+                and moment <= timestamp(row["indexed_at"])
             ):
                 result.setdefault(hour, []).append(row)
     return result
@@ -185,7 +190,7 @@ class Portfolio:
 
 
 def fetch_snapshot(hour, anchor):
-    """Match archived state by block, with each row fresh and available by hour.
+    """Match archived state by block, with each row fresh and observed by hour.
 
     QuickNode's snapshot_time can differ across dates within the same block.
     Read the complete block before checking freshness and indexing times.
@@ -268,7 +273,7 @@ def fetch_snapshot(hour, anchor):
     if any(position_btc.get(r["user"]) != r for r in cohort):
         raise ValueError("QuickNode omitted selected BTC portfolio positions")
     available = max(timestamp(r["indexed_at"]) for r in [*inputs, *spot_index])
-    if not moment <= available <= hour or any(
+    if any(
         not pd.Timedelta(0) <= hour - timestamp(r["snapshot_time"]) <= MAX_AGE
         for r in inputs
     ):

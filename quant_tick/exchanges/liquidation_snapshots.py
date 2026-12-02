@@ -46,13 +46,8 @@ def persist(
     summary = (
         None if parameters else json.loads(json.dumps(state["summary"], default=str))
     )
-    if not parameters and (
-        timestamp != hour
-        or (summary.get("method") == archive.METHOD and available > hour)
-    ):
-        raise ValueError(
-            "Liquidation inputs were unavailable at the observation boundary"
-        )
+    if not parameters and timestamp != hour:
+        raise ValueError("Liquidation estimate timestamp must be an hourly boundary")
     raw = json.dumps(state, default=str, separators=(",", ":")).encode()
     meta = {
         "version": VERSION,

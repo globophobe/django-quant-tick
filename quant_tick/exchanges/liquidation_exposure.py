@@ -10,10 +10,10 @@ Position quantities and stress buffers must describe the same observation.
 Coverage measures the computable fraction under the adapter's assumptions. It is
 market-wide only when the adapter observes the entire market atomically;
 otherwise selection coverage and missing observations are reported separately.
-Live portfolio summaries use their availability hour. Reconstructed estimates
+Live collection and backfill use the same hourly observation cutoff. Estimates
 retain observation and retrieval times separately, including indexing times
-where supplied. Missing historical availability is never inferred from a bar's
-timestamp.
+where supplied; later indexing does not disqualify historical state. Missing
+historical availability is never inferred from a bar's timestamp.
 Sizes are BTC and values are current USDC notional. The bands are cumulative;
 already-breached positions are reported separately from newly exposed ones.
 """

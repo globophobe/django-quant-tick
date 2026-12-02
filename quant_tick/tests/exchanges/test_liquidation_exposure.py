@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pandas as pd
 from django.core.files.storage import default_storage
+from django.core.management import call_command
 from django.db import transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 
@@ -397,31 +398,123 @@ class LiquidationPersistenceTest(TestCase):
         )
         self.assertEqual(set(row.json_data), {"liquidation_exposure"})
 
-    def test_history_retry_is_independent_of_existing_statistics(self):
-        PerpetualStatsData.objects.create(
-            symbol=self.symbol, frequency=60, timestamp=self.hour, open_interest=10
-        )
-        state = deepcopy(self.state)
-        state.update(timestamp=self.hour, available_at=self.hour)
-        state["summary"].update(method=archive.METHOD, version=VERSION)
-        with (
-            patch.object(
-                snapshots,
-                "get_current_time",
-                return_value=self.hour + pd.Timedelta(hours=1),
-            ),
-            patch.object(archive, "anchors", return_value={self.hour: [{}, {}]}),
-            patch.object(archive, "fetch_snapshot", return_value=state) as fetch,
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test"})
+    def test_command_retries_late_indexed_history_and_collection_resumes(self):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        hour = pd.Timestamp(data["hour"])
+        available = hour + pd.Timedelta(days=18)
+        now = available + pd.Timedelta(hours=1)
+        for row in (
+            data["anchor"],
+            *data["cohort"],
+            *data["positions"],
+            *data["spot"],
+            *data["marks"],
+            *data["spot_index"],
         ):
-            for retry, count in ((False, 1), (False, 1), (True, 2)):
-                snapshots.collect_history(
-                    self.symbol,
-                    self.hour,
-                    self.hour + pd.Timedelta(hours=1),
-                    retry=retry,
+            row["indexed_at"] = available.isoformat()
+        for stamp in (hour, hour + pd.Timedelta(hours=1)):
+            PerpetualStatsData.objects.create(
+                symbol=self.symbol,
+                frequency=60,
+                timestamp=stamp,
+                open_interest=10,
+                json_data={"trade_position_flow_validated": True},
+            )
+        state = deepcopy(self.state)
+        state["timestamp"] = hour + pd.Timedelta(hours=1)
+        snapshots.persist(self.symbol, state)
+        completed = Checkpoint.objects.get()
+        original = completed.read_state()
+        responses = [
+            [data["anchor"]],
+            *[[{"block_number": data["anchor"]["block_number"] + 1}]] * 3,
+            [data["totals"]],
+            data["cohort"],
+            data["positions"],
+            data["spot_index"],
+            data["spot"],
+            data["marks"],
+        ]
+        module = "quant_tick.exchanges.perpetual_stats"
+        with (
+            patch(module + ".get_current_time", return_value=now),
+            patch(module + ".perpetual_stats_api") as statistics,
+            patch.object(snapshots, "get_current_time", return_value=now),
+            patch.object(archive, "get_current_time", return_value=now),
+            patch.object(archive, "ACCOUNT_LIMIT", 10),
+            patch.object(
+                archive,
+                "risk_metadata",
+                return_value={
+                    "metas": data["metas"],
+                    "fetched_at": data["metadata_fetched_at"],
+                },
+            ),
+            patch.object(archive, "query") as query,
+        ):
+            query.side_effect = [*responses[:4], RuntimeError("request interrupted")]
+            with self.assertRaisesRegex(RuntimeError, "request interrupted"):
+                perpetual_stats(self.symbol, hour, hour + pd.Timedelta(hours=2))
+            self.assertEqual(Checkpoint.objects.count(), 1)
+            self.assertEqual(completed.read_state(), original)
+            query.reset_mock(side_effect=True)
+            query.side_effect = responses
+            # The ordinary command fills missing exposure and then makes no more
+            # requests on resume. Neither run repeats completed flow collection.
+            for _ in range(2):
+                perpetual_stats(self.symbol, hour, hour + pd.Timedelta(hours=2))
+                self.assertEqual(query.call_count, 10)
+                statistics.assert_not_called()
+            previous = Checkpoint.objects.get(symbol=self.symbol, timestamp=hour)
+            query.reset_mock(side_effect=True)
+            query.side_effect = responses
+            statistics.return_value = pd.DataFrame(
+                [{"timestamp": hour, "open_interest": Decimal(10)}]
+            )
+            end = hour + pd.Timedelta(hours=1)
+            with self.captureOnCommitCallbacks(execute=True):
+                call_command(
+                    "perpetual_stats",
+                    "--code-name",
+                    self.symbol.code_name,
+                    "--date-from",
+                    hour.strftime("%Y-%m-%d"),
+                    "--time-from",
+                    hour.strftime("%H:%M"),
+                    "--date-to",
+                    end.strftime("%Y-%m-%d"),
+                    "--time-to",
+                    end.strftime("%H:%M"),
+                    "--retry",
                 )
-                self.assertEqual(fetch.call_count, count)
-        self.assertEqual(Checkpoint.objects.count(), 1)
+            statistics.assert_called_once_with(self.symbol, hour, end)
+            self.assertEqual(query.call_count, 10)
+            self.assertFalse(default_storage.exists(previous.file_data.name))
+        self.assertEqual(Checkpoint.objects.count(), 2)
+        self.assertEqual(completed.read_state(), original)
+        repaired = Checkpoint.objects.get(symbol=self.symbol, timestamp=hour)
+        saved = repaired.read_state()
+        for value in (
+            repaired.json_data["available_at"],
+            saved["available_at"],
+            saved["summary"]["available_at"],
+        ):
+            self.assertEqual(pd.Timestamp(value), available)
+        self.assertEqual(pd.Timestamp(saved["collected_at"]), now)
+        self.assertEqual(pd.Timestamp(saved["timestamp"]), hour)
+        for user, values in data["expected"].items():
+            self.assertEqual(saved["observations"][user]["buffers"], values)
+        for row in PerpetualStatsData.objects.all():
+            self.assertEqual(row.open_interest, 10)
+            self.assertTrue(row.json_data["trade_position_flow_validated"])
+            if row.timestamp == hour:
+                self.assertEqual(
+                    json.loads(
+                        json.dumps(row.json_data["liquidation_exposure"], default=str)
+                    ),
+                    saved["summary"],
+                )
 
     def test_phoenix_history_uses_replayed_cohort_and_recorded_parameter_evidence(self):
         self.symbol.exchange = Exchange.PHOENIX
@@ -630,19 +723,23 @@ class LiquidationPersistenceTest(TestCase):
             "snapshot_time": hour - pd.Timedelta(minutes=5),
             "indexed_at": hour - pd.Timedelta(minutes=4),
         }
-        late = deepcopy(data)
+        future = deepcopy(data)
         for key in ("positions", "spot", "marks", "cohort"):
-            for row in late[key]:
+            for row in future[key]:
                 row["block_number"] = newer["block_number"]
                 row["snapshot_time"] = newer["snapshot_time"]
                 row["indexed_at"] = newer["indexed_at"]
-        late["spot_index"][0]["indexed_at"] = hour + pd.Timedelta(seconds=1)
+        future["spot"][0].update(
+            snapshot_time=hour + pd.Timedelta(seconds=1),
+            indexed_at=hour + pd.Timedelta(seconds=2),
+        )
+        future["spot_index"][0]["indexed_at"] = hour + pd.Timedelta(seconds=2)
         responses = [
             [newer, older],
             *[[{"block_number": newer["block_number"] + 1}]] * 3,
             *[
                 [item["totals"]] if key == "totals" else item[key]
-                for item in (late, data)
+                for item in (future, data)
                 for key in (
                     "totals",
                     "cohort",
@@ -798,17 +895,23 @@ class LiquidationPersistenceTest(TestCase):
 
 
 class RecoverableLiquidationTest(SimpleTestCase):
-    def test_archive_spot_balances_cross_midnight_before_availability_validation(self):
+    def test_archive_spot_balances_cross_midnight_before_observation_validation(self):
         data = fixture("quicknode/liquidation-history.json.gz")
-        for cutoff, anchor_offset, delay in (
-            ("2026-11-30T00:00Z", -1, 0),
-            ("2026-11-30T00:00Z", -1, 1),
-            ("2026-12-01T00:00Z", -1, 0),
-            ("2026-12-01T00:00Z", -1, 1),
-            ("2026-12-01T00:00Z", 0, 0),
+        for cutoff, anchor_offset, spot_offset, delay in (
+            ("2026-11-30T00:00Z", -1, 0, 0),
+            ("2026-11-30T00:00Z", -1, 0, 1),
+            ("2026-12-01T00:00Z", -1, 0, 0),
+            ("2026-12-01T00:00Z", -1, 0, 1),
+            ("2026-12-01T00:00Z", 0, 0, 0),
+            ("2026-12-01T00:00Z", -1, 1, 2),
         ):
             with (
-                self.subTest(cutoff=cutoff, anchor_offset=anchor_offset, delay=delay),
+                self.subTest(
+                    cutoff=cutoff,
+                    anchor_offset=anchor_offset,
+                    spot_offset=spot_offset,
+                    delay=delay,
+                ),
                 closing(sqlite3.connect(":memory:")) as database,
             ):
                 current = deepcopy(data)
@@ -825,7 +928,9 @@ class RecoverableLiquidationTest(SimpleTestCase):
                     indexed_at=hour.isoformat(),
                 )
                 current["spot"][0].update(
-                    snapshot_time=hour.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                    snapshot_time=(hour + pd.Timedelta(seconds=spot_offset)).strftime(
+                        "%Y-%m-%d %H:%M:%S.%f"
+                    ),
                     indexed_at=(hour + pd.Timedelta(seconds=delay)).strftime(
                         "%Y-%m-%d %H:%M:%S.%f"
                     ),
@@ -862,10 +967,13 @@ class RecoverableLiquidationTest(SimpleTestCase):
                     ),
                 ):
                     result = archive.fetch_snapshot(hour, current["anchor"])
-                if delay:
+                if spot_offset > 0:
                     self.assertIsNone(result)
                 else:
                     self.assertEqual(result["spot"], current["spot"])
+                    self.assertEqual(
+                        result["available_at"], hour + pd.Timedelta(seconds=delay)
+                    )
                     for user, values in data["expected"].items():
                         self.assertEqual(
                             result["observations"][user]["buffers"],
@@ -955,9 +1063,13 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 result = archive.fetch_snapshot(hour, data["anchor"])
             for call in query.call_args_list:
                 self.assertIn("LIMIT", call.args[0])
-            if fault not in (None, "staggered"):
+            if fault not in (None, "staggered", "late"):
                 self.assertIsNone(result)
             else:
+                if fault == "late":
+                    self.assertEqual(
+                        result["available_at"], hour + pd.Timedelta(seconds=1)
+                    )
                 for user, values in data["expected"].items():
                     self.assertEqual(
                         result["observations"][user]["buffers"],
@@ -1036,7 +1148,7 @@ class RecoverableLiquidationTest(SimpleTestCase):
             model.marks.clear()
             self.assertIn("unknown", model.observe(btc))
 
-    def test_archive_anchor_waits_for_tables_and_observation_availability(self):
+    def test_archive_anchor_waits_for_tables_and_checks_observation_time(self):
         hour = pd.Timestamp("2026-11-29T12:00Z")
         row = {
             "block_number": 100,
@@ -1056,7 +1168,8 @@ class RecoverableLiquidationTest(SimpleTestCase):
         for blocks, indexed, expected in (
             ((101, 101, 101), row["indexed_at"], [100, 90]),
             ((101, 100, 101), row["indexed_at"], [90]),
-            ((101, 101, 101), hour + pd.Timedelta(seconds=1), [90]),
+            ((101, 101, 101), hour + pd.Timedelta(seconds=1), [100, 90]),
+            ((101, 101, 101), hour + pd.Timedelta(days=18), [100, 90]),
             ((101, 90, 101), row["indexed_at"], []),
         ):
             with patch.object(
