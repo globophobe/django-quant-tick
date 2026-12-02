@@ -7,7 +7,7 @@ import pandas as pd
 
 from quant_tick.lib import get_current_time, iter_chunks, parse_fixed_resolution_minutes
 
-from .api import block_range, number, query, timestamp, trade_where
+from .api import block_range, is_scan_limit_error, number, query, timestamp, trade_where
 from .trades import iter_trades
 
 
@@ -26,14 +26,7 @@ def validation_candles(coin, start, end):
             )
         except httpx2.HTTPStatusError as exc:
             middle = (pd.Timestamp(lower) + (upper - lower) / 2).floor("min")
-            if (
-                exc.response.status_code != 400
-                or not any(
-                    code in exc.response.text
-                    for code in ("TOO_MANY_BYTES", "TOO_MANY_ROWS")
-                )
-                or not lower < middle < upper
-            ):
+            if not is_scan_limit_error(exc) or not lower < middle < upper:
                 raise
             # Keep successful queries complete and ordered, without raising the
             # scan budget or counting a boundary minute in both halves.

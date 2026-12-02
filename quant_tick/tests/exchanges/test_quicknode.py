@@ -16,7 +16,7 @@ from django.test import SimpleTestCase
 from quant_tick.exchanges.quicknode import api, solana
 from quant_tick.exchanges.quicknode.blocks import get_trade_blocks
 from quant_tick.exchanges.quicknode.candles import quicknode_candles, validation_candles
-from quant_tick.exchanges.quicknode.trades import iter_trades, trade_frame
+from quant_tick.exchanges.quicknode.trades import iter_trades, sql_trades, trade_frame
 from quant_tick.lib import aggregate_trades, volume_filter_with_time_window
 
 
@@ -55,6 +55,104 @@ class QuickNodeTradesTest(SimpleTestCase):
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered.iloc[0].price, Decimal(64887))
         self.assertEqual(filtered.iloc[0].notional, Decimal(5))
+
+    def test_scan_limited_pages_preserve_cursor_blocks_and_execution_order(self):
+        rows = [
+            {
+                **row,
+                "block_number": block,
+                "timestamp": self.start + pd.Timedelta(seconds=block - 99),
+            }
+            for block in (100, 104, 108)
+            for row in self.rows
+        ]
+        completed = []
+        failures = []
+
+        def request(sql):
+            first, last = map(int, re.search(r"BETWEEN (\d+) AND (\d+)", sql).groups())
+            cursor = re.search(r"\(block_number, trade_id\) > \((\d+), (\d+)\)", sql)
+            cursor = tuple(map(int, cursor.groups())) if cursor else (0, 0)
+            if last - first > 2 and len(completed) >= successful_pages:
+                failures.append(cursor)
+                httpx2.Response(
+                    400,
+                    json={"message": error},
+                    request=httpx2.Request("POST", "https://api.quicknode.com"),
+                ).raise_for_status()
+            page = [
+                row
+                for row in rows
+                if first <= row["block_number"] <= last
+                and (row["block_number"], row["trade_id"]) > cursor
+            ][:4]
+            completed.append(page)
+            return page
+
+        for coin in ("BTC", "@142"):
+            for error in ("TOO_MANY_BYTES", "TOO_MANY_ROWS"):
+                for successful_pages in (0, 1):
+                    completed.clear()
+                    failures.clear()
+                    with (
+                        self.subTest(coin=coin, error=error, pages=successful_pages),
+                        patch("quant_tick.exchanges.quicknode.trades.PAGE_SIZE", 4),
+                        patch(
+                            "quant_tick.exchanges.quicknode.trades.query",
+                            side_effect=request,
+                        ),
+                        patch(
+                            "quant_tick.exchanges.quicknode.blocks.get_trade_blocks"
+                        ) as raw,
+                    ):
+                        frame = trade_frame(
+                            iter_trades(coin, self.start, self.end, bounds=(100, 108))
+                        )
+                        raw.assert_not_called()
+                        self.assertGreater(len(failures), 1)
+                        self.assertEqual(
+                            failures[0],
+                            (100, self.rows[3]["trade_id"])
+                            if successful_pages
+                            else (0, 0),
+                        )
+                        self.assertEqual(
+                            frame.id_trade.tolist(),
+                            list(map(str, self.fixture["expected_order"])) * 3,
+                        )
+                        self.assertEqual(
+                            frame.block_number.tolist(),
+                            [100] * 18 + [104] * 18 + [108] * 18,
+                        )
+                        self.assertEqual(frame.uid.nunique(), len(rows))
+                        self.assertEqual(frame.notional.sum(), Decimal(15))
+
+    def test_trade_scan_recovery_does_not_hide_unrecoverable_errors(self):
+        for status, error, bounds in (
+            (400, "TOO_MANY_BYTES", (100, 100)),
+            (400, "TOO_MANY_ROWS", (100, 100)),
+            (400, "TOO_MANY_BYTES", None),
+            (400, "SYNTAX_ERROR", (100, 108)),
+            (401, "TOO_MANY_BYTES", (100, 108)),
+        ):
+            response = httpx2.Response(
+                status,
+                json={"message": error},
+                request=httpx2.Request("POST", "https://api.quicknode.com"),
+            )
+            with (
+                self.subTest(status=status, error=error, bounds=bounds),
+                patch(
+                    "quant_tick.exchanges.quicknode.trades.query",
+                    side_effect=lambda sql, response=response: (
+                        response.raise_for_status()
+                    ),
+                ) as request,
+                self.assertRaises(httpx2.HTTPStatusError) as raised,
+            ):
+                list(sql_trades("@142", self.start, self.end, bounds))
+            self.assertIs(raised.exception.response, response)
+            request.assert_called_once()
 
     def independent_rows(self):
         rows = deepcopy(self.rows[:2])
@@ -169,6 +267,7 @@ class QuickNodeTradesTest(SimpleTestCase):
             {"side": "X"},
             {"buyer_crossed": 1},
             {"timestamp": self.end.isoformat()},
+            {"block_number": 2000000001},
         ):
             with (
                 self.subTest(change=change),
@@ -580,6 +679,28 @@ class QuickNodeRequestTest(SimpleTestCase):
                 self.assertRaises(ValueError),
             ):
                 api.query("SELECT 1")
+
+        response = httpx2.Response(
+            400,
+            json={"message": "TOO_MANY_BYTES test-secret " + "x" * 3000},
+            request=httpx2.Request("POST", "https://api.quicknode.com"),
+        )
+        with (
+            patch.dict(os.environ, {"QUICKNODE_API_KEY": "test-secret"}, clear=True),
+            patch("quant_tick.exchanges.public.time.sleep") as sleep,
+            patch(
+                "quant_tick.exchanges.public.httpx2.post", return_value=response
+            ) as request,
+            self.assertRaises(httpx2.HTTPStatusError) as raised,
+        ):
+            api.query("SELECT 1")
+        request.assert_called_once()
+        sleep.assert_not_called()
+        self.assertIs(raised.exception.response, response)
+        notes = " ".join(raised.exception.__notes__)
+        self.assertIn("TOO_MANY_BYTES [redacted]", notes)
+        self.assertNotIn("test-secret", notes)
+        self.assertLess(len(notes), 2100)
 
     def test_raw_history_boundary_is_cached_and_not_inferred_from_summaries(self):
         api._history_start.cache_clear()

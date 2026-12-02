@@ -1,6 +1,8 @@
 """Recover execution order without treating hashed trade IDs as a sequence.
 
 SQL pages use the full primary key and retain a block across page boundaries.
+Scan-limited pages split the remaining block range, retaining the last emitted
+cursor and complete blocks. A single-block failure remains an error.
 Within a block, account position changes sometimes prove one unique order. When
 those constraints leave alternatives (or do not reconcile), the native trade
 block supplies the order. Every raw fill is checked against the SQL row set.
@@ -11,13 +13,14 @@ import logging
 from collections import defaultdict
 from itertools import groupby, pairwise
 
+import httpx2
 import pandas as pd
 
 from quant_tick.controllers import ExchangeREST
 
 from ..hyperliquid.api import normalize_coin
 from . import blocks
-from .api import block_range, number, query, timestamp, trade_where
+from .api import block_range, is_scan_limit_error, number, query, timestamp, trade_where
 
 logger = logging.getLogger(__name__)
 
@@ -72,17 +75,32 @@ def position_order(rows):
 
 
 def sql_trades(coin, start, end, bounds):
-    where = trade_where(coin, start, end, bounds)
+    pending = [bounds]
     cursor = None
-    while True:
+    while pending:
+        window = pending[-1]
+        where = trade_where(coin, start, end, window)
         after = ""
         if cursor is not None:
             block, trade = cursor
             after = f" AND block_number >= {block} AND (block_number, trade_id) > ({block}, {trade})"
-        rows = query(
-            f"SELECT {TRADE_COLUMNS} FROM hyperliquid_trades FINAL "
-            f"WHERE {where}{after} ORDER BY block_number, trade_id LIMIT {PAGE_SIZE}"
-        )
+        try:
+            rows = query(
+                f"SELECT {TRADE_COLUMNS} FROM hyperliquid_trades FINAL "
+                f"WHERE {where}{after} ORDER BY block_number, trade_id LIMIT {PAGE_SIZE}"
+            )
+        except httpx2.HTTPStatusError as exc:
+            if not is_scan_limit_error(exc) or window is None:
+                raise
+            first, last = window
+            if cursor is not None:
+                first = max(first, cursor[0])
+            if first >= last:
+                raise
+            middle = (first + last) // 2
+            pending.pop()
+            pending.extend(((middle + 1, last), (first, middle)))
+            continue
         if len(rows) > PAGE_SIZE:
             raise ValueError("QuickNode trade page exceeds its limit")
         for row in rows:
@@ -94,6 +112,7 @@ def sql_trades(coin, start, end, bounds):
                 or (row["buyer_crossed"], row["seller_crossed"])
                 != ((1, 0) if row["side"] == "B" else (0, 1))
                 or not start <= moment < end
+                or (window is not None and not window[0] <= block <= window[1])
                 or (cursor is not None and (block, trade_id) <= cursor)
             ):
                 raise ValueError(
@@ -111,7 +130,7 @@ def sql_trades(coin, start, end, bounds):
                 "seller_start_position": number(row["seller_start_position"]),
             }
         if len(rows) < PAGE_SIZE:
-            return
+            pending.pop()
 
 
 def iter_trades(coin, start, end, *, bounds=None):

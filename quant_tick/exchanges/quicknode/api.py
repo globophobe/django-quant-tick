@@ -9,6 +9,7 @@ import re
 from decimal import Decimal
 from functools import lru_cache
 
+import httpx2
 import pandas as pd
 from django.core.exceptions import ImproperlyConfigured
 
@@ -64,18 +65,23 @@ def query(sql, *, scan_limit=536870912):
     key = os.environ.get("QUICKNODE_API_KEY", "").strip()
     if not key:
         raise ImproperlyConfigured("Set QUICKNODE_API_KEY to collect QuickNode history")
-    payload = get_public_json(
-        "https://api.quicknode.com",
-        "/sql/rest/v1/query",
-        {},
-        namespace="QUICKNODE",
-        max_requests=None,
-        headers={"x-api-key": key},
-        json_body={
-            "clusterId": "hyperliquid-core-mainnet",
-            "query": sql + QUERY_SETTINGS.format(scan_limit=scan_limit),
-        },
-    )
+    try:
+        payload = get_public_json(
+            "https://api.quicknode.com",
+            "/sql/rest/v1/query",
+            {},
+            namespace="QUICKNODE",
+            max_requests=None,
+            headers={"x-api-key": key},
+            json_body={
+                "clusterId": "hyperliquid-core-mainnet",
+                "query": sql + QUERY_SETTINGS.format(scan_limit=scan_limit),
+            },
+        )
+    except httpx2.HTTPStatusError as exc:
+        detail = exc.response.text.replace(key, "[redacted]")[:2000]
+        exc.add_note("QuickNode SQL error: " + detail)
+        raise
     if (
         not isinstance(payload, dict)
         or "error" in payload
@@ -84,6 +90,12 @@ def query(sql, *, scan_limit=536870912):
     ):
         raise ValueError("QuickNode returned an invalid or incomplete SQL response")
     return payload["data"]
+
+
+def is_scan_limit_error(exc):
+    return exc.response.status_code == 400 and any(
+        code in exc.response.text for code in ("TOO_MANY_BYTES", "TOO_MANY_ROWS")
+    )
 
 
 def history_start():
