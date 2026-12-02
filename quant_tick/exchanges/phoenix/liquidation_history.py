@@ -1,22 +1,20 @@
 """Recoverable BTC stress using portfolio equity and all-market positions.
 
-Both current collection and historical retries use the native hour-end state,
-matched to the position checkpoint at that boundary. Only BTC moves; positive
-unrealized profit discounts and size-dependent margin apply across the portfolio.
+Both current collection and historical retries use the same finalized boundary
+portfolio, reconstructed from public Solana accounting events. Only BTC moves;
+positive profit discounts and size-dependent margin apply across the portfolio.
 Resting-order reserves and spot collateral cannot be reconstructed here. This is
 an estimate, not a protocol liquidation price.
 
 Historical cohorts come from validated position replay, never today's holders.
 Prefer risk parameters observed before the hour; otherwise use the earliest
 recorded rules as an explicit assumption. Retain their actual observation date;
-this does not establish historical parameter correctness. Native history has no
-indexing timestamp, so record retrieval availability rather than invent it.
+this does not establish historical parameter correctness. Record retrieval time
+separately from the boundary being reconstructed.
 """
 
-import logging
 import struct
 from decimal import Decimal
-from functools import lru_cache
 
 import pandas as pd
 
@@ -24,11 +22,11 @@ from quant_tick.lib import get_current_time
 
 from ..liquidation_exposure import BANDS, VERSION, summarize
 from ..quicknode.api import number
-from .api import get_phoenix_response, to_millis
-from .events import encode58
 from .liquidation import ceil_div, margin
+from .portfolio_prices import market_prices
+from .portfolios import SPOT_START
+from .portfolios import VERSION as REPLAY_VERSION
 
-logger = logging.getLogger(__name__)
 METHOD = "equity_position_estimate"
 
 
@@ -97,7 +95,7 @@ def summarize_state(state):
         "coverage_basis": "computable_observed_positions",
         "order_reserves_included": False,
         "historical_availability_verified": False,
-        "collateral_composition_verified": False,
+        "collateral_composition_verified": True,
         "input_source": state["input_source"],
         "retryable": any(
             row.get("unknown")
@@ -110,139 +108,90 @@ def summarize_state(state):
     return state
 
 
-def history_reader():
-    """Share daily pages within one collection run; subsequent runs read fresh."""
-    return lru_cache(maxsize=2048)(account_history)
-
-
-def account_history(user, day, end):
-    params = {
-        "resolution": "1h",
-        "startTime": to_millis(day),
-        "endTime": to_millis(end) - 1,
-        "limit": 25,
-    }
-    equity = get_phoenix_response(f"/v1/traders/{user}/portfolio-values", params)
-    positions = get_phoenix_response(f"/v1/traders/{user}/pnl/markets", params)
-    if (
-        not isinstance(equity, list)
-        or not isinstance(positions, list)
-        or len(equity) > 25
-    ):
-        raise ValueError("Invalid Phoenix portfolio history response")
-    return equity, positions, get_current_time()
-
-
-def boundary(rows, hour):
-    found = [
-        row
-        for row in rows
-        if pd.Timestamp(row["timestamp"], unit="s", tz="UTC") == hour
-    ]
-    if len(found) != 1:
-        raise ValueError("missing_or_duplicate_boundary")
-    row = found[0]
-    if pd.Timestamp(row["startTime"], unit="s", tz="UTC") != hour - pd.Timedelta(
-        hours=1
-    ) or pd.Timestamp(row["endTime"], unit="s", tz="UTC") != hour - pd.Timedelta(
-        seconds=1
-    ):
-        raise ValueError("incomplete_hour")
-    return row
-
-
-def historical_account(equity, series, hour, size, markets):
-    """Match the native terminal BTC quantity to the independently replayed cohort."""
+def replayed_account(account, assets, prices, markets, quote_decimals):
     try:
-        point = boundary(equity, hour)
-        if point.get("spotCollaterals"):
-            return {"unknown": "unsupported_spot_collateral"}
+        equity = account["collateral"]
         positions = {}
-        for item in series:
-            row = boundary(item["points"], hour)
-            symbol = item["symbol"]
-            if symbol in positions:
-                raise ValueError("duplicate_market")
-            if not row["baseLots"] and not row["virtualQuoteLots"]:
+        for key, (size, quote, funding) in account["positions"].items():
+            asset = int(key)
+            if asset >= SPOT_START:
+                if size:
+                    return {"unknown": "unsupported_spot_collateral"}
                 continue
-            market = markets[symbol]
+            if not size and not quote:
+                continue
+            units = assets[str(asset)]
+            symbol = units["symbol"]
+            params = markets[symbol]
             if (
-                item["tickSize"] != market["tick_size"]
-                or item["baseDecimals"] != market["decimals"]
+                params["decimals"] != units["decimals"]
+                or params["tick_size"] != units["tick_size"]
             ):
-                raise ValueError("changed_market_units")
-            values = row["baseLots"], row["virtualQuoteLots"], row["markPrice"]
-            if any(type(value) is not int for value in values):
-                raise ValueError("invalid_position_units")
-            positions[symbol] = dict(
-                zip(("size", "quote", "ticks"), values, strict=True)
-            )
-        actual = (
-            Decimal(positions["BTC"]["size"])
-            * Decimal(10) ** -markets["BTC"]["decimals"]
-        )
-        if actual != size:
-            raise ValueError("position_history_disagrees")
-        return {"equity": number(point["value"]), "positions": positions}
-    except (KeyError, TypeError):
-        return {"unknown": "incomplete_portfolio_history"}
-    except ValueError as exc:
-        return {"unknown": str(exc)}
+                return {"unknown": "changed_market_units"}
+            point = prices[asset]
+            if funding is None or "funding" not in point:
+                return {"unknown": "missing_funding_basis"}
+            if symbol in positions:
+                raise ValueError("Duplicate Phoenix portfolio market")
+            equity += size * point["ticks"] * units["tick_size"] + quote
+            equity -= (point["funding"] - funding) * size
+            positions[symbol] = {"size": size, "quote": quote, "ticks": point["ticks"]}
+        return {
+            "equity": Decimal(equity) * Decimal(10) ** -quote_decimals,
+            "positions": positions,
+        }
+    except KeyError:
+        return {"unknown": "incomplete_portfolio_inputs"}
 
 
-def fetch_snapshot(
-    hour, replay, parameters, *, read_history=None, assert_lease_owned=None
-):
-    read_history = read_history or account_history
-    parameters_time = pd.Timestamp(parameters["timestamp"])
-    markets = parameters["markets"]
+def fetch_snapshot(hour, replay, parameters, *, assert_lease_owned=None):
+    if replay.get("version") != REPLAY_VERSION:
+        return None
+    if parameters["quote_decimals"] != replay["quote_decimals"]:
+        raise ValueError("Phoenix historical quote units changed")
     scale = Decimal(10) ** -replay["base_lot_decimals"]
     sizes = {key: Decimal(value) * scale for key, value in replay["positions"].items()}
-    day = (hour - pd.Timedelta(seconds=1)).floor("D")
-    end = min(day + pd.Timedelta(days=1), pd.Timestamp(get_current_time()).floor("h"))
-    accounts, raw, available = {}, {}, []
-    for index, (user, size) in enumerate(sizes.items()):
+    portfolios = {key: replay["portfolios"][key] for key in sizes}
+    assets = {
+        int(asset)
+        for row in portfolios.values()
+        for asset, pos in row["positions"].items()
+        if int(asset) < SPOT_START and (pos[0] or pos[1])
+    }
+    prices = market_prices(hour, replay, assets, assert_lease_owned=assert_lease_owned)
+    accounts = {}
+    for key, row in portfolios.items():
         if assert_lease_owned:
             assert_lease_owned()
-        if index % 50 == 0:
-            logger.info(
-                "Phoenix BTC: liquidation history %s, accounts %s/%s",
-                hour,
-                index,
-                len(sizes),
-            )
-        equity, series, received = read_history(encode58(bytes.fromhex(user)), day, end)
-        accounts[user] = historical_account(equity, series, hour, size, markets)
-        # Retain the actual evidence, including missing/unsupported observations.
-        raw[user] = {
-            "equity": [
-                r for r in equity if r.get("timestamp") == int(hour.timestamp())
-            ],
-            "positions": [
-                {
-                    **s,
-                    "points": [
-                        r
-                        for r in s["points"]
-                        if r.get("timestamp") == int(hour.timestamp())
-                    ],
-                }
-                for s in series
-            ],
-        }
-        available.append(received)
+        account = replayed_account(
+            row,
+            replay["assets"],
+            prices,
+            parameters["markets"],
+            parameters["quote_decimals"],
+        )
+        if (
+            "unknown" not in account
+            and Decimal(account["positions"]["BTC"]["size"]) * scale != sizes[key]
+        ):
+            raise ValueError("Phoenix portfolio and target position disagree")
+        accounts[key] = account
     return summarize_state(
         {
             "version": VERSION,
             "timestamp": hour,
             "reference_timestamp": hour,
-            "available_at": max(available, default=get_current_time()),
-            "parameters_timestamp": parameters_time,
-            "markets": markets,
+            "available_at": get_current_time(),
+            "parameters_timestamp": pd.Timestamp(parameters["timestamp"]),
+            "markets": parameters["markets"],
             "quote_decimals": parameters["quote_decimals"],
             "sizes": sizes,
             "accounts": accounts,
-            "native_history": raw,
-            "input_source": "native_history",
+            "portfolios": portfolios,
+            "assets": replay["assets"],
+            "prices": prices,
+            "replay_slot": replay["slot"],
+            "replay_before": replay.get("before"),
+            "input_source": "solana_portfolio_replay",
         }
     )

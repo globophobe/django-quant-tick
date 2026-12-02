@@ -45,24 +45,17 @@ def phoenix_history_inputs(hour):
         "markets": {"BTC": market},
         "quote_decimals": 0,
     }
-    replay = {"positions": {user: 1}, "base_lot_decimals": 0}
-    clock = {
-        "timestamp": int(hour.timestamp()),
-        "startTime": int(hour.timestamp()) - 3600,
-        "endTime": int(hour.timestamp()) - 1,
+    replay = {
+        "version": 2,
+        "slot": 100,
+        "quote_decimals": 0,
+        "positions": {user: 1},
+        "base_lot_decimals": 0,
+        "portfolios": {user: {"collateral": 60, "positions": {"1": [1, -1000, 2]}}},
+        "assets": {"1": {"symbol": "BTC", "tick_size": 1, "decimals": 0}},
     }
-    equity = [{**clock, "value": 60, "spotCollaterals": None}]
-    positions = [
-        {
-            "symbol": "BTC",
-            "tickSize": 1,
-            "baseDecimals": 0,
-            "points": [
-                {**clock, "baseLots": 1, "virtualQuoteLots": -1000, "markPrice": 1000}
-            ],
-        }
-    ]
-    return parameters, replay, equity, positions
+    prices = {1: {"ticks": 1000, "funding": 2}}
+    return parameters, replay, prices
 
 
 class LiquidationMathTest(SimpleTestCase):
@@ -362,7 +355,7 @@ class LiquidationPersistenceTest(TestCase):
         self.assertEqual(set(row.json_data), {"liquidation_exposure"})
 
     def test_parameters_survive_estimate_retry_and_failed_replacement(self):
-        parameters, _, _, _ = phoenix_history_inputs(self.hour)
+        parameters, _, _ = phoenix_history_inputs(self.hour)
         snapshots.persist(
             self.symbol,
             parameters,
@@ -433,12 +426,12 @@ class LiquidationPersistenceTest(TestCase):
     def test_phoenix_history_uses_replayed_cohort_and_recorded_parameter_evidence(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
-        parameters, _, _, _ = phoenix_history_inputs(self.hour)
+        parameters, _, _ = phoenix_history_inputs(self.hour)
         replay = Checkpoint.objects.create(
             symbol=self.symbol,
             checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
             timestamp=self.hour,
-            json_data={"positions": {"old_account": 1}},
+            json_data={"version": 2, "positions": {"old_account": 1}},
         )
         with (
             patch.object(
@@ -476,7 +469,7 @@ class LiquidationPersistenceTest(TestCase):
     def test_phoenix_current_estimate_and_retry_observe_the_same_hour_boundary(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
-        reference, replay, equity, positions = phoenix_history_inputs(self.hour)
+        reference, replay, prices = phoenix_history_inputs(self.hour)
         module = "quant_tick.exchanges.perpetual_stats"
         now = reference["available_at"]
         frame = pd.DataFrame(
@@ -513,8 +506,8 @@ class LiquidationPersistenceTest(TestCase):
             patch.object(snapshots, "fetch_parameters", return_value=reference),
             patch.object(
                 phoenix_archive,
-                "get_phoenix_response",
-                side_effect=[equity, positions] * 3,
+                "market_prices",
+                return_value=prices,
             ),
             patch(module + ".solana_available", return_value=True),
             patch(module + ".PhoenixPositionHistory") as history,
@@ -560,7 +553,7 @@ class LiquidationPersistenceTest(TestCase):
     def test_phoenix_missing_history_recovers_on_ordinary_and_explicit_retries(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
-        reference, replay, equity, positions = phoenix_history_inputs(self.hour)
+        reference, replay, prices = phoenix_history_inputs(self.hour)
         snapshots.persist(
             self.symbol,
             reference,
@@ -573,9 +566,9 @@ class LiquidationPersistenceTest(TestCase):
             json_data=replay,
         )
         for retry, initial in (
-            (False, []),
-            (True, []),
-            (False, [{**equity[0], "timestamp": 0}]),
+            (False, {}),
+            (True, {}),
+            (False, {1: {"ticks": 1000}}),
         ):
             with (
                 self.subTest(retry=retry),
@@ -591,8 +584,8 @@ class LiquidationPersistenceTest(TestCase):
                 ),
                 patch.object(
                     phoenix_archive,
-                    "get_phoenix_response",
-                    side_effect=[initial, positions, equity, positions],
+                    "market_prices",
+                    side_effect=[initial, prices],
                 ) as request,
             ):
                 snapshots.collect_history(
@@ -621,11 +614,11 @@ class LiquidationPersistenceTest(TestCase):
                     1,
                 )
                 self.assertFalse(row.json_data["liquidation_exposure"]["retryable"])
-                self.assertEqual(request.call_count, 4)
+                self.assertEqual(request.call_count, 2)
                 snapshots.collect_history(
                     self.symbol, self.hour, self.hour + pd.Timedelta(hours=1)
                 )
-                self.assertEqual(request.call_count, 4)
+                self.assertEqual(request.call_count, 2)
 
     def test_archive_history_tries_older_usable_anchors(self):
         data = fixture("quicknode/liquidation-history.json.gz")
@@ -682,32 +675,13 @@ class LiquidationPersistenceTest(TestCase):
         self.assertEqual(estimate.read_state()["anchor"], data["anchor"])
         self.assertEqual(query.call_count, 16)
 
-    def test_phoenix_daily_pages_are_shared_across_chunks_but_refreshed_next_run(self):
+    def test_phoenix_prices_are_bulk_reads_and_retry_fetches_fresh_inputs(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
-        reference, replay, equity, positions = phoenix_history_inputs(self.hour)
+        reference, replay, prices = phoenix_history_inputs(self.hour)
         start, end = (
             self.hour - pd.Timedelta(hours=1),
             self.hour + pd.Timedelta(hours=1),
-        )
-        equity.append(
-            {
-                **equity[0],
-                **{
-                    key: equity[0][key] - 3600
-                    for key in ("timestamp", "startTime", "endTime")
-                },
-            }
-        )
-        point = positions[0]["points"][0]
-        positions[0]["points"].append(
-            {
-                **point,
-                **{
-                    key: point[key] - 3600
-                    for key in ("timestamp", "startTime", "endTime")
-                },
-            }
         )
         snapshots.persist(
             self.symbol,
@@ -730,6 +704,7 @@ class LiquidationPersistenceTest(TestCase):
                     "open_interest_value": 2000,
                     "json_data": {
                         "cohort_replay_validated": True,
+                        "cohort_replay_version": 2,
                         "trade_position_flow_validated": True,
                     },
                 },
@@ -747,12 +722,12 @@ class LiquidationPersistenceTest(TestCase):
             ) as fetch,
             patch.object(
                 phoenix_archive,
-                "get_phoenix_response",
+                "market_prices",
                 side_effect=[
-                    equity,
-                    positions,
-                    [{**point, "value": 40} for point in equity],
-                    positions,
+                    prices,
+                    prices,
+                    {1: {"ticks": 980, "funding": 2}},
+                    {1: {"ticks": 980, "funding": 2}},
                 ],
             ) as request,
         ):
@@ -989,43 +964,32 @@ class RecoverableLiquidationTest(SimpleTestCase):
                         list(map(Decimal, values)),
                     )
 
-    def test_phoenix_native_hourly_fixture_uses_boundary_values_and_raw_lot_units(self):
-        data = fixture("phoenix/liquidation-history.json.gz")
-        parameters = phoenix_parameters.decode_parameters(
-            fixture("phoenix/risk-parameters.json.gz")
+    def test_phoenix_equity_includes_other_markets_funding_and_profit_discount(self):
+        hour = pd.Timestamp("2026-11-29T12:00Z")
+        parameters, replay, prices = phoenix_history_inputs(hour)
+        markets = parameters["markets"]
+        markets["ALT"] = {**markets["BTC"], "upnl_factor": 5000}
+        replay["assets"]["2"] = {"symbol": "ALT", "tick_size": 1, "decimals": 0}
+        account = replay["portfolios"]["01" * 32]
+        account["positions"]["2"] = [2, -180, 7]
+        prices[2] = {"ticks": 100, "funding": 10}
+        converted = phoenix_archive.replayed_account(
+            account, replay["assets"], prices, markets, 0
         )
-        markets, quote_decimals = parameters["markets"], parameters["quote_decimals"]
-        hour = pd.Timestamp("2026-11-17T12:00Z")
-        account = phoenix_archive.historical_account(
-            data["equity"], data["positions"], hour, Decimal("-12.3281"), markets
-        )
-        result = phoenix_archive.observe(account, markets, quote_decimals)
-        self.assertEqual(result["price"], Decimal(64973))
-        self.assertEqual(
-            result["buffers"],
-            list(
-                map(
-                    Decimal,
-                    (
-                        "44277.286555",
-                        "36163.855742",
-                        "28050.424930",
-                        "19936.994117",
-                        "11836.045506",
-                        "3722.614694",
-                    ),
-                )
-            ),
-        )
+        # Cash 60 + unrealized ALT profit 20 - unsettled ALT funding 6.
+        self.assertEqual(converted["equity"], 74)
+        observed = phoenix_archive.observe(converted, markets, 0)
+        # Half the initial margin: 25 BTC + 5 ALT; discount half of ALT's profit.
+        self.assertEqual(observed["buffers"][0], 34)
         state = {
-            "sizes": {"account": "-12.3281"},
-            "accounts": {"account": account},
+            "sizes": {"account": "1"},
+            "accounts": {"account": converted},
             "markets": markets,
-            "quote_decimals": quote_decimals,
+            "quote_decimals": 0,
             "reference_timestamp": hour,
             "parameters_timestamp": hour + pd.Timedelta(days=14),
             "available_at": hour + pd.Timedelta(days=14),
-            "input_source": "native_history",
+            "input_source": "solana_portfolio_replay",
         }
         result = phoenix_archive.summarize_state(state)
         self.assertFalse(result["summary"]["parameters_observed_before_hour"])
@@ -1114,67 +1078,40 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 )
 
     def test_phoenix_history_requires_complete_matching_portfolio_inputs(self):
-        markets = {
-            "BTC": {
-                "tick_size": 1,
-                "decimals": 0,
-                "tiers": [(1000, 20, 0)] * 4,
-                "upnl_factor": 10000,
-                "maintenance_factor": 5000,
-            }
-        }
         hour = pd.Timestamp("2026-11-29T12:00Z")
-        clock = {
-            "timestamp": int(hour.timestamp()),
-            "startTime": int(hour.timestamp()) - 3600,
-            "endTime": int(hour.timestamp()) - 1,
-        }
+        parameters, replay, prices = phoenix_history_inputs(hour)
         for sign in (1, -1):
-            native = [
-                {
-                    "symbol": "BTC",
-                    "tickSize": 1,
-                    "baseDecimals": 0,
-                    "points": [
-                        {
-                            **clock,
-                            "baseLots": sign,
-                            "virtualQuoteLots": -sign * 1000,
-                            "markPrice": 1000,
-                        }
-                    ],
-                }
-            ]
-            values = [{**clock, "value": 60, "spotCollaterals": None}]
-            historical = phoenix_archive.historical_account(
-                values, native, hour, Decimal(sign), markets
-            )
+            account = {"collateral": 60, "positions": {"1": [sign, -sign * 1000, 2]}}
+
+            def calculate(account=account):
+                return phoenix_archive.replayed_account(
+                    account, replay["assets"], prices, parameters["markets"], 0
+                )
+
             expected = {
                 "equity": Decimal(60),
                 "positions": {
                     "BTC": {"size": sign, "quote": -sign * 1000, "ticks": 1000}
                 },
             }
-            self.assertEqual(historical, expected)
-            buffers = phoenix_archive.observe(historical, markets, 0)["buffers"]
+            self.assertEqual(calculate(), expected)
+            buffers = phoenix_archive.observe(expected, parameters["markets"], 0)[
+                "buffers"
+            ]
             self.assertGreater(buffers[0], 0)
             self.assertLess(buffers[-1], 0)
-            self.assertIn(
-                "unknown",
-                phoenix_archive.historical_account(
-                    values, native, hour, Decimal(2 * sign), markets
-                ),
-            )
-            self.assertIn(
-                "unknown",
-                phoenix_archive.historical_account(
-                    [], native, hour, Decimal(sign), markets
-                ),
-            )
-            values[0]["spotCollaterals"] = [{"asset": "BTC"}]
-            self.assertEqual(
-                phoenix_archive.historical_account(
-                    values, native, hour, Decimal(sign), markets
-                )["unknown"],
-                "unsupported_spot_collateral",
-            )
+            # A spot cap with zero balance is not unsupported exposure.
+            account["positions"][str(0xFFFF0000)] = [0, 1000, 0]
+            self.assertEqual(calculate(), expected)
+            account["positions"][str(0xFFFF0000)][0] = 1
+            self.assertEqual(calculate()["unknown"], "unsupported_spot_collateral")
+            del account["positions"][str(0xFFFF0000)]
+            account["positions"]["1"][2] = None
+            self.assertEqual(calculate()["unknown"], "missing_funding_basis")
+            account["positions"]["1"][2] = 2
+            mark = prices.pop(1)
+            self.assertEqual(calculate()["unknown"], "incomplete_portfolio_inputs")
+            prices[1] = mark
+            replay["assets"]["1"]["tick_size"] = 2
+            self.assertEqual(calculate()["unknown"], "changed_market_units")
+            replay["assets"]["1"]["tick_size"] = 1

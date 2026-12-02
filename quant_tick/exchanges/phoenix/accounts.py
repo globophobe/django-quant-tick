@@ -1,8 +1,9 @@
-"""Atomic position snapshots from Phoenix account layouts (rise-public f67e8b4).
+"""Atomic portfolio snapshots from Phoenix account layouts (rise-public eb1f1f8).
 
 The GTI identifies hot traders whose authoritative positions live in the ATB;
-their trader accounts can contain stale copies. Cold positions come from trader
-accounts. Tree structure, account identities and both sides of native OI must
+their trader accounts can contain stale copies. Hot cash comes from the GTI;
+cold cash and positions come from trader accounts. Keep cash-only accounts for
+reverse replay. Tree structure, account identities and both sides of native OI must
 reconcile. Additional GTI/ATB arenas require a decoder extension and fail closed.
 """
 
@@ -14,6 +15,7 @@ from decimal import Decimal
 import pyarrow as pa
 
 from .events import PROGRAM, decode58
+from .portfolios import LOCKED_DEPOSIT, compact
 
 ACCOUNT_TYPES = (
     "global_configuration",
@@ -143,10 +145,9 @@ def decode_snapshot(result, symbol):
             count, capacity = unpack("QQ", data, 224)
             if count > capacity or len(data) != 240 + capacity * 40:
                 raise ValueError("Invalid Phoenix trader position map")
-            if count or unpack("I", data, 96)[0] & 1:
-                if data[24:56] != decode58(key):
-                    raise ValueError("Phoenix trader identity mismatch")
-                traders[key] = data
+            if data[24:56] != decode58(key):
+                raise ValueError("Phoenix trader identity mismatch")
+            traders[key] = data
         elif kind:
             if kind in globals_by_kind:
                 raise ValueError("Duplicate Phoenix snapshot index")
@@ -169,14 +170,19 @@ def decode_snapshot(result, symbol):
     metadata = market(globals_by_kind["perp_asset_map"][1], symbol, quote_decimals)
     gti = tree(globals_by_kind["global_trader_index"][1], "32s", 16)
     atb = tree(globals_by_kind["active_trader_buffer"][1], "II", 64)
-    hot_keys, positions = set(), {}
+    hot_keys, positions, portfolios = set(), {}, {}
     for (key,), state in gti.values():
         if not unpack("I", state, 8)[0] & 1:
             raise ValueError("Phoenix GTI contains a cold trader")
         hot_keys.add(key)
+        portfolios[key] = {"collateral": unpack("q", state, 0)[0], "positions": {}}
     for (trader_index, asset), position in atb.values():
         if trader_index not in gti:
             raise ValueError("Orphan Phoenix active position")
+        if asset != LOCKED_DEPOSIT:
+            portfolios[gti[trader_index][0][0]]["positions"][asset] = unpack(
+                "qqq", position, 0
+            )
         if asset == metadata["asset_id"]:
             (size,) = unpack("q", position, 0)
             if size:
@@ -187,6 +193,7 @@ def decode_snapshot(result, symbol):
             continue
         if unpack("I", data, 96)[0] & 1:
             raise ValueError("Phoenix hot trader is missing from GTI")
+        portfolios[address] = {"collateral": unpack("q", data, 88)[0], "positions": {}}
         (count,) = unpack("Q", data, 224)
         assets = set()
         for index in range(count):
@@ -195,16 +202,40 @@ def decode_snapshot(result, symbol):
             if asset in assets:
                 raise ValueError("Duplicate Phoenix trader asset")
             assets.add(asset)
+            if asset != LOCKED_DEPOSIT:
+                portfolios[address]["positions"][asset] = unpack(
+                    "qqq", data, 248 + index * 40
+                )
             if asset == metadata["asset_id"] and size:
                 positions[address] = size
     long_lots = sum(max(size, 0) for size in positions.values())
     short_lots = sum(max(-size, 0) for size in positions.values())
     if long_lots != short_lots or long_lots != metadata["open_interest_lots"]:
         raise ValueError("Phoenix snapshot positions do not reconcile with native OI")
+    data = globals_by_kind["perp_asset_map"][1]
+    assets = {}
+    for index in range(unpack("I", data, 32)[0]):
+        offset = 48 + index * 1584
+        meta = data[offset + 16 : offset + 1584]
+        if meta[1450] or meta[-1] != 0:
+            continue
+        tick_size, lower, decimals, _, upper = unpack("QHbBH", meta, 936)
+        asset = lower | upper << 16
+        if not tick_size or not -18 <= decimals <= 18 or asset in assets:
+            raise ValueError("Invalid Phoenix portfolio market units")
+        assets[asset] = {
+            "symbol": data[offset : offset + 16].rstrip(b"\0").decode("ascii"),
+            "tick_size": tick_size,
+            "decimals": decimals,
+        }
     return {
         "slot": slot,
         "positions": positions,
-        "history_address": globals_by_kind["active_trader_buffer"][0],
+        "history_address": globals_by_kind["global_trader_index"][0],
+        "price_history_address": globals_by_kind["perp_asset_map"][0],
+        "quote_decimals": quote_decimals,
+        "portfolios": {key.hex(): compact(row) for key, row in portfolios.items()},
+        "assets": {str(key): value for key, value in assets.items()},
         **metadata,
     }
 

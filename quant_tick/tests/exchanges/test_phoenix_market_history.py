@@ -1,5 +1,6 @@
 import base64
 import gzip
+import hashlib
 import json
 import os
 import struct
@@ -23,6 +24,8 @@ from quant_tick.exchanges.phoenix import (
     accounts,
     events,
     history,
+    portfolio_prices,
+    portfolios,
     positioning,
     snapshots,
 )
@@ -946,6 +949,18 @@ class PhoenixHistoryCollectionTest(TestCase):
                         "base_lot_decimals": 4,
                         "positions": {a: 6, b: 4, c: -10},
                         "history_address": "buffer",
+                        "price_history_address": "prices",
+                        "quote_decimals": 6,
+                        "assets": {
+                            "2": {"symbol": "BTC", "tick_size": 1, "decimals": 4}
+                        },
+                        "portfolios": {
+                            key.hex(): {
+                                "collateral": 0,
+                                "positions": {"2": [size, 0, 0]},
+                            }
+                            for key, size in {a: 6, b: 4, c: -10}.items()
+                        },
                     },
                     self.end + timedelta(minutes=10),
                     self.end + timedelta(minutes=10),
@@ -1055,6 +1070,10 @@ class PhoenixHistoryCollectionTest(TestCase):
                 self.snapshot.reset_mock()
                 snapshot, _, _ = self.snapshot.return_value
                 snapshot["positions"] = {a: sign * 4, b: sign * 4, c: -sign * 8}
+                snapshot["portfolios"] = {
+                    key.hex(): {"collateral": 0, "positions": {"2": [size, 0, 0]}}
+                    for key, size in snapshot["positions"].items()
+                }
                 self.snapshot.return_value = (
                     snapshot,
                     end + timedelta(minutes=10),
@@ -1240,6 +1259,59 @@ class PhoenixHistoryCollectionTest(TestCase):
         self.snapshot.assert_not_called()
         self.assertEqual(PerpetualStatsData.objects.count(), 2)
 
+    def test_position_only_checkpoint_is_replaced_only_after_successful_replay(self):
+        writer = history.PhoenixPositionHistory(self.symbol)
+        writer.load(self.end)
+        writer.rewind(self.end)
+        state = writer.replay.dump()
+        old = {
+            key: value
+            for key, value in state.items()
+            if key not in {"portfolios", "assets"}
+        }
+        old.update(version=1, history_address="old-buffer")
+        raw = json.dumps(old).encode()
+        checkpoint = Checkpoint.objects.create(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=self.end,
+            json_data={"version": 1, "sha256": hashlib.sha256(raw).hexdigest()},
+        )
+        checkpoint.file_data.save("state.json.gz", ContentFile(gzip.compress(raw)))
+        old_name = checkpoint.file_data.name
+        with (
+            patch.object(Checkpoint, "save", side_effect=RuntimeError("failed write")),
+            self.assertRaisesRegex(RuntimeError, "failed write"),
+        ):
+            writer.save(self.end, state)
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.read_state(), old)
+        self.assertTrue(default_storage.exists(old_name))
+        with self.captureOnCommitCallbacks(execute=True):
+            writer.save(self.end, state)
+            self.assertTrue(default_storage.exists(old_name))
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.read_state(), state)
+        self.assertNotIn("portfolios", checkpoint.json_data)
+        self.assertNotIn("assets", checkpoint.json_data)
+        self.assertFalse(default_storage.exists(old_name))
+        unknown = deepcopy(state)
+        unknown["portfolios"][self.accounts[0].hex()]["positions"]["2"][2] = None
+        unknown["assets"]["999"] = {
+            "symbol": "new-market",
+            "tick_size": 1,
+            "decimals": 4,
+        }
+        writer.save(self.end, unknown)
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.read_state(), state)
+        altered = deepcopy(state)
+        altered["portfolios"][self.accounts[0].hex()]["collateral"] += 1
+        with self.assertRaisesRegex(ValueError, "continuity"):
+            writer.save(self.end, altered)
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.read_state(), state)
+
     def test_inline_checkpoints_move_to_files_without_losing_resume_state(self):
         history.PhoenixPositionHistory(self.symbol).load(self.end)
         saved = Checkpoint.objects.get()
@@ -1424,7 +1496,7 @@ class PhoenixHistoryCollectionTest(TestCase):
                     transactions.insert(0, transfer)
                 perpetual_stats(self.symbol, self.start, end, retry=True)
                 self.snapshot.assert_called_once()
-                self.head.assert_called_once()
+                self.assertEqual(self.head.call_count, 2)
                 saved = PerpetualStatsData.objects.get()
                 self.assertEqual(saved.json_data["long_accounts"], 1)
                 self.assertEqual(saved.json_data["short_accounts"], 1)
@@ -1573,6 +1645,9 @@ class PhoenixPositioningTest(SimpleTestCase):
             case = self.fixture["transactions"][signature]
             with self.subTest(kind=kind):
                 decoded = events.transaction_events(case["transaction"], signature)
+                compared_kinds = {
+                    item["kind"] for group in case["events"] for item in group
+                }
                 normalized = [
                     [
                         {
@@ -1580,6 +1655,7 @@ class PhoenixPositioningTest(SimpleTestCase):
                             for key, value in item.items()
                         }
                         for item in group
+                        if item["kind"] in compared_kinds
                     ]
                     for group in decoded
                 ]
@@ -1879,3 +1955,126 @@ class PhoenixPositioningTest(SimpleTestCase):
             request.return_value = {"id": signature, "result": None}
             with self.assertRaisesRegex(ValueError, "omitted"):
                 solana.transaction(signature)
+
+
+class PhoenixPortfolioReplayTest(SimpleTestCase):
+    def fixture(self, name):
+        path = Path(__file__).parents[1] / "fixtures/phoenix" / name
+        return json.loads(gzip.decompress(path.read_bytes()))
+
+    def test_accounting_and_resume_match_independent_mainnet_snapshots(self):
+        data = self.fixture("portfolio-replay.json.gz")
+        replay = portfolios.PortfolioReplay(data["after"], data["assets"])
+        for index, tx in enumerate(data["transactions"]):
+            groups, _ = history.decode_transaction(tx, data["history_address"])
+            replay.undo(groups)
+            if index == len(data["transactions"]) // 2:
+                replay = portfolios.PortfolioReplay(
+                    json.loads(json.dumps(replay.dump())), replay.assets
+                )
+
+        # Flat positions have no economically meaningful funding basis.
+        def normalize(rows):
+            for row in rows.values():
+                for pos in row["positions"].values():
+                    if not pos[0]:
+                        pos[2] = None
+            return {
+                key: row
+                for key, row in rows.items()
+                if row["collateral"] or row["positions"]
+            }
+
+        self.assertEqual(normalize(replay.dump()), normalize(data["before"]))
+        txs = data["transactions"]
+        first_change = next(
+            i
+            for i, tx in enumerate(txs)
+            if any(
+                event["kind"] == "PnL"
+                for group in history.decode_transaction(tx, data["history_address"])[0]
+                for event in group
+            )
+        )
+        broken = portfolios.PortfolioReplay(data["after"], data["assets"])
+        with self.assertRaisesRegex(ValueError, "continuity"):
+            for i, tx in enumerate(txs):
+                if i != first_change:
+                    broken.undo(
+                        history.decode_transaction(tx, data["history_address"])[0]
+                    )
+
+    def test_queued_and_paid_withdrawals_match_program_execution_balances(self):
+        data = self.fixture("withdrawal-accounting.json.gz")
+        user = events.decode58(data["trader"]).hex()
+        for step in data["steps"]:
+            with self.subTest(instruction=step["instruction"], amount=step["amount"]):
+                replay = portfolios.PortfolioReplay(
+                    {user: {"collateral": step["after"], "positions": {}}}, {}
+                )
+                tx = step["transaction"]
+                replay.undo(
+                    events.transaction_events(tx, tx["transaction"]["signatures"][0])
+                )
+                self.assertEqual(
+                    replay.dump().get(user, {"collateral": 0})["collateral"],
+                    step["before"],
+                )
+
+    def test_price_cutoff_uses_execution_clock_and_requires_complete_indexing(self):
+        hour = datetime(2026, 12, 1, 12, tzinfo=UTC)
+        boundary = int(hour.timestamp())
+        replay = {
+            "snapshot_slot": 120,
+            "slot": 110,
+            "price_history_address": "prices",
+            "price_history_head": {"slot": 120, "signature": "head"},
+        }
+        head = {"slot": 120, "transaction": {"signatures": ["head"]}}
+        rows = [
+            {"slot": slot, "clock": clock, "price": price, "funding": funding}
+            for slot, clock, price, funding in (
+                (110, boundary, 200, 8),
+                (109, boundary - 1, 100, None),
+                (108, boundary - 2, 99, 7),
+                (107, boundary - 301, 98, 6),
+            )
+        ]
+
+        def decode(tx, address):
+            return [
+                [
+                    {
+                        "kind": "PricesUpdated",
+                        "asset_id": 1,
+                        "mark": tx["price"],
+                        "funding": tx["funding"],
+                    }
+                ]
+            ], tx["clock"]
+
+        with (
+            patch.object(
+                portfolio_prices, "address_transactions", side_effect=[[head], rows]
+            ) as request,
+            patch.object(portfolio_prices, "decode_transaction", side_effect=decode),
+        ):
+            result = portfolio_prices.market_prices(hour, replay, {1, 2})
+        self.assertEqual(
+            result,
+            {
+                1: {
+                    "ticks": 100,
+                    "timestamp": boundary - 1,
+                    "slot": 109,
+                    "funding": 7,
+                    "funding_timestamp": boundary - 2,
+                }
+            },
+        )
+        self.assertEqual(request.call_count, 2)
+        with (
+            patch.object(portfolio_prices, "address_transactions", return_value=[]),
+            self.assertRaisesRegex(ValueError, "ledger boundary"),
+        ):
+            portfolio_prices.market_prices(hour, replay, {1})

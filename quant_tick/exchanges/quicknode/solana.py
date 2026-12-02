@@ -109,7 +109,9 @@ def latest_address_signature(address, slot):
         options["before"] = page[-1]["signature"]
 
 
-def address_transactions(address, slot, *, before=None, transaction_index=None):
+def address_transactions(
+    address, slot, *, before=None, transaction_index=None, limit=1000
+):
     """Stream finalized transactions backwards, preserving the venue's order.
 
     A saved signature is an exclusive boundary within its slot. Provider cursors
@@ -118,7 +120,7 @@ def address_transactions(address, slot, *, before=None, transaction_index=None):
     options = {
         "transactionDetails": "full",
         "sortOrder": "desc",
-        "limit": 1000,
+        "limit": limit,
         "encoding": "json",
         "maxSupportedTransactionVersion": 1,
         "commitment": "finalized",

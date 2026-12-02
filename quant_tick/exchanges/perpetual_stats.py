@@ -31,8 +31,8 @@ from .liquidation_snapshots import collect_history as collect_liquidation_histor
 from .liquidation_snapshots import collect_parameters as collect_liquidation_parameters
 from .phoenix.constants import MARKET_HISTORY_INTERVAL as PHOENIX_INTERVAL
 from .phoenix.history import PhoenixPositionHistory
-from .phoenix.liquidation_history import history_reader
 from .phoenix.market_history import phoenix_market_history
+from .phoenix.portfolios import VERSION as PHOENIX_REPLAY_VERSION
 from .quicknode.api import available as quicknode_available
 from .quicknode.market_history import quicknode_market_history
 from .quicknode.solana import available as solana_available
@@ -168,8 +168,8 @@ def perpetual_stats(
     context; the row remains partial until that hour's positioning is complete.
     Liquidation estimates are repaired independently of completed flow rows.
     Phoenix estimates require position replay to commit the hourly cohort first,
-    including the current hour's boundary. Native daily pages are shared within this
-    run so later collection and explicit retries can recover lagging history.
+    including the current hour's boundary. Cash and all-market positions share that
+    replay; liquidation prices come from the finalized historical oracle stream.
     """
     if symbol.exchange == Exchange.HYPERLIQUID and not quicknode_available():
         return
@@ -178,17 +178,11 @@ def perpetual_stats(
         return
     timestamp_from, timestamp_to = timestamp_range
     requested_timestamp_to = timestamp_to
-    history_options = (
-        {"read_history": history_reader()}
-        if symbol.exchange == Exchange.PHOENIX
-        else {}
-    )
     repair_liquidation = partial(
         collect_liquidation_history,
         symbol,
         retry=retry,
         assert_lease_owned=assert_lease_owned,
-        **history_options,
     )
     frequency = perpetual_stats_frequency(symbol)
     now = pd.Timestamp(get_current_time())
@@ -271,6 +265,7 @@ def perpetual_stats(
             if position_history is not None:
                 queryset = queryset.filter(
                     json_data__cohort_replay_validated=True,
+                    json_data__cohort_replay_version=PHOENIX_REPLAY_VERSION,
                     json_data__trade_position_flow_validated=True,
                 )
             existing = list(queryset.values_list("timestamp", flat=True))

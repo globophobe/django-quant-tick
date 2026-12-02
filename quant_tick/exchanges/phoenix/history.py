@@ -1,7 +1,7 @@
-"""Reconstruct hour-end positions backwards from an atomic account snapshot.
+"""Reconstruct hour-boundary portfolios backwards from an atomic account snapshot.
 
-The active trader buffer selects executions and position transfers, excluding
-price-only updates. Every position's after-state, market trade sequence and OI
+The global trader index selects executions, cash movements and position transfers,
+excluding price-only updates. Every position's after-state, market trade sequence and OI
 checkpoint must reconcile before undoing it. Unknown or missing history raises;
 neither native OI nor aggregate account deltas can substitute for account state.
 Before replay, the indexed head must match the latest successful transaction in
@@ -10,6 +10,8 @@ catch-up is stored separately and cannot be used as reconstructed hour-end state
 
 Checkpoints retain full replay state in compressed files, with cursor metadata
 and a checksum in the database. Existing inline states move to files when reused.
+Position-only checkpoints cannot seed portfolio replay; rebuild from a full
+snapshot and replace each old checkpoint only after its positions reconcile.
 Requested hours commit checkpoints with their statistics; intervening hours can
 save progress independently without publishing an observation. Hourly cohorts use
 the native bucket's mark price for size tiers, not the present snapshot's price.
@@ -41,6 +43,7 @@ from ..position_metrics import minute_open_interest
 from ..quicknode.solana import address_transactions, latest_address_signature
 from .accounts import cohort_values
 from .events import NONTRADE_EVENTS, PROGRAM, transaction_events
+from .portfolios import VERSION, PortfolioReplay
 from .positioning import nontrade_flows, phoenix_positioning
 from .snapshots import fetch_position_snapshot
 
@@ -115,9 +118,11 @@ def decode_transaction(tx, address):
 
 
 class ReversePositions:
+    version = 1
+
     def __init__(self, state):
         self.state = deepcopy(state)
-        if self.state.get("version") != 1:
+        if self.state.get("version") != self.version:
             raise ValueError("Unsupported Phoenix position checkpoint version")
         self.positions = {
             bytes.fromhex(key): value for key, value in self.state["positions"].items()
@@ -208,6 +213,47 @@ class ReversePositions:
             self.state["clock"] = clock
 
 
+class ReversePortfolios(ReversePositions):
+    version = VERSION
+
+    def __init__(self, state):
+        super().__init__(state)
+        self.portfolios = PortfolioReplay(
+            self.state.pop("portfolios"), self.state.pop("assets")
+        )
+        self.validate_portfolios()
+
+    def validate_portfolios(self):
+        actual = {
+            key: row["positions"].get(self.state["asset_id"], [0])[0]
+            for key, row in self.portfolios.accounts.items()
+            if row["positions"].get(self.state["asset_id"], [0])[0]
+        }
+        if actual != self.positions:
+            raise ValueError("Phoenix portfolios disagree with target positions")
+
+    def undo(self, tx, groups, clock):
+        if any(
+            event["kind"] == "Header"
+            and event["quote_lot_decimals"] != self.state["quote_decimals"]
+            for group in groups
+            for event in group
+        ):
+            raise ValueError("Phoenix historical quote units changed")
+        self.portfolios.undo(groups)
+        super().undo(tx, groups, clock)
+
+    def dump(self):
+        self.validate_portfolios()
+        return {
+            **super().dump(),
+            "portfolios": self.portfolios.dump(),
+            "assets": {
+                str(key): value for key, value in self.portfolios.assets.items()
+            },
+        }
+
+
 class PhoenixPositionHistory:
     def __init__(self, symbol, *, assert_lease_owned=None):
         self.symbol = symbol
@@ -236,21 +282,31 @@ class PhoenixPositionHistory:
             defaults={"json_data": {}},
         )
         stored = state if created else checkpoint.read_state()
-        if not created and any(
-            stored[key] != state[key]
-            for key in (
-                "version",
-                "positions",
-                "asset_id",
-                "base_lot_decimals",
-                "history_address",
-            )
-        ):
+        upgrading = (
+            not created and stored.get("version") == 1 and state["version"] == VERSION
+        )
+        keys = ["positions", "asset_id", "base_lot_decimals"]
+        if not upgrading:
+            keys += ["version", "history_address"]
+        if not created and any(stored[key] != state[key] for key in keys):
             raise ValueError(
                 "Phoenix replay disagrees with a saved position checkpoint"
             )
-        if not checkpoint.file_data:
-            raw = json.dumps(stored, separators=(",", ":")).encode()
+        if not created and not upgrading:
+            PortfolioReplay.reconcile(stored["portfolios"], state["portfolios"])
+            assets = {
+                asset
+                for row in state["portfolios"].values()
+                for asset in row["positions"]
+            }
+            if any(
+                stored["assets"].get(key) != state["assets"].get(key) for key in assets
+            ):
+                raise ValueError("Phoenix replay disagrees with saved market units")
+        improved = not created and stored.get("portfolios") != state["portfolios"]
+        if not checkpoint.file_data or upgrading or improved:
+            previous_file = checkpoint.file_data.name
+            raw = json.dumps(state, separators=(",", ":")).encode()
             checkpoint.file_data.save(
                 "state.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
             )
@@ -258,12 +314,20 @@ class PhoenixPositionHistory:
                 discard, checkpoint.file_data.storage, checkpoint.file_data.name
             )
             checkpoint.json_data = {
-                **{key: value for key, value in stored.items() if key != "positions"},
+                **{
+                    key: value
+                    for key, value in state.items()
+                    if key not in {"positions", "portfolios", "assets"}
+                },
                 "sha256": hashlib.sha256(raw).hexdigest(),
             }
             if self.assert_lease_owned is not None:
                 self.assert_lease_owned()
             checkpoint.save(update_fields=["file_data", "json_data"])
+            if previous_file:
+                transaction.on_commit(
+                    lambda: discard(checkpoint.file_data.storage, previous_file)
+                )
         if checkpoint_type is None and self.snapshot_id is not None:
             Checkpoint.objects.filter(
                 pk=self.snapshot_id, checkpoint_type=CheckpointType.PHOENIX_SNAPSHOT
@@ -276,6 +340,7 @@ class PhoenixPositionHistory:
                 symbol=self.symbol,
                 checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
                 timestamp__gte=end,
+                json_data__version=VERSION,
             )
             .order_by("timestamp")
             .first()
@@ -286,6 +351,7 @@ class PhoenixPositionHistory:
                     symbol=self.symbol,
                     checkpoint_type=CheckpointType.PHOENIX_SNAPSHOT,
                     timestamp__gt=end,
+                    json_data__version=VERSION,
                 )
                 .order_by("timestamp")
                 .first()
@@ -293,12 +359,17 @@ class PhoenixPositionHistory:
         if checkpoint is None:
             snapshot, block_time, _ = fetch_position_snapshot(self.symbol.api_symbol)
             state = {
-                "version": 1,
+                "version": VERSION,
                 "slot": snapshot["slot"],
+                "snapshot_slot": snapshot["slot"],
                 "clock": None,
                 "asset_id": snapshot["asset_id"],
                 "base_lot_decimals": snapshot["base_lot_decimals"],
                 "history_address": snapshot["history_address"],
+                "price_history_address": snapshot["price_history_address"],
+                "quote_decimals": snapshot["quote_decimals"],
+                "portfolios": snapshot["portfolios"],
+                "assets": snapshot["assets"],
                 "positions": {
                     key.hex(): value for key, value in snapshot["positions"].items()
                 },
@@ -309,6 +380,9 @@ class PhoenixPositionHistory:
                 )
             state["history_head"] = latest_address_signature(
                 state["history_address"], state["slot"]
+            )
+            state["price_history_head"] = latest_address_signature(
+                state["price_history_address"], state["snapshot_slot"]
             )
             checkpoint = self.save(
                 block_time, state, checkpoint_type=CheckpointType.PHOENIX_SNAPSHOT
@@ -334,7 +408,7 @@ class PhoenixPositionHistory:
                     state = checkpoint.read_state()
                     if not state.get("history_head"):
                         raise ValueError("Phoenix checkpoint lacks its ledger boundary")
-                    replay = ReversePositions(state)
+                    replay = ReversePortfolios(state)
                     if not checkpoint.file_data:
                         self._save(
                             checkpoint.timestamp,
@@ -455,6 +529,7 @@ class PhoenixPositionHistory:
             cohort_timestamp=end,
             cohort_available_at=end,
             cohort_replay_validated=True,
+            cohort_replay_version=VERSION,
             cohort_transaction_index=self.replay.state.get("transaction_index"),
         )
         end_oi = self.replay.open_interest()

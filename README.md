@@ -42,7 +42,7 @@ Supported exchanges
 
 ✅ Hyperliquid, with QuickNode for historical trades
 
-✅ Phoenix perpetuals REST API
+✅ Phoenix perpetuals, with QuickNode for portfolio history
 
 Installation
 ------------

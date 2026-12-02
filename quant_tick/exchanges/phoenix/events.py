@@ -1,6 +1,6 @@
 """Length-framed Phoenix perpetual event decoding for public trade statistics.
 
-Layouts follow phoenix-rise-events 0.10.2 (rise-public f67e8b4). Preserve CPI
+Layouts follow phoenix-rise-events 0.12 (rise-public eb1f1f8). Preserve CPI
 ancestry, execution order and integer lots. Known unrelated events are skipped
 using their explicit lengths; unknown variants, legacy unframed batches and
 incomplete metadata fail rather than produce partial statistics.
@@ -19,6 +19,71 @@ NONTRADE_EVENTS = {
 }
 
 LAYOUTS = {
+    9: (
+        "TraderRegistered",
+        "Q32s32sIIBB",
+        "sequence trader authority max_positions flags pda subaccount",
+    ),
+    10: (
+        "TraderCollateralTransferred",
+        "32sQ32sQQq32sQQq",
+        "authority amount src_trader src_sequence src_prev_slot src_balance dst_trader dst_sequence dst_prev_slot dst_balance",
+    ),
+    13: (
+        "TraderFundsDeposited",
+        "32s32sQIqQQ",
+        "trader authority amount flags balance sequence prev_slot",
+    ),
+    14: (
+        "TraderFundsWithdrawn",
+        "32s32sQQQQQQQQ",
+        "trader authority amount sequence prev_slot budget queue_size queued_amount queue_sequence queue_prev_slot",
+    ),
+    15: (
+        "TraderFundsWithdrawnEnqueued",
+        "32s32sQQQQQQQQ",
+        "trader authority amount sequence prev_slot budget queue_size queued_amount queue_sequence queue_prev_slot",
+    ),
+    16: (
+        "TraderFundsWithdrawnDropped",
+        "32s32sQQQQQQQQ",
+        "trader authority amount sequence prev_slot budget queue_size queued_amount queue_sequence queue_prev_slot",
+    ),
+    17: (
+        "TraderWithdrawCancelled",
+        "32s32sQQQQQ",
+        "trader authority amount sequence prev_slot queue_sequence queue_prev_slot",
+    ),
+    18: (
+        "TraderFundingSettled",
+        "32s16sIqqq",
+        "trader symbol asset_id funding_payment funding balance",
+    ),
+    30: (
+        "LiquidationTransferSummary",
+        "32s32sIqqQ",
+        "liquidatee liquidator total_transfers liquidatee_collateral_change liquidator_collateral_change haircut",
+    ),
+    36: (
+        "WithdrawStateTransition",
+        "32sQBBBHI",
+        "trader amount from_state to_state reason transition_count node_index",
+    ),
+    43: (
+        "TraderFundsWithdrawnFeePayment",
+        "32s32sQQQQQ",
+        "trader authority fee sequence prev_slot queue_sequence queue_prev_slot",
+    ),
+    68: (
+        "SpotCollateralWithdrawn",
+        "I32s32s32sQQBBBQQQQ",
+        "asset_id trader authority destination amount excess withdraw_excess self_cpi flow balance global_balance sequence prev_slot",
+    ),
+    73: (
+        "LockedDepositChanged",
+        "32sQQQQ",
+        "trader old_locked old_consumed new_locked new_consumed",
+    ),
     0: ("SlotContext", "QQ", "timestamp slot"),
     1: (
         "Header",
@@ -123,6 +188,33 @@ def event(data):
     if tag in LAYOUTS:
         name, fmt, names = LAYOUTS[tag]
         result = reader.fields(fmt, names)
+    elif tag == 29:
+        name = "PricesUpdated"
+        result = {"oracle_signer": reader.optional("32s")}
+        result.update(reader.fields("16sI", "symbol asset_id"))
+        for key, fmt in (
+            ("bid", "Q"),
+            ("ask", "Q"),
+            ("last", "Q"),
+            ("spot", "Q"),
+            ("perp", "Q"),
+            ("diff", "q"),
+        ):
+            result[key] = reader.optional(fmt)
+        result["mark"] = reader.read("Q")[0]
+        result["funding"] = reader.optional("q")
+        result["settled_contribution"] = reader.optional("q")
+        reader.optional("16s")
+        result.update(reader.fields("QQ", "sequence prev_slot"))
+    elif tag == 67:
+        name = "SpotCollateralDeposited"
+        result = reader.fields(
+            "I32s32sQQ", "asset_id trader authority amount requested_amount"
+        )
+        result["binding_cap"] = reader.optional("B")
+        result.update(
+            reader.fields("BQQQQ", "flow balance global_balance sequence prev_slot")
+        )
     elif tag == 8:
         name = "MarketSummary"
         result = reader.fields("16sIQ", "symbol asset_id open_interest")

@@ -23,6 +23,7 @@ from quant_tick.signals.files import discard
 
 from .liquidation_exposure import VERSION
 from .phoenix import liquidation_history as phoenix_archive
+from .phoenix.portfolios import VERSION as PHOENIX_REPLAY_VERSION
 from .phoenix.risk_parameters import fetch_parameters
 from .quicknode import liquidation as archive
 from .quicknode.solana import available as solana_available
@@ -135,9 +136,7 @@ def collect_parameters(symbol, *, assert_lease_owned=None):
     )
 
 
-def collect_history(
-    symbol, start, end, *, retry=False, read_history=None, assert_lease_owned=None
-):
+def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None):
     if symbol.api_symbol != "BTC":
         return
     if symbol.exchange not in (Exchange.HYPERLIQUID, Exchange.PHOENIX):
@@ -154,7 +153,7 @@ def collect_history(
         )
         if symbol.exchange == Exchange.PHOENIX:
             completed = completed.filter(
-                json_data__liquidation_exposure__input_source="native_history",
+                json_data__liquidation_exposure__input_source="solana_portfolio_replay",
                 json_data__liquidation_exposure__retryable=False,
             )
         pending.difference_update(completed.values_list("timestamp", flat=True))
@@ -163,12 +162,12 @@ def collect_history(
     if symbol.exchange == Exchange.HYPERLIQUID:
         candidates = archive.anchors(min(pending), max(pending) + pd.Timedelta(hours=1))
     else:
-        read_history = read_history or phoenix_archive.history_reader()
         candidates = dict(
             Checkpoint.objects.filter(
                 symbol=symbol,
                 checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
                 timestamp__in=pending,
+                json_data__version=PHOENIX_REPLAY_VERSION,
             ).values_list("timestamp", "pk")
         )
         if (
@@ -224,7 +223,6 @@ def collect_history(
                 hour,
                 replay,
                 parameters.read_state(),
-                read_history=read_history,
                 assert_lease_owned=assert_lease_owned,
             )
         if state is not None:
