@@ -759,9 +759,7 @@ class LiquidationPersistenceTest(TestCase):
             now,
         )
 
-    @patch.dict(
-        os.environ, {"QUICKNODE_SOLANA_URL": "https://example.quiknode.pro/test"}
-    )
+    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
     def test_phoenix_missing_history_recovers_on_ordinary_and_explicit_retries(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
@@ -923,9 +921,7 @@ class LiquidationPersistenceTest(TestCase):
             self.assertEqual(Checkpoint.objects.get().pk, estimate.pk)
             self.assertEqual(estimate.read_state(), previous)
 
-    @patch.dict(
-        os.environ, {"QUICKNODE_SOLANA_URL": "https://example.quiknode.pro/test"}
-    )
+    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
     def test_phoenix_prices_are_bulk_reads_and_retry_fetches_fresh_inputs(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
