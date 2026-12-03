@@ -70,8 +70,8 @@ def hyperliquid_candles(
     """Prefer native bars, filling absent completed intervals from QuickNode.
 
     Provider errors propagate; they are not evidence of absent history.
-    Native observations always win overlaps. Frame coverage_start records the
-    earliest interval actually requested from either available provider.
+    Native observations always win overlaps. Frame coverage_start records where
+    absent bars can be removed, accounting for retention at request completion.
     """
     frame = native_hyperliquid_candles(
         api_symbol, timestamp_from, timestamp_to, resolution
@@ -128,6 +128,11 @@ def fill_quicknode_candles(
     return result
 
 
+def _native_retention_start(interval_ms):
+    start = to_millis(get_current_time()) - interval_ms * CANDLE_MAX_RESULTS
+    return start - start % interval_ms
+
+
 def native_hyperliquid_candles(
     api_symbol, timestamp_from, timestamp_to, resolution="1m"
 ):
@@ -137,10 +142,7 @@ def native_hyperliquid_candles(
     start_ms = to_millis(timestamp_from)
     end_ms = to_millis(timestamp_to)
     if interval != "1M":
-        retention_start = (
-            to_millis(get_current_time()) - interval_ms * CANDLE_MAX_RESULTS
-        )
-        start_ms = max(start_ms, retention_start - retention_start % interval_ms)
+        start_ms = max(start_ms, _native_retention_start(interval_ms))
     cursor = start_ms
     chunk_ms = interval_ms * CANDLE_MAX_RESULTS
     rows = []
@@ -160,11 +162,16 @@ def native_hyperliquid_candles(
         next_cursor = max(cursor + interval_ms, last_open_ms + interval_ms)
         cursor = chunk_end if next_cursor <= cursor else next_cursor
 
+    coverage_start = start_ms
+    if interval != "1M":
+        coverage_start = max(coverage_start, _native_retention_start(interval_ms))
     if not rows:
         empty = DataFrame(
             columns=["timestamp", "open", "high", "low", "close", "notional"]
         ).set_index("timestamp")
-        empty.attrs["coverage_start"] = pd.Timestamp(start_ms, unit="ms", tz="UTC")
+        empty.attrs["coverage_start"] = pd.Timestamp(
+            coverage_start, unit="ms", tz="UTC"
+        )
         return empty
 
     df = DataFrame(
@@ -190,5 +197,5 @@ def native_hyperliquid_candles(
         df.to_dict("records"),
         reverse=False,
     )
-    frame.attrs["coverage_start"] = pd.Timestamp(start_ms, unit="ms", tz="UTC")
+    frame.attrs["coverage_start"] = pd.Timestamp(coverage_start, unit="ms", tz="UTC")
     return frame

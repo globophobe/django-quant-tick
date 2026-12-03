@@ -3,7 +3,7 @@ from datetime import datetime
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
@@ -73,8 +73,9 @@ class ExchangeCandleData(models.Model):
 
         Adapters may set coverage_start on the frame when the requested prefix
         is unavailable. Missing bars inside the covered range are still removed.
+        Returned bars before that boundary replace only their observed timestamps.
         """
-        timestamp_from = max(
+        coverage_start = max(
             timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
         )
         rows = []
@@ -121,6 +122,13 @@ class ExchangeCandleData(models.Model):
                 frequency,
                 timestamp_from,
                 timestamp_to,
+            ).filter(
+                Q(timestamp__gte=coverage_start)
+                | Q(
+                    timestamp__in=[
+                        row.timestamp for row in rows if row.timestamp < coverage_start
+                    ]
+                )
             ).delete()
             cls.objects.bulk_create(rows)
 

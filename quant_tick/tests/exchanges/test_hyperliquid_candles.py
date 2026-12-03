@@ -218,6 +218,67 @@ class HyperliquidCandleTest(SimpleTestCase):
 
 
 class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
+    def test_retry_preserves_candles_aging_out_during_native_request(self):
+        before = pd.Timestamp("2026-12-03T12:00:59Z")
+        after = before + pd.Timedelta("1s")
+        cutoff = before.floor("min") - pd.Timedelta(minutes=5000)
+        end = cutoff + pd.Timedelta("3min")
+        for returned_edge in (False, True):
+            with self.subTest(returned_edge=returned_edge):
+                symbol = self.get_hyperliquid_symbol()
+                original = self.get_candle_data(
+                    *pd.date_range(cutoff, end, freq="min", inclusive="left")
+                )
+                ExchangeCandleData.write(symbol, 1, cutoff, end, original)
+                clock = [before]
+
+                def response(*args, clock=clock, returned_edge=returned_edge):
+                    clock[0] = after
+                    timestamps = [cutoff + pd.Timedelta("2min")]
+                    if returned_edge:
+                        timestamps.insert(0, cutoff)
+                    return [
+                        {
+                            "t": int(ts.timestamp() * 1000),
+                            "o": "7",
+                            "h": "7",
+                            "l": "7",
+                            "c": "7",
+                            "v": "10",
+                            "n": 1,
+                        }
+                        for ts in timestamps
+                    ]
+
+                with (
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.available",
+                        return_value=False,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                        side_effect=lambda clock=clock: clock[0],
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                        side_effect=response,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.quicknode_candles"
+                    ) as paid,
+                ):
+                    exchange_candles(symbol, cutoff, end, resolution="1m", retry=True)
+                paid.assert_not_called()
+                rows = list(ExchangeCandleData.objects.filter(symbol=symbol))
+                self.assertEqual(
+                    [row.timestamp for row in rows],
+                    [cutoff, cutoff + pd.Timedelta("2min")],
+                )
+                self.assertEqual(
+                    rows[0].close, Decimal(7) if returned_edge else Decimal("1.5")
+                )
+                self.assertEqual(rows[-1].close, Decimal(7))
+
     @patch.dict(os.environ, {"QUICKNODE_API_KEY": ""})
     def test_retry_preserves_history_before_provider_coverage(self):
         now = pd.Timestamp("2026-12-02T12:00:00Z")
