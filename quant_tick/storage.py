@@ -2,6 +2,7 @@ import datetime
 import logging
 import warnings
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -398,6 +399,19 @@ def clean_trade_data_with_non_existing_files(
 def clean_unlinked_trade_data_files(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> None:
+    """Remove orphan files after the enclosing database transaction commits.
+
+    A rollback can restore references hidden by an uncommitted replacement, so
+    defer both reference discovery and deletion until those references are final.
+    """
+    transaction.on_commit(
+        partial(_clean_unlinked_trade_data_files, symbol, timestamp_from, timestamp_to)
+    )
+
+
+def _clean_unlinked_trade_data_files(
+    symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
+) -> None:
     """List storage, then recheck references under the writers' symbol lock."""
     logger.info(_("Checking unlinked trade data files"))
 
@@ -497,12 +511,24 @@ def _clean_overlapping_trade_data_rows(
             )
             next_progress_year += 1
 
-        deleted += TradeData.objects.cleanup(
-            symbol,
-            row.timestamp,
-            row.timestamp + coverage_delta,
-            cleanup_frequency,
-        )
+        with TradeData.storage_transaction(symbol):
+            if (
+                not TradeData.objects.select_for_update()
+                .filter(
+                    pk=row.pk,
+                    symbol=symbol,
+                    timestamp=row.timestamp,
+                    frequency=row.frequency,
+                )
+                .exists()
+            ):
+                continue
+            deleted += TradeData.objects.cleanup(
+                symbol,
+                row.timestamp,
+                row.timestamp + coverage_delta,
+                cleanup_frequency,
+            )
 
     return deleted
 
@@ -510,18 +536,18 @@ def _clean_overlapping_trade_data_rows(
 def clean_trade_data_overlaps(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> int:
-    """Delete lower-frequency rows already covered by higher-frequency TradeData."""
+    """Delete finer rows only while their covering row still exists under lock."""
     logger.info(_("Checking overlapping trade data rows"))
 
     daily_rows = list(
         TradeData.objects.overlapping(
             symbol, timestamp_from, timestamp_to, Frequency.DAY
-        ).only("timestamp")
+        ).only("timestamp", "frequency")
     )
     hourly_rows = list(
         TradeData.objects.overlapping(
             symbol, timestamp_from, timestamp_to, Frequency.HOUR
-        ).only("timestamp")
+        ).only("timestamp", "frequency")
     )
 
     deleted = _clean_overlapping_trade_data_rows(

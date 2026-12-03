@@ -7,9 +7,11 @@ from unittest.mock import patch
 
 import pandas as pd
 from django.core.files.base import ContentFile
+from django.core.management import call_command
 from django.db import IntegrityError, OperationalError, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 
+from quant_tick import storage as trade_storage
 from quant_tick.constants import FileData, Frequency, SampleType
 from quant_tick.lib import (
     get_current_time,
@@ -26,7 +28,7 @@ from quant_tick.storage import (
     convert_trade_data_to_daily,
 )
 
-from .base import BaseSymbolTest, BaseWriteTradeDataTest
+from .base import BaseRandomTradeTest, BaseSymbolTest, BaseWriteTradeDataTest
 
 
 class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
@@ -153,11 +155,12 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(data.get_data_frame(FileData.RAW).equals(raw))
         for storage, name in source_files:
             self.assertTrue(storage.exists(name))
-        clean_unlinked_trade_data_files(
-            symbol,
-            timestamp_from,
-            timestamp_from + pd.Timedelta("1h"),
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            clean_unlinked_trade_data_files(
+                symbol,
+                timestamp_from,
+                timestamp_from + pd.Timedelta("1h"),
+            )
         for storage, name in source_files:
             self.assertFalse(storage.exists(name))
         candle = data.json_data["candle"]
@@ -389,11 +392,12 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         )
         following.raw_data.save("data.parquet", ContentFile(b"following"), save=True)
 
-        clean_unlinked_trade_data_files(
-            symbol,
-            day_from + pd.Timedelta("12h"),
-            day_from + pd.Timedelta("1d"),
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            clean_unlinked_trade_data_files(
+                symbol,
+                day_from + pd.Timedelta("12h"),
+                day_from + pd.Timedelta("1d"),
+            )
 
         self.assertFalse(raw_storage.exists(orphan_name))
         for row in (early, current, late, following):
@@ -423,7 +427,10 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                     )
             return listdir(directory)
 
-        with patch.object(storage, "listdir", side_effect=replace_then_list):
+        with (
+            patch.object(storage, "listdir", side_effect=replace_then_list),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             clean_unlinked_trade_data_files(symbol, start, end)
 
         replacement = TradeData.objects.get(symbol=symbol)
@@ -440,7 +447,111 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
 @override_settings(
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
-class TradeStorageConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+class TradeStorageConcurrencyTest(
+    BaseRandomTradeTest, BaseSymbolTest, TransactionTestCase
+):
+    def test_overlap_cleanup_rechecks_covering_row_after_complete_replacement(self):
+        for covering, frequency, count in (
+            (Frequency.HOUR, Frequency.MINUTE, 60),
+            (Frequency.DAY, Frequency.HOUR, 24),
+        ):
+            with self.subTest(covering=covering):
+                self.check_covering_replacement(covering, frequency, count)
+
+    def check_covering_replacement(self, covering, frequency, count):
+        symbol = self.get_symbol()
+        start = self.timestamp_from
+        end = start + pd.Timedelta(minutes=covering)
+        step = pd.Timedelta(minutes=frequency)
+        raw = pd.DataFrame(
+            [
+                self.get_random_trade(
+                    timestamp=start + index * step, notional=Decimal(1)
+                )
+                for index in range(count)
+            ]
+        )
+        candles = raw[["timestamp", "notional"]].set_index("timestamp")
+        original = TradeData.write(symbol, start, end, candles, raw_trades=raw)[0]
+        self.assertTrue(original.ok)
+        cleanup = trade_storage._clean_overlapping_trade_data_rows
+        replacements = []
+
+        def replace_then_clean(*, rows, **kwargs):
+            if rows and not replacements:
+                for index in range(count):
+                    lower = start + index * step
+                    replacements.extend(
+                        TradeData.write(
+                            symbol, lower, lower + step, candles, raw_trades=raw
+                        )
+                    )
+            return cleanup(rows=rows, **kwargs)
+
+        with patch.object(
+            trade_storage,
+            "_clean_overlapping_trade_data_rows",
+            side_effect=replace_then_clean,
+        ):
+            deleted = clean_trade_data_overlaps(symbol, start, end)
+        self.assertEqual(deleted, 0)
+        rows = list(TradeData.objects.filter(symbol=symbol))
+        self.assertEqual(len(rows), count)
+        self.assertTrue(all(row.ok for row in rows))
+        self.assertTrue(all(row.frequency == frequency for row in rows))
+        for row in rows:
+            self.assertFalse(row.get_data_frame(FileData.RAW).empty)
+
+    def test_cleanup_inside_outer_transaction_preserves_files_until_commit(self):
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                symbol = self.get_symbol(save_raw=True, save_aggregated=True)
+                start = self.timestamp_from
+                end = start + pd.Timedelta("1min")
+                raw = pd.DataFrame(
+                    [self.get_random_trade(timestamp=start, notional=Decimal(1))]
+                )
+                candles = raw[["timestamp", "notional"]].set_index("timestamp")
+                original = TradeData.write(symbol, start, end, candles, raw_trades=raw)[
+                    0
+                ]
+                self.assertTrue(original.ok)
+                storage = original.raw_data.storage
+                with transaction.atomic():
+                    replacement = TradeData.write(
+                        symbol, start, end, candles, raw_trades=raw
+                    )[0]
+                    call_command(
+                        "clean_trade_data",
+                        "--code-name",
+                        symbol.code_name,
+                        "--date-from",
+                        start.strftime("%Y-%m-%d"),
+                        "--time-from",
+                        start.strftime("%H:%M"),
+                        "--date-to",
+                        end.strftime("%Y-%m-%d"),
+                        "--time-to",
+                        end.strftime("%H:%M"),
+                    )
+                    for field in symbol.trade_data_fields:
+                        self.assertTrue(storage.exists(getattr(original, field).name))
+                    if rollback:
+                        transaction.set_rollback(True)
+                saved = TradeData.objects.get(symbol=symbol)
+                self.assertEqual(saved.pk, original.pk if rollback else replacement.pk)
+                self.assertTrue(saved.ok)
+                for field in symbol.trade_data_fields:
+                    self.assertFalse(saved.get_data_frame(field).empty)
+                    self.assertEqual(
+                        storage.exists(getattr(original, field).name), rollback
+                    )
+                clean_unlinked_trade_data_files(symbol, start, end)
+                for field in symbol.trade_data_fields:
+                    self.assertEqual(
+                        storage.exists(getattr(replacement, field).name), not rollback
+                    )
+
     def test_cleanup_coordinates_with_uncommitted_uploads(self):
         for rollback in (False, True):
             with self.subTest(rollback=rollback):
