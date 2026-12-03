@@ -50,10 +50,13 @@ def resample_candles(
     Their traded windows use observed prices and totals; wholly quiet windows
     remain absent. Other sources require every constituent candle. Observed
     timestamps must be unique and aligned to the source grid in either mode.
+    Malformed timestamps raise instead of looking like absent provider data.
     """
     if data_frame.empty:
         return data_frame
     frame = data_frame.copy()
+    if not frame.index.is_unique:
+        raise ValueError("Duplicate source candle timestamps.")
     source_resolution_minutes = source_resolution_minutes or _infer_resolution_minutes(
         frame.index
     )
@@ -62,18 +65,18 @@ def resample_candles(
     if resolution_minutes % source_resolution_minutes != 0:
         raise ValueError("resolution_minutes must be a multiple of source resolution")
     expected_rows = resolution_minutes // source_resolution_minutes
-    frame["_source_timestamp"] = frame.index
-    frame["_aligned"] = frame.index == frame.index.floor(
-        f"{source_resolution_minutes}min"
-    )
+    if not (frame.index == frame.index.floor(f"{source_resolution_minutes}min")).all():
+        raise ValueError(
+            f"Source candle timestamps are not aligned to {source_resolution_minutes} minutes."
+        )
     frame.index = frame.index.floor(f"{resolution_minutes}min")
     frame.index.name = "timestamp"
-    groups = frame.groupby(level=0)
-    counts = groups["_source_timestamp"].nunique()
-    valid = groups["_aligned"].all() & (groups.size() == counts)
-    if not missing_candles_are_zero:
-        valid &= counts == expected_rows
-    complete = counts[valid].index
+    counts = frame.groupby(level=0).size()
+    complete = (
+        counts.index
+        if missing_candles_are_zero
+        else counts[counts == expected_rows].index
+    )
     complete = complete[
         complete + pd.Timedelta(minutes=resolution_minutes) <= timestamp_to
     ]

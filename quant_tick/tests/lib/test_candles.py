@@ -358,8 +358,11 @@ class ResampleCandleTest(SimpleTestCase):
         extra = pd.concat([complete, off_grid.iloc[-1:]])
         for frame in (off_grid, duplicate, extra):
             for sparse in (False, True):
-                with self.subTest(timestamps=list(frame.index), sparse=sparse):
-                    result = resample_candles(
+                with (
+                    self.subTest(timestamps=list(frame.index), sparse=sparse),
+                    self.assertRaisesRegex(ValueError, "[Dd]uplicate|aligned"),
+                ):
+                    resample_candles(
                         frame,
                         timestamp_from=start,
                         timestamp_to=start + pd.Timedelta(hours=8),
@@ -367,7 +370,6 @@ class ResampleCandleTest(SimpleTestCase):
                         source_resolution_minutes=60,
                         missing_candles_are_zero=sparse,
                     )
-                    self.assertTrue(result.empty)
 
     def test_resample_candles_keeps_complete_windows_and_skips_partial_tail(self):
         timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
