@@ -512,15 +512,22 @@ def _clean_overlapping_trade_data_rows(
             next_progress_year += 1
 
         with TradeData.storage_transaction(symbol):
-            if (
-                not TradeData.objects.select_for_update()
+            covering = (
+                TradeData.objects.select_for_update()
                 .filter(
                     pk=row.pk,
                     symbol=symbol,
                     timestamp=row.timestamp,
                     frequency=row.frequency,
                 )
-                .exists()
+                .only(*FileData)
+                .first()
+            )
+            if covering is None:
+                continue
+            files = (getattr(covering, field) for field in FileData)
+            if any(
+                field.name and not field.storage.exists(field.name) for field in files
             ):
                 continue
             deleted += TradeData.objects.cleanup(
@@ -536,7 +543,11 @@ def _clean_overlapping_trade_data_rows(
 def clean_trade_data_overlaps(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> int:
-    """Delete finer rows only while their covering row still exists under lock."""
+    """Delete finer rows only while the covering row and its files exist under lock.
+
+    Empty partitions have no file references. Named files must all exist before
+    removing finer data, even if a file type is no longer enabled on the symbol.
+    """
     logger.info(_("Checking overlapping trade data rows"))
 
     daily_rows = list(

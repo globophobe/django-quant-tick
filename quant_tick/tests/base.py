@@ -183,8 +183,9 @@ class BaseWriteTradeDataTest(BaseRandomTradeTest, BaseSymbolTest):
     def tearDown(self):
         self.file_cleanup.__exit__(None, None, None)
         # Files
-        for obj in TradeData.objects.all():
-            obj.delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            for obj in TradeData.objects.all():
+                obj.delete()
         # Directories
         test_path = Path("test-trades")
         for obj in Symbol.objects.all():

@@ -14,6 +14,7 @@ from django.test import TestCase, TransactionTestCase, override_settings
 from quant_tick import storage as trade_storage
 from quant_tick.constants import FileData, Frequency, SampleType
 from quant_tick.lib import (
+    aggregate_trades,
     get_current_time,
     get_min_time,
     get_next_time,
@@ -32,7 +33,7 @@ from .base import BaseRandomTradeTest, BaseSymbolTest, BaseWriteTradeDataTest
 
 
 class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
-    def test_clean_trade_data_overlaps_deletes_hourly_and_minute_rows(self):
+    def test_clean_trade_data_overlaps_deletes_empty_hourly_and_minute_rows(self):
         symbol = self.get_symbol()
         day_from = get_min_time(self.timestamp_from, "1d")
         hour_from = day_from + pd.Timedelta("12h")
@@ -42,16 +43,19 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
             symbol=symbol,
             timestamp=day_from,
             frequency=Frequency.DAY,
+            ok=True,
         )
         TradeData.objects.create(
             symbol=symbol,
             timestamp=hour_from,
             frequency=Frequency.HOUR,
+            ok=True,
         )
         TradeData.objects.create(
             symbol=symbol,
             timestamp=minute_from,
             frequency=Frequency.MINUTE,
+            ok=True,
         )
 
         deleted = clean_trade_data_overlaps(
@@ -68,7 +72,7 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(rows[0].timestamp, day_from)
         self.assertEqual(rows[0].frequency, Frequency.DAY)
 
-    def test_clean_trade_data_overlaps_deletes_minute_rows_covered_by_hourly_row(self):
+    def test_clean_trade_data_overlaps_deletes_empty_minute_rows_covered_by_hour(self):
         symbol = self.get_symbol()
         day_from = get_min_time(self.timestamp_from, "1d")
         hour_from = day_from + pd.Timedelta("6h")
@@ -78,11 +82,13 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
             symbol=symbol,
             timestamp=hour_from,
             frequency=Frequency.HOUR,
+            ok=True,
         )
         TradeData.objects.create(
             symbol=symbol,
             timestamp=minute_from,
             frequency=Frequency.MINUTE,
+            ok=True,
         )
 
         deleted = clean_trade_data_overlaps(
@@ -450,6 +456,137 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
 class TradeStorageConcurrencyTest(
     BaseRandomTradeTest, BaseSymbolTest, TransactionTestCase
 ):
+    def test_overlap_cleanup_preserves_finer_rows_when_covering_files_are_missing(self):
+        for covering, frequency, count in (
+            (Frequency.HOUR, Frequency.MINUTE, 60),
+            (Frequency.DAY, Frequency.HOUR, 24),
+        ):
+            for missing in (None, FileData.RAW, FileData.AGGREGATED):
+                with self.subTest(covering=covering, missing=missing):
+                    symbol = self.get_symbol(save_raw=True, save_aggregated=True)
+                    start = self.timestamp_from
+                    end = start + pd.Timedelta(minutes=covering)
+                    step = pd.Timedelta(minutes=frequency)
+                    raw = pd.DataFrame(
+                        [
+                            self.get_random_trade(
+                                timestamp=start + index * step, notional=Decimal(1)
+                            )
+                            for index in range(count)
+                        ]
+                    )
+                    candles = raw[["timestamp", "notional"]].set_index("timestamp")
+                    larger = TradeData.write(
+                        symbol, start, end, candles, raw_trades=raw
+                    )[0]
+                    self.assertTrue(larger.ok)
+                    finer = []
+                    for index in range(count):
+                        frame = raw.iloc[[index]]
+                        finer.append(
+                            TradeData.objects.create(
+                                symbol=symbol,
+                                timestamp=start + index * step,
+                                frequency=frequency,
+                                ok=True,
+                                raw_data=TradeData.prepare_data(frame),
+                                aggregated_data=TradeData.prepare_data(
+                                    aggregate_trades(frame)
+                                ),
+                            )
+                        )
+                    if missing:
+                        field = getattr(larger, missing)
+                        field.storage.delete(field.name)
+                    call_command(
+                        "clean_trade_data",
+                        "--code-name",
+                        symbol.code_name,
+                        "--date-from",
+                        start.strftime("%Y-%m-%d"),
+                        "--time-from",
+                        start.strftime("%H:%M"),
+                        "--date-to",
+                        end.strftime("%Y-%m-%d"),
+                        "--time-to",
+                        end.strftime("%H:%M"),
+                    )
+                    expected = finer if missing else [larger]
+                    rows = list(TradeData.objects.filter(symbol=symbol))
+                    self.assertEqual(
+                        [row.pk for row in rows], [row.pk for row in expected]
+                    )
+                    for row in rows:
+                        self.assertTrue(row.ok)
+                        for field in symbol.trade_data_fields:
+                            self.assertFalse(row.get_data_frame(field).empty)
+                    if not missing:
+                        self.assertEqual(
+                            len(rows[0].get_data_frame(FileData.RAW)), count
+                        )
+                        for row in finer:
+                            for field in symbol.trade_data_fields:
+                                deleted = getattr(row, field)
+                                self.assertFalse(deleted.storage.exists(deleted.name))
+
+    def test_missing_file_cleanup_preserves_surviving_files_until_commit(self):
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                symbol = self.get_symbol(
+                    save_raw=True, save_aggregated=True, significant_trade_filter=1
+                )
+                start = self.timestamp_from
+                end = start + pd.Timedelta("1h")
+                raw = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=start, price=Decimal(100), notional=Decimal(1)
+                        )
+                    ]
+                )
+                candles = raw[["timestamp", "notional"]].set_index("timestamp")
+                original = TradeData.write(symbol, start, end, candles, raw_trades=raw)[
+                    0
+                ]
+                self.assertTrue(original.ok)
+                original.raw_data.storage.delete(original.raw_data.name)
+                surviving = (FileData.AGGREGATED, FileData.FILTERED)
+                for field in surviving:
+                    self.assertFalse(original.get_data_frame(field).empty)
+                with transaction.atomic():
+                    call_command(
+                        "clean_trade_data",
+                        "--code-name",
+                        symbol.code_name,
+                        "--date-from",
+                        start.strftime("%Y-%m-%d"),
+                        "--time-from",
+                        start.strftime("%H:%M"),
+                        "--date-to",
+                        end.strftime("%Y-%m-%d"),
+                        "--time-to",
+                        end.strftime("%H:%M"),
+                    )
+                    self.assertFalse(TradeData.objects.filter(pk=original.pk).exists())
+                    for field in surviving:
+                        stored = getattr(original, field)
+                        self.assertTrue(stored.storage.exists(stored.name))
+                        self.assertFalse(original.get_data_frame(field).empty)
+                    if rollback:
+                        transaction.set_rollback(True)
+                self.assertEqual(
+                    TradeData.objects.filter(pk=original.pk).exists(), rollback
+                )
+                if rollback:
+                    restored = TradeData.objects.get(pk=original.pk)
+                    self.assertTrue(restored.ok)
+                    for field in surviving:
+                        self.assertFalse(restored.get_data_frame(field).empty)
+                else:
+                    for field in surviving:
+                        deleted = getattr(original, field)
+                        self.assertFalse(deleted.storage.exists(deleted.name))
+
     def test_overlap_cleanup_rechecks_covering_row_after_complete_replacement(self):
         for covering, frequency, count in (
             (Frequency.HOUR, Frequency.MINUTE, 60),
