@@ -27,6 +27,49 @@ class BitfinexCandleTest(SimpleTestCase):
         self.assertEqual(target_minutes, 720)
         self.assertEqual(fetch_time_frame, "12h")
 
+    def test_pagination_does_not_repeat_inclusive_boundary_candles(self):
+        start = pd.Timestamp("2026-04-01T00:00:00Z")
+        end = start + pd.Timedelta("6min")
+        source = [
+            [
+                int((start + pd.Timedelta(minutes=minute)).timestamp() * 1000),
+                "100",
+                "100",
+                "100",
+                "100",
+                str(quantity),
+            ]
+            for minute, quantity in ((4, 3), (2, 7), (0, 5))
+        ]
+
+        def response(get_url, url, *, timestamp_from, pagination_id):
+            return [row for row in source if row[0] <= pagination_id][:2]
+
+        for resolution in ("1m", "2m"):
+            with (
+                self.subTest(resolution=resolution),
+                patch("quant_tick.exchanges.bitfinex.candles.CANDLE_MAX_RESULTS", 2),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0
+                ),
+                patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
+                    side_effect=response,
+                ) as request,
+            ):
+                frame = bitfinex_candles("tBTCUSD", start, end, resolution=resolution)
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(
+                request.call_args.kwargs["pagination_id"], source[1][0] - 1
+            )
+            self.assertEqual(
+                frame.index.tolist(), list(pd.date_range(start, periods=3, freq="2min"))
+            )
+            self.assertEqual(
+                frame.notional.tolist(), [Decimal(5), Decimal(7), Decimal(3)]
+            )
+
     def test_bitfinex_candles_resamples_to_requested_2h_resolution(self):
         timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
         timestamp_to = datetime(2026, 4, 1, 2, tzinfo=UTC)

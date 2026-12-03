@@ -55,7 +55,8 @@ def get_bitfinex_candle_pagination_id(
     """Get Bitfinex candle pagination ID."""
     data = data or []
     if len(data):
-        return data[-1][0]
+        # The end parameter is inclusive.
+        return data[-1][0] - 1
 
 
 def get_bitfinex_candle_timestamp(candle: dict) -> datetime:
