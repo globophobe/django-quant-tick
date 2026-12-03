@@ -74,6 +74,8 @@ class ExchangeCandleData(models.Model):
         Adapters may set coverage_start on the frame when the requested prefix
         is unavailable. Missing bars inside the covered range are still removed.
         Returned bars before that boundary replace only their observed timestamps.
+        Existing observations whose closing boundary is outside the replacement
+        window remain untouched, just as incomplete incoming bars are excluded.
         """
         coverage_start = max(
             timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
@@ -122,7 +124,7 @@ class ExchangeCandleData(models.Model):
                 frequency,
                 timestamp_from,
                 timestamp_to,
-            ).filter(
+            ).filter(timestamp__lte=timestamp_to - interval).filter(
                 Q(timestamp__gte=coverage_start)
                 | Q(
                     timestamp__in=[

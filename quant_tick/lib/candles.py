@@ -36,14 +36,15 @@ def candles_to_data_frame(
 
 
 def validate_candle_timestamps(
-    index: pd.DatetimeIndex, resolution_minutes: int | None
+    index: pd.DatetimeIndex, resolution_minutes: int | None, *, offset_minutes: int = 0
 ) -> None:
     """Reject malformed timestamps before interpreting absent candles as gaps."""
     if not index.is_unique:
         raise ValueError("Duplicate source candle timestamps.")
     if index.empty or not resolution_minutes:
         return
-    if not (index == index.floor(f"{resolution_minutes}min")).all():
+    shifted = index - pd.Timedelta(minutes=offset_minutes)
+    if not (shifted == shifted.floor(f"{resolution_minutes}min")).all():
         raise ValueError(
             f"Source candle timestamps are not aligned to {resolution_minutes} minutes."
         )

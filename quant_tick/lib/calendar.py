@@ -143,10 +143,15 @@ def get_interval_inclusive_end(
     return ts_to if timestamp_from <= ts_to else timestamp_to
 
 
-def get_complete_interval_end(timestamp_to: datetime, value: str | int) -> datetime:
-    """Floor an end timestamp to the last complete fixed interval boundary."""
+def get_complete_interval_end(
+    timestamp_to: datetime, value: str | int, *, offset_minutes: int = 0
+) -> datetime:
+    """Floor the end on a fixed grid, with an optional offset from the Unix epoch."""
     minutes = parse_fixed_resolution_minutes(value)
-    return to_pydatetime(pd.Timestamp(timestamp_to).floor(f"{minutes}min"))
+    offset = pd.Timedelta(minutes=offset_minutes)
+    return to_pydatetime(
+        (pd.Timestamp(timestamp_to) - offset).floor(f"{minutes}min") + offset
+    )
 
 
 def get_interval_limit(

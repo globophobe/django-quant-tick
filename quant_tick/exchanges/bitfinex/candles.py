@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
 
@@ -7,8 +7,8 @@ from pandas import DataFrame
 from quant_tick.controllers import iter_api, throttle_api_requests
 from quant_tick.lib import (
     candles_to_data_frame,
-    get_interval_inclusive_end,
     get_interval_limit,
+    get_interval_offset,
     parse_datetime,
     parse_fixed_resolution_minutes,
     resample_candles,
@@ -41,6 +41,8 @@ BITFINEX_TIME_FRAMES_BY_MINUTES = {
 }
 
 BITFINEX_SUPPORTED_TIME_FRAMES = set(BITFINEX_TIME_FRAMES_BY_MINUTES.values()) | {"1M"}
+# Weekly opens are Monday; 14D uses the Unix epoch's Thursday grid.
+BITFINEX_CANDLE_OFFSETS = {10080: 4 * 1440}
 
 
 def get_bitfinex_candle_url(url: str, pagination_id: int) -> str:
@@ -80,8 +82,9 @@ def get_bitfinex_fetch_time_frame(
     target_minutes = parse_fixed_resolution_minutes(resolution)
     if target_minutes in BITFINEX_TIME_FRAMES_BY_MINUTES:
         return target_minutes, BITFINEX_TIME_FRAMES_BY_MINUTES[target_minutes]
+    # Resampled targets use the epoch grid, which native weekly bars do not share.
     for minutes in sorted(BITFINEX_TIME_FRAMES_BY_MINUTES, reverse=True):
-        if target_minutes % minutes == 0:
+        if minutes not in BITFINEX_CANDLE_OFFSETS and target_minutes % minutes == 0:
             return target_minutes, BITFINEX_TIME_FRAMES_BY_MINUTES[minutes]
     return target_minutes, "1m"
 
@@ -95,7 +98,8 @@ def fetch_bitfinex_candles(
     log_format: str | None = None,
 ) -> DataFrame:
     """Fetch Bitfinex candles."""
-    ts_to = get_interval_inclusive_end(timestamp_from, timestamp_to, time_frame)
+    # Fetch the whole half-open window so malformed final opens are validated too.
+    ts_to = timestamp_to - timedelta(milliseconds=1)
     max_results = get_interval_limit(
         timestamp_from,
         ts_to,
@@ -155,18 +159,29 @@ def bitfinex_candles(
         time_frame=fetch_time_frame,
         log_format=log_format,
     )
-    if (
-        target_minutes is None
-        or parse_fixed_resolution_minutes(fetch_time_frame) == target_minutes
-    ):
-        # Calendar intervals retain the venue's anchor; require UTC midnight.
-        validate_candle_timestamps(data_frame.index, min(target_minutes or 1440, 1440))
+    if data_frame.empty:
         return data_frame
+    source_minutes = (
+        None
+        if fetch_time_frame == "1M"
+        else parse_fixed_resolution_minutes(fetch_time_frame)
+    )
+    validate_candle_timestamps(
+        data_frame.index,
+        source_minutes or 1440,
+        offset_minutes=BITFINEX_CANDLE_OFFSETS.get(source_minutes, 0),
+    )
+    if source_minutes is None and not (data_frame.index.day == 1).all():
+        raise ValueError("Source candle timestamps are not aligned to calendar months.")
+    if target_minutes is None or source_minutes == target_minutes:
+        return data_frame.loc[
+            data_frame.index + get_interval_offset(fetch_time_frame) <= timestamp_to
+        ]
     return resample_candles(
         data_frame,
         timestamp_from=timestamp_from,
         timestamp_to=timestamp_to,
         resolution_minutes=target_minutes,
-        source_resolution_minutes=parse_fixed_resolution_minutes(fetch_time_frame),
+        source_resolution_minutes=source_minutes,
         missing_candles_are_zero=True,
     )

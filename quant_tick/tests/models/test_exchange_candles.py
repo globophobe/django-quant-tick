@@ -133,3 +133,15 @@ class ExchangeCandleDataTest(BaseSymbolTest, TestCase):
         rows = list(ExchangeCandleData.objects.filter(symbol=symbol))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].timestamp, timestamp_from)
+
+        # A completed later observation remains readable when retry ends inside it.
+        ExchangeCandleData.write(
+            symbol, 60, timestamp_from, timestamp_from + pd.Timedelta("2h"), data
+        )
+        later = ExchangeCandleData.objects.get(
+            symbol=symbol, timestamp=timestamp_from + pd.Timedelta("1h")
+        )
+        ExchangeCandleData.write(
+            symbol, 60, timestamp_from, timestamp_to, data.iloc[:1]
+        )
+        self.assertTrue(ExchangeCandleData.objects.filter(pk=later.pk).exists())

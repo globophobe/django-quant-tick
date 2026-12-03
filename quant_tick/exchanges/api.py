@@ -7,6 +7,7 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
     get_complete_interval_end,
+    get_range,
     iter_chunks,
     iter_missing,
     parse_fixed_resolution_minutes,
@@ -24,6 +25,7 @@ from .binance_futures.funding import (
     get_binance_futures_funding_interval,
 )
 from .bitfinex import bitfinex_candles, bitfinex_funding, bitfinex_trades
+from .bitfinex.candles import BITFINEX_CANDLE_OFFSETS
 from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
@@ -475,7 +477,14 @@ def exchange_candles(
     if timestamp_range is None:
         return
     timestamp_from, timestamp_to = timestamp_range
-    timestamp_to = get_complete_interval_end(timestamp_to, frequency)
+    offset_minutes = (
+        BITFINEX_CANDLE_OFFSETS.get(frequency, 0)
+        if symbol.exchange == Exchange.BITFINEX
+        else 0
+    )
+    timestamp_to = get_complete_interval_end(
+        timestamp_to, frequency, offset_minutes=offset_minutes
+    )
     if timestamp_to <= timestamp_from:
         return
     windows = [(timestamp_from, timestamp_to)]
@@ -488,6 +497,15 @@ def exchange_candles(
                 timestamp_to,
             ).values_list("timestamp", flat=True)
         )
+        timestamps = None
+        if offset_minutes:
+            timestamps = get_range(
+                get_complete_interval_end(
+                    timestamp_from, frequency, offset_minutes=offset_minutes
+                ),
+                timestamp_to,
+                value=f"{frequency}min",
+            )
         windows = list(
             iter_missing(
                 timestamp_from,
@@ -495,6 +513,7 @@ def exchange_candles(
                 existing,
                 reverse=True,
                 value=f"{frequency}min",
+                timestamps=timestamps,
             )
         )
 
