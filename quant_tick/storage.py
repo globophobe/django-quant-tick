@@ -412,81 +412,59 @@ def clean_unlinked_trade_data_files(
 def _clean_unlinked_trade_data_files(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> None:
-    """List storage, then recheck references under the writers' symbol lock."""
+    """Scan stored day directories even after their last database row was deleted.
+
+    List files before taking the writers' symbol lock, then recheck references
+    for the whole day. Current symbol settings do not retire historical files.
+    """
     logger.info(_("Checking unlinked trade data files"))
-
-    fields = symbol.trade_data_fields
-    if not fields:
+    if timestamp_from >= timestamp_to:
         return
-
-    trade_data = TradeData.objects.filter(symbol=symbol).only(
-        *fields,
-        "timestamp",
-        "frequency",
-    )
-    t = trade_data.filter(
-        timestamp__gte=timestamp_from,
-        timestamp__lte=timestamp_to,
-    )
-
+    trade_data = TradeData.objects.filter(symbol=symbol).only(*FileData, "timestamp")
     deleted = 0
-    checked_days = 0
-    scanned_files = 0
-    mapping = {
-        k: v
-        for k, v in {
-            FileData.RAW: upload_raw_data_to,
-            FileData.AGGREGATED: upload_aggregated_data_to,
-            FileData.FILTERED: upload_filtered_data_to,
-        }.items()
-        if k in fields
-    }
-    if t.exists():
-        min_timestamp_from = t.first().timestamp
-        timestamp_from = max(timestamp_from, min_timestamp_from)
-        last = t.last()
-        max_timestamp_to = last.timestamp + pd.Timedelta(minutes=last.frequency)
-        timestamp_to = min(timestamp_to, max_timestamp_to)
-        next_progress_year = timestamp_from.year + 1
-        for daily_timestamp_from, daily_timestamp_to in iter_timeframe(
-            timestamp_from, timestamp_to, value="1d"
-        ):
-            checked_days += 1
-            directory_timestamp_from = get_min_time(
-                daily_timestamp_from,
-                "1d",
+    for file_data, upload_to in (
+        (FileData.RAW, upload_raw_data_to),
+        (FileData.AGGREGATED, upload_aggregated_data_to),
+        (FileData.FILTERED, upload_filtered_data_to),
+    ):
+        dummy = TradeData(
+            symbol=symbol, timestamp=timestamp_from, frequency=Frequency.MINUTE
+        )
+        storage = getattr(dummy, file_data).storage
+        parent = Path(upload_to(dummy, "dummy.parquet")).parent.parent
+        try:
+            directories, _files = storage.listdir(parent)
+        except FileNotFoundError:
+            continue
+        for name in sorted(directories):
+            try:
+                date = datetime.date.fromisoformat(name)
+            except ValueError:
+                continue
+            start = datetime.datetime.combine(
+                date, datetime.time.min, tzinfo=datetime.UTC
             )
-            directory_timestamp_to = directory_timestamp_from + pd.Timedelta("1d")
-            for file_data, upload_to in mapping.items():
-                dummy = TradeData(
-                    symbol=symbol,
-                    timestamp=directory_timestamp_from,
-                    frequency=Frequency.MINUTE,
-                )
-                storage = getattr(dummy, file_data).storage
-                directory = Path(upload_to(dummy, "dummy.parquet")).parent
-                __, filenames = storage.listdir(directory)
-                scanned_files += len(filenames)
-
-                with TradeData.storage_transaction(symbol):
-                    expected_files = {
-                        Path(getattr(obj, file_data).name).name
-                        for obj in trade_data.exclude(**{file_data: ""}).filter(
-                            timestamp__gte=directory_timestamp_from,
-                            timestamp__lt=directory_timestamp_to,
-                        )
-                    }
-                    for filename in filenames:
-                        if filename not in expected_files:
-                            storage.delete(Path(directory) / filename)
-                            deleted += 1
-
-            if daily_timestamp_to.year >= next_progress_year:
-                logger.info(
-                    f"{symbol!s}: checked {next_progress_year - 1}, {checked_days} items, "
-                    f"deleted {deleted} items"
-                )
-                next_progress_year = daily_timestamp_to.year + 1
+            end = start + datetime.timedelta(days=1)
+            if start >= timestamp_to or end <= timestamp_from:
+                continue
+            directory = parent / name
+            try:
+                _directories, filenames = storage.listdir(directory)
+            except FileNotFoundError:
+                continue
+            with TradeData.storage_transaction(symbol):
+                expected_files = {
+                    Path(getattr(obj, file_data).name).name
+                    for obj in trade_data.exclude(**{file_data: ""}).filter(
+                        timestamp__gte=start,
+                        timestamp__lt=end,
+                    )
+                }
+                for filename in filenames:
+                    if filename not in expected_files:
+                        storage.delete(directory / filename)
+                        deleted += 1
+    logger.info(f"{symbol!s}: deleted {deleted} unlinked trade files")
 
 
 def _clean_overlapping_trade_data_rows(
@@ -520,14 +498,23 @@ def _clean_overlapping_trade_data_rows(
                     timestamp=row.timestamp,
                     frequency=row.frequency,
                 )
-                .only(*FileData)
+                .only("ok", *FileData)
                 .first()
             )
-            if covering is None:
+            if covering is None or covering.ok is not True:
                 continue
             files = (getattr(covering, field) for field in FileData)
             if any(
                 field.name and not field.storage.exists(field.name) for field in files
+            ):
+                continue
+            finer = TradeData.objects.overlapping(
+                symbol, row.timestamp, row.timestamp + coverage_delta, cleanup_frequency
+            )
+            if any(
+                not getattr(covering, field).name
+                and finer.exclude(**{field: ""}).exists()
+                for field in FileData
             ):
                 continue
             deleted += TradeData.objects.cleanup(
@@ -543,10 +530,11 @@ def _clean_overlapping_trade_data_rows(
 def clean_trade_data_overlaps(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> int:
-    """Delete finer rows only while the covering row and its files exist under lock.
+    """Delete finer rows only under validated coverage for every stored file type.
 
-    Empty partitions have no file references. Named files must all exist before
-    removing finer data, even if a file type is no longer enabled on the symbol.
+    Recheck the covering row under lock. Named files must exist, and every file
+    type on finer rows must be preserved even when disabled on the symbol.
+    Validated empty partitions can replace only other fileless partitions.
     """
     logger.info(_("Checking overlapping trade data rows"))
 

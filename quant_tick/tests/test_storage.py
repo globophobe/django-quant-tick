@@ -456,13 +456,20 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
 class TradeStorageConcurrencyTest(
     BaseRandomTradeTest, BaseSymbolTest, TransactionTestCase
 ):
-    def test_overlap_cleanup_preserves_finer_rows_when_covering_files_are_missing(self):
+    def test_overlap_cleanup_requires_validated_coverage_for_each_file_type(self):
         for covering, frequency, count in (
             (Frequency.HOUR, Frequency.MINUTE, 60),
             (Frequency.DAY, Frequency.HOUR, 24),
         ):
-            for missing in (None, FileData.RAW, FileData.AGGREGATED):
-                with self.subTest(covering=covering, missing=missing):
+            for condition in (
+                "complete",
+                "missing_raw",
+                "missing_aggregate",
+                "invalid",
+                "unknown",
+                "aggregate_only",
+            ):
+                with self.subTest(covering=covering, condition=condition):
                     symbol = self.get_symbol(save_raw=True, save_aggregated=True)
                     start = self.timestamp_from
                     end = start + pd.Timedelta(minutes=covering)
@@ -476,10 +483,22 @@ class TradeStorageConcurrencyTest(
                         ]
                     )
                     candles = raw[["timestamp", "notional"]].set_index("timestamp")
+                    if condition == "aggregate_only":
+                        symbol.save_raw = False
                     larger = TradeData.write(
-                        symbol, start, end, candles, raw_trades=raw
+                        symbol,
+                        start,
+                        end,
+                        candles,
+                        raw_trades=raw.iloc[:1] if condition == "invalid" else raw,
                     )[0]
-                    self.assertTrue(larger.ok)
+                    self.assertEqual(larger.ok, condition != "invalid")
+                    if condition == "unknown":
+                        larger.ok = None
+                        larger.save(update_fields=["ok"])
+                    if condition == "aggregate_only":
+                        self.assertFalse(larger.raw_data.name)
+                        symbol.save_raw = True
                     finer = []
                     for index in range(count):
                         frame = raw.iloc[[index]]
@@ -495,8 +514,13 @@ class TradeStorageConcurrencyTest(
                                 ),
                             )
                         )
-                    if missing:
-                        field = getattr(larger, missing)
+                    if condition in ("missing_raw", "missing_aggregate"):
+                        field = getattr(
+                            larger,
+                            FileData.RAW
+                            if condition == "missing_raw"
+                            else FileData.AGGREGATED,
+                        )
                         field.storage.delete(field.name)
                     call_command(
                         "clean_trade_data",
@@ -511,16 +535,24 @@ class TradeStorageConcurrencyTest(
                         "--time-to",
                         end.strftime("%H:%M"),
                     )
-                    expected = finer if missing else [larger]
+                    expected = (
+                        [larger]
+                        if condition == "complete"
+                        else finer
+                        if condition.startswith("missing_")
+                        else [larger, *finer]
+                    )
                     rows = list(TradeData.objects.filter(symbol=symbol))
-                    self.assertEqual(
+                    self.assertCountEqual(
                         [row.pk for row in rows], [row.pk for row in expected]
                     )
                     for row in rows:
-                        self.assertTrue(row.ok)
+                        if row.pk != larger.pk:
+                            self.assertTrue(row.ok)
                         for field in symbol.trade_data_fields:
-                            self.assertFalse(row.get_data_frame(field).empty)
-                    if not missing:
+                            if getattr(row, field).name:
+                                self.assertFalse(row.get_data_frame(field).empty)
+                    if condition == "complete":
                         self.assertEqual(
                             len(rows[0].get_data_frame(FileData.RAW)), count
                         )
@@ -528,6 +560,80 @@ class TradeStorageConcurrencyTest(
                             for field in symbol.trade_data_fields:
                                 deleted = getattr(row, field)
                                 self.assertFalse(deleted.storage.exists(deleted.name))
+
+    def test_failed_file_deletion_is_recoverable_without_database_rows(self):
+        for failure_count in (1, 2):
+            with self.subTest(failure_count=failure_count):
+                symbol = self.get_symbol(save_raw=True, save_aggregated=True)
+                start, end = (
+                    self.timestamp_from,
+                    self.timestamp_from + pd.Timedelta("1h"),
+                )
+                raw = pd.DataFrame(
+                    [self.get_random_trade(timestamp=start, notional=Decimal(1))]
+                )
+                row = TradeData.write(
+                    symbol,
+                    start,
+                    end,
+                    raw[["timestamp", "notional"]].set_index("timestamp"),
+                    raw_trades=raw,
+                )[0]
+                self.assertTrue(row.ok)
+                storage = row.raw_data.storage
+                storage.delete(row.raw_data.name)
+                name = row.aggregated_data.name
+                outside = TradeData(
+                    symbol=symbol,
+                    timestamp=start + pd.Timedelta("1d"),
+                    frequency=Frequency.HOUR,
+                )
+                outside.raw_data.save(
+                    "outside.parquet", ContentFile(b"outside requested day"), save=False
+                )
+                delete = storage.delete
+                failures = []
+
+                def fail_delete(
+                    path,
+                    target=name,
+                    attempts=failures,
+                    limit=failure_count,
+                    remove=delete,
+                ):
+                    if str(path) == target and len(attempts) < limit:
+                        attempts.append(path)
+                        raise OSError("temporary deletion failure")
+                    return remove(path)
+
+                args = (
+                    "clean_trade_data",
+                    "--code-name",
+                    symbol.code_name,
+                    "--date-from",
+                    start.strftime("%Y-%m-%d"),
+                    "--time-from",
+                    start.strftime("%H:%M"),
+                    "--date-to",
+                    end.strftime("%Y-%m-%d"),
+                    "--time-to",
+                    end.strftime("%H:%M"),
+                )
+                with (
+                    patch.object(storage, "delete", side_effect=fail_delete),
+                    self.assertLogs("django.db.backends.base", "ERROR"),
+                ):
+                    if failure_count == 2:
+                        with self.assertRaisesRegex(OSError, "temporary deletion"):
+                            call_command(*args)
+                    else:
+                        call_command(*args)
+                self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
+                symbol.save_aggregated = False
+                symbol.save(update_fields=["save_aggregated"])
+                call_command(*args)
+                self.assertFalse(storage.exists(name))
+                self.assertTrue(storage.exists(outside.raw_data.name))
 
     def test_missing_file_cleanup_preserves_surviving_files_until_commit(self):
         for rollback in (False, True):
