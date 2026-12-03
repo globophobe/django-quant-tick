@@ -48,7 +48,8 @@ def resample_candles(
 
     Sources that omit zero-trade intervals may set missing_candles_are_zero.
     Their traded windows use observed prices and totals; wholly quiet windows
-    remain absent. Other sources require every constituent candle.
+    remain absent. Other sources require every constituent candle. Observed
+    timestamps must be unique and aligned to the source grid in either mode.
     """
     if data_frame.empty:
         return data_frame
@@ -62,14 +63,17 @@ def resample_candles(
         raise ValueError("resolution_minutes must be a multiple of source resolution")
     expected_rows = resolution_minutes // source_resolution_minutes
     frame["_source_timestamp"] = frame.index
+    frame["_aligned"] = frame.index == frame.index.floor(
+        f"{source_resolution_minutes}min"
+    )
     frame.index = frame.index.floor(f"{resolution_minutes}min")
     frame.index.name = "timestamp"
-    counts = frame.groupby(level=0)["_source_timestamp"].nunique()
-    complete = (
-        counts.index
-        if missing_candles_are_zero
-        else counts[counts == expected_rows].index
-    )
+    groups = frame.groupby(level=0)
+    counts = groups["_source_timestamp"].nunique()
+    valid = groups["_aligned"].all() & (groups.size() == counts)
+    if not missing_candles_are_zero:
+        valid &= counts == expected_rows
+    complete = counts[valid].index
     complete = complete[
         complete + pd.Timedelta(minutes=resolution_minutes) <= timestamp_to
     ]

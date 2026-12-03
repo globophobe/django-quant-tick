@@ -349,6 +349,26 @@ class ResampleCandleTest(SimpleTestCase):
 
         self.assertTrue(result.empty)
 
+    def test_resample_rejects_off_grid_and_duplicate_rows_even_for_sparse_sources(self):
+        start = datetime(2026, 4, 1, tzinfo=UTC)
+        complete = self.get_hourly_candles(start, list(range(8)))
+        off_grid = complete.copy()
+        off_grid.index = [*off_grid.index[:-1], start + pd.Timedelta(hours=6.5)]
+        duplicate = pd.concat([complete, complete.iloc[-1:]])
+        extra = pd.concat([complete, off_grid.iloc[-1:]])
+        for frame in (off_grid, duplicate, extra):
+            for sparse in (False, True):
+                with self.subTest(timestamps=list(frame.index), sparse=sparse):
+                    result = resample_candles(
+                        frame,
+                        timestamp_from=start,
+                        timestamp_to=start + pd.Timedelta(hours=8),
+                        resolution_minutes=480,
+                        source_resolution_minutes=60,
+                        missing_candles_are_zero=sparse,
+                    )
+                    self.assertTrue(result.empty)
+
     def test_resample_candles_keeps_complete_windows_and_skips_partial_tail(self):
         timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
         timestamp_to = datetime(2026, 4, 1, 16, tzinfo=UTC)
