@@ -4,10 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import Exchange, SymbolType
-from quant_tick.exchanges.api import candles_api, exchange_candles, exchange_candles_api
+from quant_tick.exchanges.api import candles_api, exchange_candles_api
 from quant_tick.exchanges.bitfinex.candles import (
     bitfinex_candles,
     get_bitfinex_fetch_time_frame,
@@ -20,52 +21,91 @@ from ..base import BaseSymbolTest
 class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
     def test_retry_preserves_saved_candles_when_source_timestamps_are_malformed(self):
         start = pd.Timestamp("2026-12-03T09:00:00Z")
-        end = start + pd.Timedelta("6min")
-        source = pd.DataFrame(
+        source = [
             [
-                {
-                    "timestamp": start + pd.Timedelta(minutes=minute),
-                    "open": Decimal(100),
-                    "high": Decimal(101),
-                    "low": Decimal(99),
-                    "close": Decimal(100),
-                    "notional": Decimal(1),
-                }
-                for minute in range(6)
+                int((start + pd.Timedelta(minutes=minute)).timestamp() * 1000),
+                "100",
+                "100",
+                "101",
+                "99",
+                "1",
             ]
-        ).set_index("timestamp")
-        symbol = self.get_symbol(exchange=Exchange.BITFINEX, api_symbol="tBTCUSD")
-        duplicate = pd.concat([source, source.iloc[[2]]])
-        off_grid = source.copy()
-        off_grid.index = [
-            *source.index[:3],
-            start + pd.Timedelta("150s"),
-            *source.index[4:],
+            for minute in reversed(range(6))
         ]
-        for malformed in (duplicate, off_grid):
-            with self.subTest(timestamps=list(malformed.index)):
-                with patch(
-                    "quant_tick.exchanges.bitfinex.candles.fetch_bitfinex_candles",
+        duplicate = [*source[:3], source[2], *source[3:]]
+        off_grid = [row.copy() for row in source]
+        off_grid[3][0] += 30_000
+        for resolution in ("1m", "2m"):
+            symbol = self.get_symbol(
+                exchange=Exchange.BITFINEX,
+                api_symbol="tBTCUSD",
+                exchange_candle_resolution=resolution,
+            )
+            args = (
+                "exchange_candles",
+                "--code-name",
+                symbol.code_name,
+                "--date-from",
+                "2026-12-03",
+                "--time-from",
+                "09:00",
+                "--date-to",
+                "2026-12-03",
+                "--time-to",
+                "10:00",
+                "--retry",
+            )
+            with (
+                patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
                     return_value=source,
-                ):
-                    exchange_candles(symbol, start, end, resolution="2m", retry=True)
+                ) as request,
+            ):
+                call_command(*args)
                 saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
-                self.assertEqual(len(saved), 3)
-                with (
-                    patch(
-                        "quant_tick.exchanges.bitfinex.candles.fetch_bitfinex_candles",
-                        return_value=malformed,
-                    ),
-                    self.assertRaisesRegex(ValueError, "[Dd]uplicate|aligned"),
-                ):
-                    exchange_candles(symbol, start, end, resolution="2m", retry=True)
-                self.assertEqual(
-                    list(ExchangeCandleData.objects.filter(symbol=symbol).values()),
-                    saved,
-                )
+                self.assertEqual(len(saved), 6 if resolution == "1m" else 3)
+                for malformed in (duplicate, off_grid):
+                    with self.subTest(resolution=resolution, source=malformed):
+                        request.return_value = malformed
+                        with self.assertRaisesRegex(ValueError, "[Dd]uplicate|aligned"):
+                            call_command(*args)
+                        self.assertEqual(
+                            list(
+                                ExchangeCandleData.objects.filter(
+                                    symbol=symbol
+                                ).values()
+                            ),
+                            saved,
+                        )
 
 
 class BitfinexCandleTest(SimpleTestCase):
+    def test_native_calendar_candles_keep_their_venue_anchors(self):
+        for time_frame, dates in (
+            ("1W", ["2026-01-05", "2026-01-12"]),
+            ("14D", ["2026-01-05", "2026-01-19"]),
+            ("1M", ["2026-01-01", "2026-02-01"]),
+        ):
+            source = pd.DataFrame(
+                {"notional": [Decimal(1), Decimal(2)]},
+                index=pd.DatetimeIndex(dates, tz=UTC, name="timestamp"),
+            )
+            with (
+                self.subTest(time_frame=time_frame),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.fetch_bitfinex_candles",
+                    return_value=source,
+                ),
+            ):
+                result = bitfinex_candles(
+                    "tBTCUSD",
+                    pd.Timestamp("2026-01-01T00:00:00Z"),
+                    pd.Timestamp("2026-03-01T00:00:00Z"),
+                    time_frame=time_frame,
+                )
+                pd.testing.assert_frame_equal(result, source)
+
     def test_get_bitfinex_fetch_time_frame_uses_hourly_fetch_for_2h(self):
         target_minutes, fetch_time_frame = get_bitfinex_fetch_time_frame("2h")
 

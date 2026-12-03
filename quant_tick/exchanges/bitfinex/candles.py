@@ -12,6 +12,7 @@ from quant_tick.lib import (
     parse_datetime,
     parse_fixed_resolution_minutes,
     resample_candles,
+    validate_candle_timestamps,
 )
 
 from .api import format_bitfinex_api_timestamp, get_bitfinex_api_response
@@ -144,7 +145,7 @@ def bitfinex_candles(
     resolution: str | int | None = None,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Resample traded intervals, accounting for omitted zero-trade source bars."""
+    """Validate native candles and resample with omitted zero-trade source bars."""
     requested = resolution if resolution is not None else time_frame
     target_minutes, fetch_time_frame = get_bitfinex_fetch_time_frame(requested)
     data_frame = fetch_bitfinex_candles(
@@ -154,9 +155,12 @@ def bitfinex_candles(
         time_frame=fetch_time_frame,
         log_format=log_format,
     )
-    if target_minutes is None:
-        return data_frame
-    if parse_fixed_resolution_minutes(fetch_time_frame) == target_minutes:
+    if (
+        target_minutes is None
+        or parse_fixed_resolution_minutes(fetch_time_frame) == target_minutes
+    ):
+        # Calendar intervals retain the venue's anchor; require UTC midnight.
+        validate_candle_timestamps(data_frame.index, min(target_minutes or 1440, 1440))
         return data_frame
     return resample_candles(
         data_frame,

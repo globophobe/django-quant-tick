@@ -35,6 +35,20 @@ def candles_to_data_frame(
     return df.iloc[::-1] if reverse else df
 
 
+def validate_candle_timestamps(
+    index: pd.DatetimeIndex, resolution_minutes: int | None
+) -> None:
+    """Reject malformed timestamps before interpreting absent candles as gaps."""
+    if not index.is_unique:
+        raise ValueError("Duplicate source candle timestamps.")
+    if index.empty or not resolution_minutes:
+        return
+    if not (index == index.floor(f"{resolution_minutes}min")).all():
+        raise ValueError(
+            f"Source candle timestamps are not aligned to {resolution_minutes} minutes."
+        )
+
+
 def resample_candles(
     data_frame: DataFrame,
     *,
@@ -55,20 +69,15 @@ def resample_candles(
     if data_frame.empty:
         return data_frame
     frame = data_frame.copy()
-    if not frame.index.is_unique:
-        raise ValueError("Duplicate source candle timestamps.")
     source_resolution_minutes = source_resolution_minutes or _infer_resolution_minutes(
         frame.index
     )
+    validate_candle_timestamps(frame.index, source_resolution_minutes)
     if not source_resolution_minutes:
         return data_frame.iloc[0:0].copy()
     if resolution_minutes % source_resolution_minutes != 0:
         raise ValueError("resolution_minutes must be a multiple of source resolution")
     expected_rows = resolution_minutes // source_resolution_minutes
-    if not (frame.index == frame.index.floor(f"{source_resolution_minutes}min")).all():
-        raise ValueError(
-            f"Source candle timestamps are not aligned to {source_resolution_minutes} minutes."
-        )
     frame.index = frame.index.floor(f"{resolution_minutes}min")
     frame.index.name = "timestamp"
     counts = frame.groupby(level=0).size()

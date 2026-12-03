@@ -36,6 +36,7 @@ from .candles import (
     has_zero_trade_candle,
     resample_candles,
     validate_aggregated_candles,
+    validate_candle_timestamps,
 )
 from .dataframe import (
     assert_type_decimal,
@@ -103,6 +104,7 @@ __all__ = [
     "to_pydatetime",
     "to_utc_datetime",
     "validate_aggregated_candles",
+    "validate_candle_timestamps",
     "validate_totals",
     "volume_filter_with_time_window",
     "zip_chunk_downloader",
