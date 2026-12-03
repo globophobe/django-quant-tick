@@ -303,9 +303,7 @@ def convert_trade_data(
 
     # Reading source files can leave the connection idle long enough to be dropped.
     close_old_connections()
-    if assert_lease_owned is not None:
-        assert_lease_owned()
-    with transaction.atomic():
+    with TradeData.storage_transaction(symbol, assert_lease_owned):
         locked_objs = list(
             TradeData.objects.select_for_update().filter(pk__in=source_state)
         )
@@ -400,7 +398,7 @@ def clean_trade_data_with_non_existing_files(
 def clean_unlinked_trade_data_files(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> None:
-    """Clean unlinked trade data files."""
+    """List storage, then recheck references under the writers' symbol lock."""
     logger.info(_("Checking unlinked trade data files"))
 
     fields = symbol.trade_data_fields
@@ -446,14 +444,6 @@ def clean_unlinked_trade_data_files(
             )
             directory_timestamp_to = directory_timestamp_from + pd.Timedelta("1d")
             for file_data, upload_to in mapping.items():
-                expected_files = {
-                    Path(getattr(obj, file_data).name).name
-                    for obj in trade_data.exclude(**{file_data: ""}).filter(
-                        timestamp__gte=directory_timestamp_from,
-                        timestamp__lt=directory_timestamp_to,
-                    )
-                }
-
                 dummy = TradeData(
                     symbol=symbol,
                     timestamp=directory_timestamp_from,
@@ -464,12 +454,18 @@ def clean_unlinked_trade_data_files(
                 __, filenames = storage.listdir(directory)
                 scanned_files += len(filenames)
 
-                should_delete = [
-                    filename for filename in filenames if filename not in expected_files
-                ]
-                for filename in should_delete:
-                    storage.delete(Path(directory) / filename)
-                    deleted += 1
+                with TradeData.storage_transaction(symbol):
+                    expected_files = {
+                        Path(getattr(obj, file_data).name).name
+                        for obj in trade_data.exclude(**{file_data: ""}).filter(
+                            timestamp__gte=directory_timestamp_from,
+                            timestamp__lt=directory_timestamp_to,
+                        )
+                    }
+                    for filename in filenames:
+                        if filename not in expected_files:
+                            storage.delete(Path(directory) / filename)
+                            deleted += 1
 
             if daily_timestamp_to.year >= next_progress_year:
                 logger.info(

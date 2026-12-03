@@ -1,6 +1,7 @@
 import datetime
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager
 from functools import cached_property, partial
 from pathlib import Path
 from uuid import uuid4
@@ -115,22 +116,22 @@ class TradeDataQuerySet(QuerySet):
         frequency: Frequency | tuple[Frequency, ...],
     ) -> int:
         """Delete overlapping rows; release their files only after commit."""
-        objs = list(self.overlapping(symbol, timestamp_from, timestamp_to, frequency))
-        if not objs:
-            return 0
-        with transaction.atomic():
+        with TradeData.storage_transaction(symbol):
+            objs = list(
+                self.overlapping(symbol, timestamp_from, timestamp_to, frequency)
+            )
             for obj in objs:
                 obj._skip_signal = True
                 obj.delete()
-        for obj in objs:
-            for file_data in FileData:
-                field = getattr(obj, file_data)
-                if field.name:
-                    transaction.on_commit(
-                        partial(field.storage.delete, field.name),
-                        using=self.db,
-                        robust=True,
-                    )
+            for obj in objs:
+                for file_data in FileData:
+                    field = getattr(obj, file_data)
+                    if field.name:
+                        transaction.on_commit(
+                            partial(field.storage.delete, field.name),
+                            using=self.db,
+                            robust=True,
+                        )
         return len(objs)
 
 
@@ -148,30 +149,45 @@ class TradeData(AbstractDataStorage):
         db_index=True,
     )
     raw_data = models.FileField(
-        _("raw data"), blank=True, max_length=255, upload_to=upload_raw_data_to
+        _("raw data"), blank=True, max_length=1024, upload_to=upload_raw_data_to
     )
     aggregated_data = models.FileField(
         _("aggregated data"),
         blank=True,
-        max_length=255,
+        max_length=1024,
         upload_to=upload_aggregated_data_to,
     )
     filtered_data = models.FileField(
         _("filtered data"),
         blank=True,
-        max_length=255,
+        max_length=1024,
         upload_to=upload_filtered_data_to,
     )
     json_data = JSONField(_("json data"), null=True)
     ok = models.BooleanField(_("ok"), null=True, default=False, db_index=True)
     objects = TradeDataQuerySet.as_manager()
 
+    @staticmethod
+    @contextmanager
+    def storage_transaction(symbol: Symbol, assert_lease_owned=None):
+        """Serialize uploads, replacements, compaction and orphan checks per symbol.
+
+        Take task leases before the symbol lock and trade-row locks after it.
+        The no-op update also takes a write lock on SQLite, where SELECT FOR
+        UPDATE cannot protect an uploaded file awaiting its database commit.
+        """
+        with transaction.atomic():
+            if assert_lease_owned is not None:
+                assert_lease_owned()
+            Symbol.objects.filter(pk=symbol.pk).update(is_active=models.F("is_active"))
+            yield
+
     @cached_property
     def file_token(self):
         return uuid4().hex
 
     def upload_path(self, directory: str, filename: str) -> str:
-        """Use distinct names so a failed replacement cannot overwrite old files."""
+        """Use immutable names with room for full-length symbol identifiers and UUIDs."""
         path = ["test-trades"] if is_test() else ["trades"]
         path += self.symbol.upload_path + [directory, self.timestamp.date().isoformat()]
         timestamp = self.timestamp.time().strftime("%H%M")
@@ -349,9 +365,7 @@ class TradeData(AbstractDataStorage):
 
         obj = TradeData(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
         try:
-            with transaction.atomic():
-                if assert_lease_owned is not None:
-                    assert_lease_owned()
+            with cls.storage_transaction(symbol, assert_lease_owned):
                 cls.objects.cleanup(
                     symbol,
                     timestamp_from,

@@ -1,11 +1,14 @@
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pandas as pd
 from django.core.files.base import ContentFile
-from django.db import IntegrityError
-from django.test import TestCase
+from django.db import IntegrityError, OperationalError, connections, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from quant_tick.constants import FileData, Frequency, SampleType
 from quant_tick.lib import (
@@ -398,6 +401,149 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(
             current.aggregated_data.storage.exists(current.aggregated_data.name)
         )
+
+    def test_unlinked_cleanup_preserves_replacement_during_storage_listing(self):
+        symbol = self.get_symbol(save_raw=True, save_aggregated=True)
+        start = get_min_time(self.timestamp_from, "1h")
+        end = start + pd.Timedelta("1h")
+        raw = self.get_raw(start)
+        candles = pd.DataFrame(
+            [{"timestamp": start, "notional": raw.notional.sum()}]
+        ).set_index("timestamp")
+        original = TradeData.write(symbol, start, end, candles, raw_trades=raw)[0]
+        storage = original.raw_data.storage
+        listdir = storage.listdir
+        replacements = []
+
+        def replace_then_list(directory):
+            if not replacements:
+                with self.captureOnCommitCallbacks(execute=True):
+                    replacements.extend(
+                        TradeData.write(symbol, start, end, candles, raw_trades=raw)
+                    )
+            return listdir(directory)
+
+        with patch.object(storage, "listdir", side_effect=replace_then_list):
+            clean_unlinked_trade_data_files(symbol, start, end)
+
+        replacement = TradeData.objects.get(symbol=symbol)
+        self.assertTrue(replacement.ok)
+        for field in symbol.trade_data_fields:
+            self.assertTrue(
+                getattr(replacement, field).storage.exists(
+                    getattr(replacement, field).name
+                )
+            )
+            self.assertFalse(replacement.get_data_frame(field).empty)
+
+
+@override_settings(
+    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+)
+class TradeStorageConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+    def test_cleanup_coordinates_with_uncommitted_uploads(self):
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                self.check_concurrent_cleanup(rollback)
+
+    def check_concurrent_cleanup(self, rollback):
+        symbol = self.get_symbol()
+        start = self.timestamp_from
+        end = start + pd.Timedelta("2min")
+
+        def write(minute):
+            raw = pd.DataFrame(
+                [
+                    {
+                        "uid": "test",
+                        "timestamp": minute,
+                        "nanoseconds": 0,
+                        "price": Decimal(100),
+                        "volume": Decimal(100),
+                        "notional": Decimal(1),
+                        "tickRule": 1,
+                        "ticks": 1,
+                    }
+                ]
+            )
+            candles = pd.DataFrame(
+                [{"timestamp": minute, "notional": Decimal(1)}]
+            ).set_index("timestamp")
+            return TradeData.write(
+                symbol, minute, minute + pd.Timedelta("1min"), candles, raw_trades=raw
+            )[0]
+
+        original = write(start)
+        storage = original.raw_data.storage
+        save, listdir = storage.save, storage.listdir
+        uploaded, listed, release = Event(), Event(), Event()
+        new_names = []
+
+        def upload(*args, **kwargs):
+            name = save(*args, **kwargs)
+            new_names.append(name)
+            uploaded.set()
+            if not release.wait(5):
+                raise TimeoutError("Test did not release the upload")
+            return name
+
+        def list_files(directory):
+            result = listdir(directory)
+            listed.set()
+            return result
+
+        def writer():
+            try:
+                with transaction.atomic():
+                    write(start + pd.Timedelta("1min"))
+                    if rollback:
+                        transaction.set_rollback(True)
+            finally:
+                connections["default"].close()
+
+        def cleaner():
+            try:
+                clean_unlinked_trade_data_files(symbol, start, end)
+            except OperationalError as error:
+                if connections["default"].vendor != "sqlite" or "locked" not in str(
+                    error
+                ):
+                    raise
+                # Shared-memory SQLite fails on contention instead of waiting.
+                return False
+            finally:
+                connections["default"].close()
+            return True
+
+        with (
+            patch.object(storage, "save", side_effect=upload),
+            patch.object(storage, "listdir", side_effect=list_files),
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            writing = workers.submit(writer)
+            try:
+                self.assertTrue(uploaded.wait(5))
+                cleaning = workers.submit(cleaner)
+                self.assertTrue(listed.wait(5))
+                try:
+                    cleaning.result(timeout=0.1)
+                except TimeoutError:
+                    pass
+                self.assertTrue(storage.exists(new_names[0]))
+            finally:
+                release.set()
+            writing.result(timeout=5)
+            if not cleaning.result(timeout=5):
+                clean_unlinked_trade_data_files(symbol, start, end)
+
+        self.assertFalse(original.get_data_frame(FileData.RAW).empty)
+        self.assertEqual(storage.exists(new_names[0]), not rollback)
+        if not rollback:
+            replacement = TradeData.objects.get(
+                symbol=symbol, timestamp=start + pd.Timedelta("1min")
+            )
+            self.assertTrue(replacement.ok)
+            self.assertFalse(replacement.get_data_frame(FileData.RAW).empty)
 
 
 class CandleCacheStorageTest(BaseSymbolTest, TestCase):

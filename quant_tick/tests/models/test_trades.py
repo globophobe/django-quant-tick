@@ -1,11 +1,14 @@
 import os
+from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
+from django.core.files.storage import InMemoryStorage
 from django.db import transaction
 from django.test import TestCase
+from storages.backends.gcloud import GoogleCloudStorage
 
 from quant_tick.constants import Exchange, FileData, Frequency, SymbolType
 from quant_tick.lib import get_min_time
@@ -596,6 +599,58 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                 clean_unlinked_trade_data_files(
                     symbol, self.timestamp_from, self.timestamp_to
                 )
+
+    def test_long_storage_paths_preserve_unique_replacement_files(self):
+        naming = GoogleCloudStorage(file_overwrite=True)
+        for length in (201, 255):
+            with self.subTest(code_name_length=length):
+                symbol = self.get_symbol(
+                    exchange=Exchange.HYPERLIQUID,
+                    api_symbol="BTC",
+                    save_raw=True,
+                    save_aggregated=length == 255,
+                    significant_trade_filter=1 if length == 255 else 0,
+                )
+                symbol.code_name = "x" * length
+                symbol.save(update_fields=["code_name"])
+                storage = InMemoryStorage()
+                with ExitStack() as patches:
+                    patches.enter_context(
+                        patch.object(
+                            storage,
+                            "get_available_name",
+                            side_effect=naming.get_available_name,
+                        )
+                    )
+                    for field in symbol.trade_data_fields:
+                        patches.enter_context(
+                            patch.object(
+                                TradeData._meta.get_field(field), "storage", storage
+                            )
+                        )
+                    original = TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        self.get_exchange_candles("10"),
+                        raw_trades=self.get_raw_validation_data("original"),
+                    )[0]
+                    with self.captureOnCommitCallbacks(execute=True):
+                        replacement = TradeData.write(
+                            symbol,
+                            self.timestamp_from,
+                            self.timestamp_to,
+                            self.get_exchange_candles("10"),
+                            raw_trades=self.get_raw_validation_data("replacement"),
+                        )[0]
+                    self.assertTrue(replacement.ok)
+                    for field in symbol.trade_data_fields:
+                        old = getattr(original, field)
+                        current = getattr(replacement, field)
+                        self.assertNotEqual(current.name, old.name)
+                        self.assertIn(replacement.file_token, current.name)
+                        self.assertFalse(storage.exists(old.name))
+                        self.assertFalse(replacement.get_data_frame(field).empty)
 
     def test_retry_aggregated_trade(self):
         symbol = self.get_symbol(save_aggregated=True)
