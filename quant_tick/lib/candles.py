@@ -243,8 +243,9 @@ def _aggregate_totals(
         data["notional"] = df.notional.sum()
         data["buyNotional"] = df.loc[is_buy, "notional"].sum()
         if "ticks" in df.columns:
-            data["ticks"] = int(df.ticks.sum())
-            data["buyTicks"] = int(df.loc[is_buy, "ticks"].sum())
+            ticks = df.ticks.fillna(1)
+            data["ticks"] = int(ticks.sum())
+            data["buyTicks"] = int(ticks.loc[is_buy].sum())
         else:
             data["ticks"] = len(df)
             data["buyTicks"] = int(is_buy.sum())

@@ -133,6 +133,22 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
             (row.raw_data.storage, row.raw_data.name) for row in source_rows
         ]
 
+        damaged = source_rows[30].raw_data
+        with damaged.storage.open(damaged.name, "rb") as stored:
+            original = stored.read()
+        with damaged.storage.open(damaged.name, "wb") as stored:
+            stored.write(TradeData.prepare_data(data_frames[30].iloc[:0]).read())
+            stored.truncate()
+        saved = list(TradeData.objects.filter(symbol=symbol).values())
+        with self.assertLogs("quant_tick.storage", level="WARNING"):
+            convert_trade_data_to_daily(
+                symbol, timestamp_from, timestamp_from + pd.Timedelta("1h")
+            )
+        self.assertEqual(list(TradeData.objects.filter(symbol=symbol).values()), saved)
+        with damaged.storage.open(damaged.name, "wb") as stored:
+            stored.write(original)
+            stored.truncate()
+
         events = []
         read_data_frame = TradeData.get_data_frame
 
@@ -269,11 +285,15 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                 self.assertEqual(flags, {"True": 1})
 
     def test_compaction_rebuilds_complete_daily_metrics_from_saved_trades(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
-                symbol = self.get_symbol(
-                    api_symbol="legacy" if legacy else "current", save_raw=True
-                )
+        for condition in (
+            "current",
+            "legacy",
+            "mixed_ticks",
+            "missing_file",
+            "truncated",
+        ):
+            with self.subTest(condition=condition):
+                symbol = self.get_symbol(api_symbol=condition, save_raw=True)
                 start = get_min_time(self.timestamp_from, "1d") - pd.Timedelta("2d")
                 end = start + pd.Timedelta("1d")
                 frames = []
@@ -285,19 +305,38 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                         frequency=Frequency.HOUR,
                         ok=True,
                     )
-                    if hour < (2 if legacy else 1):
+                    if hour < 2:
                         raw = self.get_raw(
                             timestamp, price=Decimal(1000), notional=Decimal(1)
                         )
+                        if condition == "mixed_ticks" and hour == 0:
+                            raw = raw.drop(columns="ticks")
                         frames.append(raw)
                         payload = aggregate_candle(raw)
-                        if legacy:
+                        if condition == "legacy":
                             del payload["realizedVariance"]
                         row.json_data = {"candle": payload}
-                        row.raw_data = TradeData.prepare_data(raw)
+                        if hour != 1 or condition != "missing_file":
+                            row.raw_data = TradeData.prepare_data(
+                                raw.iloc[:0]
+                                if hour == 1 and condition == "truncated"
+                                else raw
+                            )
                     row.save()
 
+                before = list(TradeData.objects.filter(symbol=symbol).values())
                 convert_trade_data_to_daily(symbol, start, end)
+                if condition in ("missing_file", "truncated"):
+                    self.assertEqual(
+                        list(TradeData.objects.filter(symbol=symbol).values()), before
+                    )
+                    repaired = TradeData.objects.get(
+                        symbol=symbol, timestamp=start + pd.Timedelta(hours=1)
+                    )
+                    repaired.raw_data.save(
+                        "repair.parquet", TradeData.prepare_data(frames[1])
+                    )
+                    convert_trade_data_to_daily(symbol, start, end)
 
                 with self.captureOnCommitCallbacks(execute=True):
                     clean_unlinked_trade_data_files(symbol, start, end)
@@ -306,6 +345,7 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                 )
                 compacted = TradeData.objects.get(symbol=symbol)
                 self.assertEqual(compacted.json_data["candle"], expected)
+                self.assertEqual(compacted.json_data["candle"]["ticks"], 2)
                 candle = TimeBasedCandle.objects.create(
                     symbol=symbol,
                     json_data={
@@ -317,6 +357,7 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                 )
                 candle.candles(start, end)
                 result = CandleData.objects.get(candle=candle)
+                self.assertEqual(result.ticks, 2)
                 self.assertEqual(
                     result.extra_data["roundVolume"], expected["roundVolume"]
                 )
@@ -611,6 +652,8 @@ class TradeStorageConcurrencyTest(
                 "corrupt_aggregate",
                 "incomplete_raw",
                 "incomplete_aggregate",
+                "misplaced_raw",
+                "misplaced_aggregate",
                 "invalid",
                 "unknown",
                 "aggregate_only",
@@ -679,15 +722,23 @@ class TradeStorageConcurrencyTest(
                         with field.storage.open(field.name, "wb") as output:
                             output.write(b"PAR1truncated")
                             output.truncate()
-                    if condition.startswith("incomplete_"):
+                    if condition.startswith(("incomplete_", "misplaced_")):
                         field = getattr(
                             larger,
                             FileData.RAW
-                            if condition == "incomplete_raw"
+                            if condition.endswith("raw")
                             else FileData.AGGREGATED,
                         )
-                        frame = raw.iloc[:1]
-                        if condition == "incomplete_aggregate":
+                        frame = (
+                            raw.copy()
+                            if condition.startswith("misplaced_")
+                            else raw.iloc[:1]
+                        )
+                        if condition.startswith("misplaced_"):
+                            frame.loc[count // 2, "timestamp"] = frame.loc[
+                                count // 2 - 1, "timestamp"
+                            ]
+                        if condition.endswith("aggregate"):
                             frame = aggregate_trades(frame)
                         with field.storage.open(field.name, "wb") as output:
                             output.write(TradeData.prepare_data(frame).read())
@@ -788,6 +839,138 @@ class TradeStorageConcurrencyTest(
                 else:
                     finer.refresh_from_db()
                     self.assertEqual(finer.json_data["candle"]["volume"], Decimal(100))
+
+    def test_daily_cleanup_combines_disjoint_and_overlapping_summary_coverage(self):
+        for overlap in (False, True):
+            for complete in (False, True):
+                with self.subTest(overlap=overlap, complete=complete):
+                    symbol = self.get_symbol(save_raw=False)
+                    start = self.timestamp_from
+                    end = start + pd.Timedelta(days=1)
+                    frames = []
+                    for hour in range(24 if overlap else 23):
+                        at = start + pd.Timedelta(hours=hour)
+                        frame = pd.DataFrame(
+                            [
+                                self.get_random_trade(
+                                    timestamp=at,
+                                    price=Decimal(100),
+                                    notional=Decimal(1),
+                                )
+                            ]
+                        )
+                        payload = (
+                            {"candle": aggregate_candle(frame)}
+                            if hour in (0, 23)
+                            else None
+                        )
+                        TradeData.objects.create(
+                            symbol=symbol,
+                            timestamp=at,
+                            frequency=60,
+                            ok=True,
+                            json_data=payload,
+                        )
+                        if hour == 0:
+                            frames.append(frame)
+                    for minute in range(60):
+                        at = start + pd.Timedelta(hours=23, minutes=minute)
+                        frame = pd.DataFrame(
+                            [
+                                self.get_random_trade(
+                                    timestamp=at,
+                                    price=Decimal(100),
+                                    notional=Decimal(1),
+                                )
+                            ]
+                        )
+                        TradeData.objects.create(
+                            symbol=symbol,
+                            timestamp=at,
+                            frequency=1,
+                            ok=True,
+                            json_data={"candle": aggregate_candle(frame)}
+                            if minute == 0
+                            else None,
+                        )
+                        if minute == 0:
+                            frames.append(frame)
+                    finer = list(TradeData.objects.filter(symbol=symbol).values())
+                    covering = TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start,
+                        frequency=1440,
+                        ok=True,
+                        json_data={
+                            "candle": aggregate_candle(
+                                pd.concat(frames) if complete else frames[0]
+                            )
+                        },
+                    )
+                    clean_trade_data_overlaps(symbol, start, end)
+                    remaining = TradeData.objects.filter(symbol=symbol).exclude(
+                        pk=covering.pk
+                    )
+                    expected = (
+                        []
+                        if complete
+                        else [
+                            row
+                            for row in finer
+                            if not overlap or row["frequency"] == 60
+                        ]
+                    )
+                    self.assertEqual(list(remaining.values()), expected)
+
+    def test_cleanup_skips_malformed_file_and_continues_to_next_hour(self):
+        symbol = self.get_symbol()
+        start = self.timestamp_from
+        finer = []
+        for hour in range(2):
+            at = start + pd.Timedelta(hours=hour)
+            frame = pd.DataFrame(
+                [
+                    self.get_random_trade(
+                        timestamp=at + pd.Timedelta(minutes=minute),
+                        price=Decimal(100),
+                        notional=Decimal(1),
+                    )
+                    for minute in range(60)
+                ]
+            )
+            TradeData.objects.create(
+                symbol=symbol,
+                timestamp=at,
+                frequency=60,
+                ok=True,
+                json_data={"candle": aggregate_candle(frame)},
+                raw_data=TradeData.prepare_data(
+                    frame.drop(columns="tickRule") if hour == 0 else frame
+                ),
+            )
+            for minute in range(60):
+                subset = frame.iloc[[minute]]
+                row = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=at + pd.Timedelta(minutes=minute),
+                    frequency=1,
+                    ok=True,
+                    json_data={"candle": aggregate_candle(subset)},
+                    raw_data=TradeData.prepare_data(subset),
+                )
+                finer.append((hour, row))
+        with self.assertLogs("quant_tick.storage", level="WARNING"):
+            call_command(
+                "clean_trade_data",
+                code_name=[symbol.code_name],
+                date_from=start.strftime("%Y-%m-%d"),
+                time_from="00:00",
+                date_to=start.strftime("%Y-%m-%d"),
+                time_to="02:00",
+            )
+        for hour, row in finer:
+            self.assertEqual(TradeData.objects.filter(pk=row.pk).exists(), hour == 0)
+            self.assertEqual(row.raw_data.storage.exists(row.raw_data.name), hour == 0)
 
     def test_failed_file_deletion_is_recoverable_without_database_rows(self):
         for failure_count in (1, 2):

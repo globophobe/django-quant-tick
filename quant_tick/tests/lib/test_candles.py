@@ -78,10 +78,12 @@ class CandleTest(SimpleTestCase):
 
     def test_ticks_count(self):
         df = self.get_data_frame(prices=[100, 100, 100], tick_rules=[1, -1, 1])
-        result = aggregate_candle(df)
-
-        self.assertEqual(result["ticks"], 3)
-        self.assertEqual(result["buyTicks"], 2)
+        for counts in (None, [1, 1, 1], [None, 1, 1], [1, None, 1]):
+            with self.subTest(counts=counts):
+                frame = df if counts is None else df.assign(ticks=counts)
+                result = aggregate_candle(frame)
+                self.assertEqual(result["ticks"], 3)
+                self.assertEqual(result["buyTicks"], 2)
 
     def test_timestamp_from_first_row(self):
         df = self.get_data_frame(prices=[100, 101])
