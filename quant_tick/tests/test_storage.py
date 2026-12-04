@@ -12,7 +12,7 @@ from django.db import IntegrityError, OperationalError, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 
 from quant_tick import storage as trade_storage
-from quant_tick.constants import FileData, Frequency, SampleType
+from quant_tick.constants import Exchange, FileData, Frequency, SampleType
 from quant_tick.lib import (
     aggregate_trades,
     get_current_time,
@@ -21,6 +21,7 @@ from quant_tick.lib import (
     get_previous_time,
 )
 from quant_tick.models import Candle, CandleCache, TradeData
+from quant_tick.services.check_trade_data import trade_totals
 from quant_tick.storage import (
     clean_trade_data_overlaps,
     clean_unlinked_trade_data_files,
@@ -181,6 +182,43 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(candle["buyNotional"], candles.buyNotional.sum())
         self.assertEqual(candle["ticks"], candles.ticks.sum())
         self.assertEqual(candle["buyTicks"], candles.buyTicks.sum())
+
+    def test_fileless_compaction_preserves_totals_across_quiet_minutes(self):
+        symbol = self.get_symbol(exchange=Exchange.BITFINEX, save_raw=False)
+        start = get_min_time(self.timestamp_from, "1h")
+        end = start + pd.Timedelta("1h")
+        for minute in range(60):
+            timestamp = start + pd.Timedelta(minutes=minute)
+            raw = (
+                self.get_raw(timestamp, price=Decimal(100), notional=Decimal(1))
+                if minute == 17
+                else pd.DataFrame([])
+            )
+            candles = (
+                raw[["timestamp", "volume", "notional"]].set_index("timestamp")
+                if len(raw)
+                else pd.DataFrame([])
+            )
+            row = TradeData.write(
+                symbol,
+                timestamp,
+                timestamp + pd.Timedelta("1min"),
+                candles,
+                raw_trades=raw,
+            )[0]
+            self.assertTrue(row.ok)
+            self.assertFalse(row.raw_data.name)
+        before, _ = trade_totals(symbol, start, end)
+        self.assertEqual(before, {"volume": Decimal(100), "notional": Decimal(1)})
+
+        convert_trade_data_to_daily(symbol, start, end)
+
+        after, flags = trade_totals(symbol, start, end)
+        self.assertEqual(after, before)
+        self.assertEqual(flags, {"True": 1})
+        row = TradeData.objects.get(symbol=symbol)
+        self.assertEqual(row.frequency, Frequency.HOUR)
+        self.assertEqual(row.json_data["candle"]["open"], Decimal(100))
 
     def test_convert_trade_data_to_daily_compacts_complete_day(self):
         day_from = get_min_time(self.timestamp_from, "1d")
@@ -465,6 +503,8 @@ class TradeStorageConcurrencyTest(
                 "complete",
                 "missing_raw",
                 "missing_aggregate",
+                "corrupt_raw",
+                "corrupt_aggregate",
                 "invalid",
                 "unknown",
                 "aggregate_only",
@@ -522,6 +562,16 @@ class TradeStorageConcurrencyTest(
                             else FileData.AGGREGATED,
                         )
                         field.storage.delete(field.name)
+                    if condition.startswith("corrupt_"):
+                        field = getattr(
+                            larger,
+                            FileData.RAW
+                            if condition == "corrupt_raw"
+                            else FileData.AGGREGATED,
+                        )
+                        with field.storage.open(field.name, "wb") as output:
+                            output.write(b"PAR1truncated")
+                            output.truncate()
                     call_command(
                         "clean_trade_data",
                         "--code-name",
@@ -551,6 +601,14 @@ class TradeStorageConcurrencyTest(
                             self.assertTrue(row.ok)
                         for field in symbol.trade_data_fields:
                             if getattr(row, field).name:
+                                if row.pk == larger.pk and condition == (
+                                    "corrupt_raw"
+                                    if field == FileData.RAW
+                                    else "corrupt_aggregate"
+                                ):
+                                    with self.assertRaises((OSError, ValueError)):
+                                        row.get_data_frame(field)
+                                    continue
                                 self.assertFalse(row.get_data_frame(field).empty)
                     if condition == "complete":
                         self.assertEqual(
@@ -566,8 +624,8 @@ class TradeStorageConcurrencyTest(
             with self.subTest(failure_count=failure_count):
                 symbol = self.get_symbol(save_raw=True, save_aggregated=True)
                 start, end = (
+                    self.timestamp_from - pd.Timedelta("1h"),
                     self.timestamp_from,
-                    self.timestamp_from + pd.Timedelta("1h"),
                 )
                 raw = pd.DataFrame(
                     [self.get_random_trade(timestamp=start, notional=Decimal(1))]
@@ -583,6 +641,15 @@ class TradeStorageConcurrencyTest(
                 storage = row.raw_data.storage
                 storage.delete(row.raw_data.name)
                 name = row.aggregated_data.name
+                boundary_raw = raw.assign(timestamp=end)
+                boundary = TradeData.write(
+                    symbol,
+                    end,
+                    end + pd.Timedelta("1min"),
+                    boundary_raw[["timestamp", "notional"]].set_index("timestamp"),
+                    raw_trades=boundary_raw,
+                )[0]
+                storage.delete(boundary.raw_data.name)
                 outside = TradeData(
                     symbol=symbol,
                     timestamp=start + pd.Timedelta("1d"),
@@ -628,12 +695,16 @@ class TradeStorageConcurrencyTest(
                             call_command(*args)
                     else:
                         call_command(*args)
-                self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
+                self.assertFalse(TradeData.objects.filter(pk=row.pk).exists())
+                self.assertTrue(TradeData.objects.filter(pk=boundary.pk).exists())
+                self.assertFalse(boundary.get_data_frame(FileData.AGGREGATED).empty)
                 symbol.save_aggregated = False
                 symbol.save(update_fields=["save_aggregated"])
                 call_command(*args)
                 self.assertFalse(storage.exists(name))
                 self.assertTrue(storage.exists(outside.raw_data.name))
+                self.assertTrue(TradeData.objects.filter(pk=boundary.pk).exists())
+                self.assertFalse(boundary.get_data_frame(FileData.AGGREGATED).empty)
 
     def test_missing_file_cleanup_preserves_surviving_files_until_commit(self):
         for rollback in (False, True):

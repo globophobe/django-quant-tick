@@ -244,7 +244,9 @@ def convert_trade_data(
                     candle_df = df
 
     json_data = None
-    if len(trade_candles) == len(objs) and trade_candles:
+    # Validated quiet partitions have no candle and contribute zero totals.
+    quiet = sum(obj.ok is True and obj.json_data is None for obj in objs)
+    if trade_candles and len(trade_candles) + quiet == len(objs):
         candle = trade_candles[0]
         for payload in trade_candles[1:]:
             candle = merge_cache(candle, dict(payload))
@@ -352,7 +354,7 @@ def convert_trade_data(
 def clean_trade_data_with_non_existing_files(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> None:
-    """Clean trade data with non-existing files."""
+    """Clean missing-file rows in the same half-open range as the other passes."""
     logger.info(_("Checking objects with non existent files"))
 
     fields = symbol.trade_data_fields
@@ -368,7 +370,7 @@ def clean_trade_data_with_non_existing_files(
         .exclude(exclude)
         .filter(
             timestamp__gte=timestamp_from,
-            timestamp__lte=timestamp_to,
+            timestamp__lt=timestamp_to,
         )
         .only("timestamp", *fields)
     )
@@ -503,19 +505,32 @@ def _clean_overlapping_trade_data_rows(
             )
             if covering is None or covering.ok is not True:
                 continue
+            finer = TradeData.objects.overlapping(
+                symbol, row.timestamp, row.timestamp + coverage_delta, cleanup_frequency
+            )
+            if not finer.exists():
+                continue
             files = (getattr(covering, field) for field in FileData)
             if any(
                 field.name and not field.storage.exists(field.name) for field in files
             ):
                 continue
-            finer = TradeData.objects.overlapping(
-                symbol, row.timestamp, row.timestamp + coverage_delta, cleanup_frequency
-            )
             if any(
                 not getattr(covering, field).name
                 and finer.exclude(**{field: ""}).exists()
                 for field in FileData
             ):
+                continue
+            try:
+                for field in FileData:
+                    if getattr(covering, field).name:
+                        covering.get_data_frame(field)
+            except (OSError, ValueError):
+                logger.warning(
+                    "Cannot read covering TradeData %s; preserving finer partitions",
+                    covering.pk,
+                    exc_info=True,
+                )
                 continue
             deleted += TradeData.objects.cleanup(
                 symbol,
@@ -532,7 +547,7 @@ def clean_trade_data_overlaps(
 ) -> int:
     """Delete finer rows only under validated coverage for every stored file type.
 
-    Recheck the covering row under lock. Named files must exist, and every file
+    Recheck the covering row under lock. Named files must be readable, and every file
     type on finer rows must be preserved even when disabled on the symbol.
     Validated empty partitions can replace only other fileless partitions.
     """
