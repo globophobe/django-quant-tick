@@ -108,7 +108,13 @@ def fetch_bitfinex_candles(
     time_frame: str,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Validate pages and their shared boundary before filtering the requested window."""
+    """Validate the requested history and its adjacent native interval.
+
+    Inclusive pages repeat one verified boundary. Once that boundary reaches the
+    requested start, only two rows are needed to check it for conflicting duplicates.
+    The preceding interval catches an opening timestamp shifted just outside the
+    request without validating unrelated older history.
+    """
     # Fetch the whole half-open window so malformed final opens are validated too.
     ts_to = timestamp_to - timedelta(milliseconds=1)
     # Two rows allow an inclusive page to advance beyond its shared boundary.
@@ -122,22 +128,35 @@ def fetch_bitfinex_candles(
         MAX_REQUESTS_RESET,
         MAX_REQUESTS,
     )
-    url = f"{API_URL}/candles/trade:{time_frame}:{api_symbol}/hist?limit={max_results}"
+    base_url = f"{API_URL}/candles/trade:{time_frame}:{api_symbol}/hist"
+    url = f"{base_url}?limit={max_results}"
+    first_open = format_bitfinex_api_timestamp(timestamp_from)
+    validation_from = timestamp_from - get_interval_offset(time_frame)
+    validation_id = format_bitfinex_api_timestamp(validation_from)
     boundary = None
 
     def fetch_page(url, *, timestamp_from, pagination_id):
         nonlocal boundary
+        if boundary is not None and boundary[0] <= first_open:
+            url = f"{base_url}?limit=2"
         page = get_bitfinex_api_response(
             get_bitfinex_candle_url,
             url,
             timestamp_from=timestamp_from,
             pagination_id=pagination_id,
         )
+        if not isinstance(page, list) or any(
+            not isinstance(row, list) or len(row) != 6 for row in page
+        ):
+            raise ValueError(
+                "Invalid Bitfinex candle page: expected a list of candles."
+            )
         if boundary is not None and (not page or page[0] != boundary):
             raise ValueError("Missing or conflicting Bitfinex candle page boundary.")
         if page and page[0][0] > pagination_id:
             raise ValueError("Bitfinex candle page exceeds the requested end.")
-        if any(earlier[0] <= later[0] for earlier, later in pairwise(page)):
+        relevant = [row for row in page if row[0] >= validation_id]
+        if any(earlier[0] <= later[0] for earlier, later in pairwise(relevant)):
             raise ValueError("Duplicate or unordered Bitfinex candle timestamps.")
         boundary = page[-1] if page else None
         return page
@@ -165,7 +184,8 @@ def fetch_bitfinex_candles(
         }
         for index, result in enumerate(results)
         # Only the verified, identical overlap between adjacent pages is repeated.
-        if index == 0 or result[0] != results[index - 1][0]
+        if (index == 0 or result[0] != results[index - 1][0])
+        and get_bitfinex_candle_timestamp(result) >= validation_from
     ]
     if candles:
         _validate_bitfinex_candle_timestamps(

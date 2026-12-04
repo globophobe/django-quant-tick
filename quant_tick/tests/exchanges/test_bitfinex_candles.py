@@ -1,9 +1,11 @@
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx2
 import pandas as pd
 from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
@@ -20,6 +22,61 @@ from ..base import BaseSymbolTest
 
 
 class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
+    def test_retry_rejects_malformed_http_200_pages_without_deleting_candles(self):
+        symbol = self.get_symbol(
+            exchange=Exchange.BITFINEX,
+            api_symbol="tBTCUSD",
+            exchange_candle_resolution="1m",
+        )
+        start = pd.Timestamp("2026-01-05T09:00Z")
+        ExchangeCandleData.objects.bulk_create(
+            [
+                ExchangeCandleData(
+                    symbol=symbol,
+                    frequency=1,
+                    timestamp=timestamp,
+                    open=100,
+                    high=102,
+                    low=99,
+                    close=101,
+                    notional=1,
+                )
+                for timestamp in pd.date_range(start, periods=6, freq="min")
+            ]
+        )
+        saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
+        for body in ({}, "", None, False, {"error": "unavailable"}, [1], [[1, 2]]):
+            with (
+                self.subTest(body=body),
+                patch(
+                    "quant_tick.exchanges.bitfinex.api.httpx2.get",
+                    return_value=httpx2.Response(
+                        200, content=json.dumps(body).encode()
+                    ),
+                ) as request,
+                patch("quant_tick.exchanges.bitfinex.api.throttle_api_requests"),
+                patch("quant_tick.exchanges.bitfinex.api.increment_api_total_requests"),
+                patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "Invalid Bitfinex candle page"):
+                    call_command(
+                        "exchange_candles",
+                        code_name=[symbol.code_name],
+                        date_from="2026-01-05",
+                        time_from="09:00",
+                        date_to="2026-01-05",
+                        time_to="09:06",
+                        retry=True,
+                    )
+                request.assert_called_once()
+                self.assertEqual(
+                    list(ExchangeCandleData.objects.filter(symbol=symbol).values()),
+                    saved,
+                )
+
     def test_retry_preserves_saved_candles_when_source_timestamps_are_malformed(self):
         start = pd.Timestamp("2026-12-03T09:00:00Z")
         source = [
@@ -248,6 +305,57 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
 
 
 class BitfinexCandleTest(SimpleTestCase):
+    def test_full_window_checks_only_the_shared_boundary_in_older_history(self):
+        start = pd.Timestamp("2026-01-08T00:00Z")
+        end = start + pd.Timedelta(minutes=10000)
+        times = pd.date_range(
+            start - pd.Timedelta(minutes=10000), periods=20000, freq="min"
+        )
+        source = [
+            [int(timestamp.timestamp() * 1000), "100", "101", "102", "99", "1"]
+            for timestamp in reversed(times)
+        ]
+        older = int((start - pd.Timedelta(days=3)).timestamp() * 1000)
+        next(row for row in source if row[0] == older)[0] += 30000
+        limits = []
+
+        def response(get_url, url, *, timestamp_from, pagination_id):
+            limit = int(parse_qs(urlparse(url).query)["limit"][0])
+            limits.append(limit)
+            return [row for row in source if row[0] <= pagination_id][:limit]
+
+        with (
+            patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+            patch("quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0),
+            patch(
+                "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
+                side_effect=response,
+            ),
+        ):
+            frame = bitfinex_candles("tBTCUSD", start, end, time_frame="1m")
+            self.assertEqual(limits, [10000, 2])
+            self.assertEqual(len(frame), 10000)
+            self.assertEqual(frame.index[0], start)
+            self.assertEqual(frame.notional.sum(), Decimal(10000))
+
+            # A quiet stretch can make the next older row unrelated to this window.
+            source[:] = [
+                row
+                for row in source
+                if row[0] >= int(start.timestamp() * 1000) or row[0] == older + 30000
+            ]
+            limits.clear()
+            frame = bitfinex_candles("tBTCUSD", start, end, time_frame="1m")
+            self.assertEqual(limits, [10000, 2])
+            self.assertEqual(len(frame), 10000)
+
+            boundary = next(
+                row for row in source if row[0] == int(start.timestamp() * 1000)
+            )
+            source.insert(source.index(boundary) + 1, [*boundary[:-1], "9"])
+            with self.assertRaisesRegex(ValueError, "Duplicate|conflicting"):
+                bitfinex_candles("tBTCUSD", start, end, time_frame="1m")
+
     def test_native_calendar_candles_keep_their_venue_anchors(self):
         for time_frame, dates in (
             ("1W", ["2026-01-05", "2026-01-12"]),
