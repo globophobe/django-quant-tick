@@ -69,6 +69,24 @@ class TimeBasedCandleFastPathTest(BaseWriteTradeDataTest, TestCase):
             data = candle.get_trade_candle(self.day_from, self.one_day_from, trade_data)
 
         self.assertEqual(data, payload)
+        for missing in ("realizedVariance", "roundVolume", "roundBuyNotionalSumVolume"):
+            with (
+                self.subTest(missing=missing),
+                patch.object(
+                    TradeData, "get_candle_source_data", return_value=FileData.RAW
+                ),
+            ):
+                trade_data.json_data = {
+                    "candle": {
+                        key: value for key, value in payload.items() if key != missing
+                    }
+                }
+                self.assertIsNone(
+                    candle.get_trade_candle(
+                        self.day_from, self.one_day_from, trade_data
+                    )
+                )
+        trade_data.json_data = {"candle": payload}
         candle.json_data["volume_brackets"] = [10000, 100000]
         self.assertIsNone(
             candle.get_trade_candle(self.day_from, self.one_day_from, trade_data)

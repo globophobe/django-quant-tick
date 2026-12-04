@@ -21,7 +21,7 @@ class TimeBasedCandle(Candle):
         timestamp_to: datetime,
         trade_data,
     ) -> dict | None:
-        """Return a trade candle for aligned daily-or-higher slices."""
+        """Reuse complete metrics for aligned daily-or-higher slices; otherwise read trades."""
         if self.json_data.get("volume_brackets"):
             return None
         window = self.json_data["window"]
@@ -34,6 +34,19 @@ class TimeBasedCandle(Candle):
             return None
         if trade_data.json_data is None or "candle" not in trade_data.json_data:
             return None
+        payload = trade_data.json_data["candle"]
+        if not {
+            "realizedVariance",
+            "roundVolume",
+            "roundBuyVolume",
+            "roundVolumeSumNotional",
+            "roundBuyVolumeSumNotional",
+            "roundNotional",
+            "roundBuyNotional",
+            "roundNotionalSumVolume",
+            "roundBuyNotionalSumVolume",
+        }.issubset(payload):
+            return None
         trade_source = trade_data.get_candle_source_data()
         if trade_source != self.json_data["source_data"]:
             return None
@@ -41,7 +54,7 @@ class TimeBasedCandle(Candle):
         obj_to = trade_data.timestamp + pd.Timedelta(f"{trade_data.frequency}min")
         if timestamp_from != obj_from or timestamp_to != obj_to:
             return None
-        return dict(trade_data.json_data["candle"])
+        return dict(payload)
 
     def get_retry_timestamp_from(
         self, timestamp_from: datetime, cache_end: datetime

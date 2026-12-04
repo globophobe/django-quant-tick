@@ -14,13 +14,20 @@ from django.test import TestCase, TransactionTestCase, override_settings
 from quant_tick import storage as trade_storage
 from quant_tick.constants import Exchange, FileData, Frequency, SampleType
 from quant_tick.lib import (
+    aggregate_candle,
     aggregate_trades,
     get_current_time,
     get_min_time,
     get_next_time,
     get_previous_time,
 )
-from quant_tick.models import Candle, CandleCache, TradeData
+from quant_tick.models import (
+    Candle,
+    CandleCache,
+    CandleData,
+    TimeBasedCandle,
+    TradeData,
+)
 from quant_tick.services.check_trade_data import trade_totals
 from quant_tick.storage import (
     clean_trade_data_overlaps,
@@ -219,6 +226,103 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         row = TradeData.objects.get(symbol=symbol)
         self.assertEqual(row.frequency, Frequency.HOUR)
         self.assertEqual(row.json_data["candle"]["open"], Decimal(100))
+
+    def test_fileless_compaction_keeps_verified_minutes_until_repair_succeeds(self):
+        for exchange in (Exchange.COINBASE, Exchange.BITFINEX):
+            with self.subTest(exchange=exchange):
+                symbol = self.get_symbol(exchange=exchange, save_raw=False)
+                start = get_min_time(self.timestamp_from, "1h")
+                end = start + pd.Timedelta("1h")
+                for minute in range(60):
+                    timestamp = start + pd.Timedelta(minutes=minute)
+                    raw = self.get_raw(
+                        timestamp, price=Decimal(100), notional=Decimal(1)
+                    )
+                    candles = raw[["timestamp", "volume", "notional"]].set_index(
+                        "timestamp"
+                    )
+                    row = TradeData.write(
+                        symbol,
+                        timestamp,
+                        timestamp + pd.Timedelta("1min"),
+                        candles
+                        if minute < 59 or exchange == Exchange.BITFINEX
+                        else pd.DataFrame([]),
+                        raw_trades=raw if minute < 59 else pd.DataFrame([]),
+                    )[0]
+                    if minute < 59:
+                        self.assertIs(row.ok, True)
+                self.assertIs(row.ok, False if exchange == Exchange.BITFINEX else None)
+                saved = list(TradeData.objects.filter(symbol=symbol).values())
+
+                convert_trade_data_to_daily(symbol, start, end)
+
+                self.assertEqual(
+                    list(TradeData.objects.filter(symbol=symbol).values()), saved
+                )
+                TradeData.write(symbol, timestamp, end, candles, raw_trades=raw)
+                convert_trade_data_to_daily(symbol, start, end)
+                totals, flags = trade_totals(symbol, start, end)
+                self.assertEqual(
+                    totals, {"volume": Decimal(6000), "notional": Decimal(60)}
+                )
+                self.assertEqual(flags, {"True": 1})
+
+    def test_compaction_rebuilds_complete_daily_metrics_from_saved_trades(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                symbol = self.get_symbol(
+                    api_symbol="legacy" if legacy else "current", save_raw=True
+                )
+                start = get_min_time(self.timestamp_from, "1d") - pd.Timedelta("2d")
+                end = start + pd.Timedelta("1d")
+                frames = []
+                for hour in range(24):
+                    timestamp = start + pd.Timedelta(hours=hour)
+                    row = TradeData(
+                        symbol=symbol,
+                        timestamp=timestamp,
+                        frequency=Frequency.HOUR,
+                        ok=True,
+                    )
+                    if hour < (2 if legacy else 1):
+                        raw = self.get_raw(
+                            timestamp, price=Decimal(1000), notional=Decimal(1)
+                        )
+                        frames.append(raw)
+                        payload = aggregate_candle(raw)
+                        if legacy:
+                            del payload["realizedVariance"]
+                        row.json_data = {"candle": payload}
+                        row.raw_data = TradeData.prepare_data(raw)
+                    row.save()
+
+                convert_trade_data_to_daily(symbol, start, end)
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    clean_unlinked_trade_data_files(symbol, start, end)
+                expected = aggregate_candle(
+                    pd.concat(frames), min_volume_exponent=1, min_notional_exponent=1
+                )
+                compacted = TradeData.objects.get(symbol=symbol)
+                self.assertEqual(compacted.json_data["candle"], expected)
+                candle = TimeBasedCandle.objects.create(
+                    symbol=symbol,
+                    json_data={
+                        "source_data": FileData.RAW,
+                        "window": "1d",
+                        "min_volume_exponent": 1,
+                        "min_notional_exponent": 1,
+                    },
+                )
+                candle.candles(start, end)
+                result = CandleData.objects.get(candle=candle)
+                self.assertEqual(
+                    result.extra_data["roundVolume"], expected["roundVolume"]
+                )
+                self.assertEqual(
+                    result.extra_data["roundNotional"], expected["roundNotional"]
+                )
 
     def test_convert_trade_data_to_daily_compacts_complete_day(self):
         day_from = get_min_time(self.timestamp_from, "1d")
@@ -505,6 +609,8 @@ class TradeStorageConcurrencyTest(
                 "missing_aggregate",
                 "corrupt_raw",
                 "corrupt_aggregate",
+                "incomplete_raw",
+                "incomplete_aggregate",
                 "invalid",
                 "unknown",
                 "aggregate_only",
@@ -548,6 +654,7 @@ class TradeStorageConcurrencyTest(
                                 timestamp=start + index * step,
                                 frequency=frequency,
                                 ok=True,
+                                json_data={"candle": aggregate_candle(frame)},
                                 raw_data=TradeData.prepare_data(frame),
                                 aggregated_data=TradeData.prepare_data(
                                     aggregate_trades(frame)
@@ -571,6 +678,19 @@ class TradeStorageConcurrencyTest(
                         )
                         with field.storage.open(field.name, "wb") as output:
                             output.write(b"PAR1truncated")
+                            output.truncate()
+                    if condition.startswith("incomplete_"):
+                        field = getattr(
+                            larger,
+                            FileData.RAW
+                            if condition == "incomplete_raw"
+                            else FileData.AGGREGATED,
+                        )
+                        frame = raw.iloc[:1]
+                        if condition == "incomplete_aggregate":
+                            frame = aggregate_trades(frame)
+                        with field.storage.open(field.name, "wb") as output:
+                            output.write(TradeData.prepare_data(frame).read())
                             output.truncate()
                     call_command(
                         "clean_trade_data",
@@ -618,6 +738,56 @@ class TradeStorageConcurrencyTest(
                             for field in symbol.trade_data_fields:
                                 deleted = getattr(row, field)
                                 self.assertFalse(deleted.storage.exists(deleted.name))
+
+    def test_summary_only_cleanup_requires_matching_verified_totals(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                symbol = self.get_symbol(save_raw=False)
+                start = self.timestamp_from
+                end = start + pd.Timedelta("1h")
+                raw = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=start, price=Decimal(100), notional=Decimal(1)
+                        )
+                    ]
+                )
+                payload = aggregate_candle(raw)
+                finer = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=Frequency.MINUTE,
+                    ok=True,
+                    json_data={"candle": payload},
+                )
+                covering = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=Frequency.HOUR,
+                    ok=True,
+                    json_data={"candle": payload} if complete else None,
+                )
+
+                call_command(
+                    "clean_trade_data",
+                    code_name=[symbol.code_name],
+                    date_from=start.strftime("%Y-%m-%d"),
+                    time_from="00:00",
+                    date_to=end.strftime("%Y-%m-%d"),
+                    time_to="01:00",
+                )
+
+                self.assertEqual(
+                    TradeData.objects.filter(pk=finer.pk).exists(), not complete
+                )
+                covering.refresh_from_db()
+                if complete:
+                    self.assertEqual(
+                        covering.json_data["candle"]["volume"], Decimal(100)
+                    )
+                else:
+                    finer.refresh_from_db()
+                    self.assertEqual(finer.json_data["candle"]["volume"], Decimal(100))
 
     def test_failed_file_deletion_is_recoverable_without_database_rows(self):
         for failure_count in (1, 2):

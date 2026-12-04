@@ -2,6 +2,7 @@ import datetime
 import logging
 import warnings
 from collections.abc import Callable
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -196,7 +197,12 @@ def convert_trade_data(
     timestamp_to: datetime.datetime,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Convert trade data."""
+    """Compact stored trades, or complete summaries when no files are stored.
+
+    Rebuild metrics from files when available: lightweight and historical summaries
+    need not contain round-trade metrics or variance. Without files, keep the source
+    rows if a missing summary prevents preserving the known observations.
+    """
     objs = list(trade_data)
     delta = timestamp_to - timestamp_from
     frequency = int(delta.total_seconds() / 60)
@@ -246,17 +252,25 @@ def convert_trade_data(
     json_data = None
     # Validated quiet partitions have no candle and contribute zero totals.
     quiet = sum(obj.ok is True and obj.json_data is None for obj in objs)
-    if trade_candles and len(trade_candles) + quiet == len(objs):
-        candle = trade_candles[0]
-        for payload in trade_candles[1:]:
-            candle = merge_cache(candle, dict(payload))
-        json_data = {"candle": candle}
-    elif candle_df is not None:
+    if candle_df is not None:
         candle = aggregate_candle(
             candle_df,
             min_volume_exponent=1,
             min_notional_exponent=1,
         )
+        json_data = {"candle": candle}
+    elif trade_candles:
+        if len(trade_candles) + quiet != len(objs) or any(
+            "realizedVariance" not in candle for candle in trade_candles
+        ):
+            logger.warning(
+                "Preserving %s source partitions with incomplete trade summaries",
+                symbol,
+            )
+            return
+        candle = trade_candles[0]
+        for payload in trade_candles[1:]:
+            candle = merge_cache(candle, dict(payload))
         json_data = {"candle": candle}
 
     validation_states = {obj.ok for obj in objs}
@@ -469,6 +483,60 @@ def _clean_unlinked_trade_data_files(
     logger.info(f"{symbol!s}: deleted {deleted} unlinked trade files")
 
 
+def _coverage_totals(candle: dict | None) -> dict[str, Decimal]:
+    fields = ("volume", "notional", "ticks")
+    totals = (
+        {key: Decimal(str(candle[key])) for key in fields}
+        if candle is not None
+        else dict.fromkeys(fields, Decimal(0))
+    )
+    if any(not value.is_finite() or value < 0 for value in totals.values()):
+        raise ValueError("Invalid trade coverage totals.")
+    return totals
+
+
+def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) -> bool:
+    """Check file totals against saved coverage and retain verified finer totals."""
+    totals = _coverage_totals((covering.json_data or {}).get("candle"))
+    for field in FileData:
+        if not getattr(covering, field).name:
+            continue
+        frame = covering.get_data_frame(field)
+        actual = _coverage_totals(aggregate_candle(frame) if len(frame) else None)
+        if any(
+            not is_decimal_close(actual[key], value) for key, value in totals.items()
+        ):
+            return False
+
+    # Hour and minute rows can overlap each other; compare each frequency separately.
+    for frequency in {row.frequency for row in finer}:
+        verified = [
+            row for row in finer if row.frequency == frequency and row.ok is True
+        ]
+        expected = dict.fromkeys(totals, Decimal(0))
+        for row in verified:
+            candle = (row.json_data or {}).get("candle")
+            if candle is None and any(getattr(row, field).name for field in FileData):
+                return False
+            for key, value in _coverage_totals(candle).items():
+                expected[key] += value
+        complete = has_timestamps(
+            covering.timestamp,
+            covering.timestamp + pd.Timedelta(minutes=covering.frequency),
+            get_existing(
+                {"timestamp": row.timestamp, "frequency": row.frequency}
+                for row in verified
+            ),
+        )
+        if any(
+            (complete or expected[key] > value)
+            and not is_decimal_close(expected[key], value)
+            for key, value in totals.items()
+        ):
+            return False
+    return True
+
+
 def _clean_overlapping_trade_data_rows(
     *,
     symbol: Symbol,
@@ -500,15 +568,19 @@ def _clean_overlapping_trade_data_rows(
                     timestamp=row.timestamp,
                     frequency=row.frequency,
                 )
-                .only("ok", *FileData)
                 .first()
             )
             if covering is None or covering.ok is not True:
                 continue
-            finer = TradeData.objects.overlapping(
-                symbol, row.timestamp, row.timestamp + coverage_delta, cleanup_frequency
+            finer = list(
+                TradeData.objects.overlapping(
+                    symbol,
+                    row.timestamp,
+                    row.timestamp + coverage_delta,
+                    cleanup_frequency,
+                )
             )
-            if not finer.exists():
+            if not finer:
                 continue
             files = (getattr(covering, field) for field in FileData)
             if any(
@@ -517,17 +589,20 @@ def _clean_overlapping_trade_data_rows(
                 continue
             if any(
                 not getattr(covering, field).name
-                and finer.exclude(**{field: ""}).exists()
+                and any(getattr(item, field).name for item in finer)
                 for field in FileData
             ):
                 continue
             try:
-                for field in FileData:
-                    if getattr(covering, field).name:
-                        covering.get_data_frame(field)
-            except (OSError, ValueError):
+                if not _has_matching_trade_coverage(covering, finer):
+                    logger.warning(
+                        "Incomplete covering TradeData %s; preserving finer partitions",
+                        covering.pk,
+                    )
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
                 logger.warning(
-                    "Cannot read covering TradeData %s; preserving finer partitions",
+                    "Cannot verify covering TradeData %s; preserving finer partitions",
                     covering.pk,
                     exc_info=True,
                 )
@@ -547,9 +622,10 @@ def clean_trade_data_overlaps(
 ) -> int:
     """Delete finer rows only under validated coverage for every stored file type.
 
-    Recheck the covering row under lock. Named files must be readable, and every file
-    type on finer rows must be preserved even when disabled on the symbol.
-    Validated empty partitions can replace only other fileless partitions.
+    Recheck the covering row under lock. Every stored file type must survive, and
+    readable files must match the covering summary's quantity, value and trade count.
+    Verified finer summaries must fit within those totals; complete finer coverage
+    must match exactly. Empty coverage cannot replace a populated summary.
     """
     logger.info(_("Checking overlapping trade data rows"))
 
