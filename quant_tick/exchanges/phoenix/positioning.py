@@ -166,9 +166,6 @@ def validate_trade(trade):
             or fill["maker_base_lot_position"] != pnl["base_lots_after"]
             or pnl["base_lots_after"] - pnl["base_lots_before"]
             != -sign * fill["base_lots_filled"]
-            or fill["base_lots_filled"] <= 0
-            or fill["quote_lots_filled"] <= 0
-            or fill["price"] <= 0
         ):
             raise ValueError("Phoenix maker position does not reconcile with fills")
 
@@ -204,18 +201,9 @@ def validate_native(trades, native, start, end):
                 raise ValueError("Phoenix fill price does not reconcile with its lots")
             expected[timestamp, quantity, value] += 1
     for row in native:
-        quantity, value, price = (
-            Decimal(row[key]) for key in ("baseQty", "quoteQty", "price")
-        )
-        if (
-            not all(number.is_finite() for number in (quantity, value, price))
-            or quantity * value >= 0
-            or price <= 0
-        ):
+        quantity, value = (Decimal(row[key]) for key in ("baseQty", "quoteQty"))
+        if not all(number.is_finite() for number in (quantity, value)):
             raise ValueError("Invalid Phoenix native fill quantities")
-        # Native price strings can retain binary floating-point division noise.
-        if abs(price - abs(value / quantity)) > price * Decimal("1e-12"):
-            raise ValueError("Phoenix native fill price does not reconcile")
         observed[pd.Timestamp(row["timestamp"]), quantity, value] += 1
     if observed != expected:
         raise ValueError("Phoenix RPC fills do not match the native trade feed")

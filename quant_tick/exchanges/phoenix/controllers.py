@@ -59,12 +59,8 @@ class PhoenixTrades(ExchangeREST):
             price = Decimal(row["price"])
             base = Decimal(row["baseQty"])
             quote = Decimal(row["quoteQty"])
-            if (
-                not all(value.is_finite() for value in (price, base, quote))
-                or price <= 0
-                or base * quote >= 0
-            ):
-                raise ValueError("Phoenix fill has invalid price or signed quantities")
+            if not all(value.is_finite() for value in (price, base, quote)):
+                raise ValueError("Phoenix fill has non-finite numbers")
             signature = row["transactionSignature"]
             if not isinstance(signature, str) or not signature:
                 raise ValueError("Phoenix fill lacks a transaction signature")

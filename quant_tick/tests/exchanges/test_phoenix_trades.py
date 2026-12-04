@@ -71,6 +71,47 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def test_collection_preserves_reported_prices_and_signed_quantities(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        rows = [
+            fill(start + timedelta(seconds=index), base=base, quote=quote)
+            | {"price": price}
+            for index, (base, quote, price) in enumerate(
+                (("-0.1", "-100", "-1"), ("0.1", "100", "0"), ("0", "0", "0"))
+            )
+        ]
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": list(reversed(rows)), "hasMore": False},
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal("0.2")]}, index=[start]
+                ),
+            ),
+        ):
+            api(symbol, start, end)
+        saved = TradeData.objects.get(symbol=symbol)
+        self.assertTrue(saved.ok)
+        raw = saved.get_data_frame("raw_data")
+        self.assertEqual(raw.price.tolist(), [Decimal(row["price"]) for row in rows])
+        self.assertEqual(
+            raw.notional.tolist(), [abs(Decimal(row["baseQty"])) for row in rows]
+        )
+        self.assertEqual(
+            raw.volume.tolist(), [abs(Decimal(row["quoteQty"])) for row in rows]
+        )
+        self.assertEqual(raw.tickRule.tolist(), [-1, 1, -1])
+
     def test_backfill_crosses_empty_hours_and_stops_after_older_history_is_empty(self):
         start = datetime(2025, 11, 18, tzinfo=UTC)
         end = start + timedelta(hours=8)

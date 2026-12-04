@@ -515,7 +515,7 @@ def _coverage_totals(candle: dict | None) -> dict[str, Decimal]:
         if candle is not None
         else dict.fromkeys(fields, Decimal(0))
     )
-    if any(not value.is_finite() or value < 0 for value in totals.values()):
+    if any(not value.is_finite() for value in totals.values()):
         raise ValueError("Invalid trade coverage totals.")
     return totals
 

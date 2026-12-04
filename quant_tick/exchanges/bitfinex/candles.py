@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 
-from pandas import DataFrame, DatetimeIndex
+from pandas import DataFrame
 
 from quant_tick.controllers import iter_api, throttle_api_requests
 from quant_tick.lib import (
@@ -12,7 +12,6 @@ from quant_tick.lib import (
     parse_datetime,
     parse_fixed_resolution_minutes,
     resample_candles,
-    validate_candle_timestamps,
 )
 
 from .api import format_bitfinex_api_timestamp, get_bitfinex_api_response
@@ -89,17 +88,6 @@ def get_bitfinex_fetch_time_frame(
     return target_minutes, "1m"
 
 
-def _validate_bitfinex_candle_timestamps(index, time_frame):
-    minutes = None if time_frame == "1M" else parse_fixed_resolution_minutes(time_frame)
-    validate_candle_timestamps(
-        index,
-        minutes or 1440,
-        offset_minutes=BITFINEX_CANDLE_OFFSETS.get(minutes, 0),
-    )
-    if minutes is None and not (index.day == 1).all():
-        raise ValueError("Source candle timestamps are not aligned to calendar months.")
-
-
 def _candle_decimal(value):
     try:
         if isinstance(value, bool):
@@ -114,11 +102,6 @@ def _candle_decimal(value):
 
 def _decode_candle(row):
     opened, closed, high, low, notional = map(_candle_decimal, row[1:])
-    if (
-        not 0 < low <= min(opened, closed) <= max(opened, closed) <= high
-        or notional < 0
-    ):
-        raise ValueError("Invalid Bitfinex candle prices or quantity.")
     return {
         "timestamp": get_bitfinex_candle_timestamp(row),
         "open": opened,
@@ -137,14 +120,13 @@ def fetch_bitfinex_candles(
     time_frame: str,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Validate the requested history and its adjacent native interval.
+    """Preserve native observations while checking response and pagination coverage.
 
     Inclusive pages repeat one verified boundary. Once that boundary reaches the
     requested start, only two rows are needed to check it for conflicting duplicates.
-    The preceding interval catches an opening timestamp shifted just outside the
-    request without validating unrelated older history.
+    Prices and timestamps remain as reported by the venue.
     """
-    # Fetch the whole half-open window so malformed final opens are validated too.
+    # Fetch the whole half-open window, including observations between grid opens.
     ts_to = timestamp_to - timedelta(milliseconds=1)
     # Two rows allow an inclusive page to advance beyond its shared boundary.
     max_results = max(
@@ -160,8 +142,6 @@ def fetch_bitfinex_candles(
     base_url = f"{API_URL}/candles/trade:{time_frame}:{api_symbol}/hist"
     url = f"{base_url}?limit={max_results}"
     first_open = format_bitfinex_api_timestamp(timestamp_from)
-    validation_from = timestamp_from - get_interval_offset(time_frame)
-    validation_id = format_bitfinex_api_timestamp(validation_from)
     boundary = None
 
     def fetch_page(url, *, timestamp_from, pagination_id):
@@ -192,14 +172,14 @@ def fetch_bitfinex_candles(
             raise ValueError("Missing or conflicting Bitfinex candle page boundary.")
         if page and page[0][0] > pagination_id:
             raise ValueError("Bitfinex candle page exceeds the requested end.")
-        relevant = [row for row in page if row[0] >= validation_id]
+        relevant = [row for row in page if row[0] >= first_open]
         # An initial page containing only old data still needs a valid candle
         # before it can establish an empty requested window.
         if not relevant and boundary is None and page:
             relevant = page[:1]
         if any(len(row) != 6 for row in relevant):
             raise ValueError("Invalid Bitfinex candle page: expected six fields.")
-        if relevant and relevant[0][0] < validation_id:
+        if relevant and relevant[0][0] < first_open:
             _decode_candle(relevant[0])
         boundary = page[-1] if page else None
         return page
@@ -221,13 +201,8 @@ def fetch_bitfinex_candles(
         for index, result in enumerate(results)
         # Only the verified, identical overlap between adjacent pages is repeated.
         if (index == 0 or result[0] != results[index - 1][0])
-        and get_bitfinex_candle_timestamp(result) >= validation_from
+        and get_bitfinex_candle_timestamp(result) >= timestamp_from
     ]
-    if candles:
-        _validate_bitfinex_candle_timestamps(
-            DatetimeIndex([candle["timestamp"] for candle in reversed(candles)]),
-            time_frame,
-        )
     return candles_to_data_frame(timestamp_from, timestamp_to, candles)
 
 
@@ -239,7 +214,7 @@ def bitfinex_candles(
     resolution: str | int | None = None,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Validate native candles and resample with omitted zero-trade source bars."""
+    """Keep native values; resample with omitted zero-trade source bars when needed."""
     requested = resolution if resolution is not None else time_frame
     target_minutes, fetch_time_frame = get_bitfinex_fetch_time_frame(requested)
     data_frame = fetch_bitfinex_candles(
@@ -256,7 +231,6 @@ def bitfinex_candles(
         if fetch_time_frame == "1M"
         else parse_fixed_resolution_minutes(fetch_time_frame)
     )
-    _validate_bitfinex_candle_timestamps(data_frame.index, fetch_time_frame)
     if target_minutes is None or source_minutes == target_minutes:
         return data_frame.loc[
             data_frame.index + get_interval_offset(fetch_time_frame) <= timestamp_to

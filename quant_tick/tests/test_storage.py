@@ -243,6 +243,49 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(row.frequency, Frequency.HOUR)
         self.assertEqual(row.json_data["candle"]["open"], Decimal(100))
 
+    def test_negative_reported_totals_survive_compaction_and_overlap_cleanup(self):
+        for save_raw in (False, True):
+            with self.subTest(save_raw=save_raw):
+                symbol = self.get_symbol(
+                    api_symbol=f"negative-{save_raw}", save_raw=save_raw
+                )
+                start = get_min_time(self.timestamp_from, "1h")
+                end = start + pd.Timedelta("1h")
+                frame = self.get_raw(start, price=Decimal(100), notional=Decimal(-1))
+                payload = aggregate_candle(
+                    frame, min_volume_exponent=1, min_notional_exponent=1
+                )
+                for minute in range(60):
+                    TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start + pd.Timedelta(minutes=minute),
+                        frequency=1,
+                        ok=True,
+                        json_data={"candle": payload} if minute == 0 else None,
+                        raw_data=TradeData.prepare_data(frame)
+                        if save_raw and minute == 0
+                        else "",
+                    )
+                convert_trade_data_to_daily(symbol, start, end)
+                compacted = TradeData.objects.get(symbol=symbol)
+                self.assertEqual(compacted.frequency, Frequency.HOUR)
+                self.assertEqual(compacted.json_data["candle"]["volume"], Decimal(-100))
+                self.assertEqual(compacted.json_data["candle"]["notional"], Decimal(-1))
+                for minute in range(60):
+                    TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start + pd.Timedelta(minutes=minute),
+                        frequency=1,
+                        ok=True,
+                        json_data={"candle": payload} if minute == 0 else None,
+                        raw_data=TradeData.prepare_data(frame)
+                        if save_raw and minute == 0
+                        else "",
+                    )
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 60)
+                self.assertEqual(TradeData.objects.get(symbol=symbol).pk, compacted.pk)
+                clean_unlinked_trade_data_files(symbol, start, end)
+
     def test_fileless_compaction_keeps_verified_minutes_until_repair_succeeds(self):
         for exchange in (Exchange.COINBASE, Exchange.BITFINEX):
             with self.subTest(exchange=exchange):

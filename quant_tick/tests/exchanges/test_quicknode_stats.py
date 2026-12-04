@@ -159,7 +159,12 @@ class QuickNodePricesTest(SimpleTestCase):
                 prices.price_scale("BTC")
 
     def test_native_prices_share_one_observation_time_and_keep_an_absent_mid(self):
-        for mid in ("62002.5", None):
+        for mark, oracle, mid in (
+            ("62001", "62010", "62002.5"),
+            ("62001", "62010", None),
+            ("0", "-1", "0"),
+            ("-1", "0", "-2"),
+        ):
             with (
                 patch.object(native_prices, "get_current_time", return_value=START),
                 patch.object(
@@ -167,13 +172,13 @@ class QuickNodePricesTest(SimpleTestCase):
                     "post_hyperliquid_info",
                     return_value=[
                         {"universe": [{"name": "BTC"}]},
-                        [{"markPx": "62001", "oraclePx": "62010", "midPx": mid}],
+                        [{"markPx": mark, "oraclePx": oracle, "midPx": mid}],
                     ],
                 ),
             ):
                 observation = native_prices.price_context("BTC")
-            self.assertEqual(observation["mark_price"], Decimal(62001))
-            self.assertEqual(observation["oracle_price"], Decimal(62010))
+            self.assertEqual(observation["mark_price"], Decimal(mark))
+            self.assertEqual(observation["oracle_price"], Decimal(oracle))
             self.assertEqual(observation["mid_price"], Decimal(mid) if mid else None)
             self.assertEqual(observation["price_timestamp"], START)
 

@@ -196,13 +196,19 @@ class PerpetualStatsData(models.Model):
                 field: to_decimal_or_none(row.get(field))
                 for field in PERPETUAL_STATS_VALUE_FIELDS
             }
+            json_data = get_model_json_data(row, excluded)
+            if "mark_spot_basis_bps" in row:
+                # An undefined replacement basis must clear the previous value.
+                json_data["mark_spot_basis_bps"] = to_decimal_or_none(
+                    row["mark_spot_basis_bps"]
+                )
             rows.append(
                 cls(
                     symbol=symbol,
                     timestamp=timestamp,
                     frequency=frequency,
                     open_interest_unit=str(row.get("open_interest_unit") or ""),
-                    json_data=get_model_json_data(row, excluded),
+                    json_data=json_data,
                     **values,
                 )
             )
