@@ -8,6 +8,7 @@ from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
 from quant_tick.lib import (
+    get_complete_interval_end,
     normalize_timestamp_data_frame,
     to_decimal_or_none,
     to_utc_datetime,
@@ -67,6 +68,7 @@ class ExchangeCandleData(models.Model):
         timestamp_to: datetime,
         data_frame: DataFrame,
         *,
+        offset_minutes: int | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> None:
         """Replace covered candles, preserving history before provider retention.
@@ -74,14 +76,22 @@ class ExchangeCandleData(models.Model):
         Adapters may set coverage_start on the frame when the requested prefix
         is unavailable. Missing bars inside the covered range are still removed.
         Returned bars before that boundary replace only their observed timestamps.
-        Existing observations whose closing boundary is outside the replacement
-        window remain untouched, just as incomplete incoming bars are excluded.
+        An explicit grid replaces entire completed buckets, including old malformed
+        opens. Otherwise preserve each observation whose own closing boundary is
+        outside the window; native venue candles need not use the epoch grid.
         """
         coverage_start = max(
             timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
         )
         rows = []
         interval = pd.Timedelta(f"{frequency}min")
+        completed = Q(timestamp__lte=timestamp_to - interval)
+        if offset_minutes is not None:
+            completed = Q(
+                timestamp__lt=get_complete_interval_end(
+                    timestamp_to, frequency, offset_minutes=offset_minutes
+                )
+            )
         frame = normalize_timestamp_data_frame(data_frame)
         for row in frame.to_dict("records"):
             timestamp = to_utc_datetime(row["timestamp"])
@@ -124,7 +134,7 @@ class ExchangeCandleData(models.Model):
                 frequency,
                 timestamp_from,
                 timestamp_to,
-            ).filter(timestamp__lte=timestamp_to - interval).filter(
+            ).filter(completed).filter(
                 Q(timestamp__gte=coverage_start)
                 | Q(
                     timestamp__in=[

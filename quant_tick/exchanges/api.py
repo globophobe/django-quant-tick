@@ -498,7 +498,7 @@ def exchange_candles(
             ).values_list("timestamp", flat=True)
         )
         timestamps = None
-        if offset_minutes:
+        if symbol.exchange == Exchange.BITFINEX:
             timestamps = get_range(
                 get_complete_interval_end(
                     timestamp_from, frequency, offset_minutes=offset_minutes
@@ -530,5 +530,8 @@ def exchange_candles(
             ts_from,
             ts_to,
             data_frame,
+            offset_minutes=(
+                offset_minutes if symbol.exchange == Exchange.BITFINEX else None
+            ),
             assert_lease_owned=assert_lease_owned,
         )

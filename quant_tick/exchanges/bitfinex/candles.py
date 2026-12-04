@@ -1,8 +1,8 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
-from functools import partial
+from itertools import pairwise
 
-from pandas import DataFrame
+from pandas import DataFrame, DatetimeIndex
 
 from quant_tick.controllers import iter_api, throttle_api_requests
 from quant_tick.lib import (
@@ -58,8 +58,8 @@ def get_bitfinex_candle_pagination_id(
     """Get Bitfinex candle pagination ID."""
     data = data or []
     if len(data):
-        # The end parameter is inclusive.
-        return data[-1][0] - 1
+        # Re-read and verify the inclusive boundary before removing its repeat.
+        return data[-1][0]
 
 
 def get_bitfinex_candle_timestamp(candle: dict) -> datetime:
@@ -89,6 +89,17 @@ def get_bitfinex_fetch_time_frame(
     return target_minutes, "1m"
 
 
+def _validate_bitfinex_candle_timestamps(index, time_frame):
+    minutes = None if time_frame == "1M" else parse_fixed_resolution_minutes(time_frame)
+    validate_candle_timestamps(
+        index,
+        minutes or 1440,
+        offset_minutes=BITFINEX_CANDLE_OFFSETS.get(minutes, 0),
+    )
+    if minutes is None and not (index.day == 1).all():
+        raise ValueError("Source candle timestamps are not aligned to calendar months.")
+
+
 def fetch_bitfinex_candles(
     api_symbol: str,
     timestamp_from: datetime,
@@ -97,14 +108,13 @@ def fetch_bitfinex_candles(
     time_frame: str,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Fetch Bitfinex candles."""
+    """Validate pages and their shared boundary before filtering the requested window."""
     # Fetch the whole half-open window so malformed final opens are validated too.
     ts_to = timestamp_to - timedelta(milliseconds=1)
-    max_results = get_interval_limit(
-        timestamp_from,
-        ts_to,
-        time_frame,
-        CANDLE_MAX_RESULTS,
+    # Two rows allow an inclusive page to advance beyond its shared boundary.
+    max_results = max(
+        2,
+        get_interval_limit(timestamp_from, ts_to, time_frame, CANDLE_MAX_RESULTS),
     )
     throttle_api_requests(
         BITFINEX_MAX_REQUESTS_RESET,
@@ -113,14 +123,34 @@ def fetch_bitfinex_candles(
         MAX_REQUESTS,
     )
     url = f"{API_URL}/candles/trade:{time_frame}:{api_symbol}/hist?limit={max_results}"
+    boundary = None
+
+    def fetch_page(url, *, timestamp_from, pagination_id):
+        nonlocal boundary
+        page = get_bitfinex_api_response(
+            get_bitfinex_candle_url,
+            url,
+            timestamp_from=timestamp_from,
+            pagination_id=pagination_id,
+        )
+        if boundary is not None and (not page or page[0] != boundary):
+            raise ValueError("Missing or conflicting Bitfinex candle page boundary.")
+        if page and page[0][0] > pagination_id:
+            raise ValueError("Bitfinex candle page exceeds the requested end.")
+        if any(earlier[0] <= later[0] for earlier, later in pairwise(page)):
+            raise ValueError("Duplicate or unordered Bitfinex candle timestamps.")
+        boundary = page[-1] if page else None
+        return page
+
     results, _, _ = iter_api(
         url,
         get_bitfinex_candle_pagination_id,
         get_bitfinex_candle_timestamp,
-        partial(get_bitfinex_api_response, get_bitfinex_candle_url),
+        fetch_page,
         max_results,
         MIN_ELAPSED_PER_REQUEST,
-        timestamp_from=timestamp_from,
+        # A full page ending exactly at the first open still needs a boundary check.
+        timestamp_from=timestamp_from - timedelta(milliseconds=1),
         pagination_id=format_bitfinex_api_timestamp(ts_to),
         log_format=log_format,
     )
@@ -133,12 +163,16 @@ def fetch_bitfinex_candles(
             "close": Decimal(result[2]),
             "notional": Decimal(result[5]),
         }
-        for result in results
+        for index, result in enumerate(results)
+        # Only the verified, identical overlap between adjacent pages is repeated.
+        if index == 0 or result[0] != results[index - 1][0]
     ]
-    filtered_candles = [
-        candle for candle in candles if candle["timestamp"] >= timestamp_from
-    ]
-    return candles_to_data_frame(timestamp_from, timestamp_to, filtered_candles)
+    if candles:
+        _validate_bitfinex_candle_timestamps(
+            DatetimeIndex([candle["timestamp"] for candle in reversed(candles)]),
+            time_frame,
+        )
+    return candles_to_data_frame(timestamp_from, timestamp_to, candles)
 
 
 def bitfinex_candles(
@@ -166,13 +200,7 @@ def bitfinex_candles(
         if fetch_time_frame == "1M"
         else parse_fixed_resolution_minutes(fetch_time_frame)
     )
-    validate_candle_timestamps(
-        data_frame.index,
-        source_minutes or 1440,
-        offset_minutes=BITFINEX_CANDLE_OFFSETS.get(source_minutes, 0),
-    )
-    if source_minutes is None and not (data_frame.index.day == 1).all():
-        raise ValueError("Source candle timestamps are not aligned to calendar months.")
+    _validate_bitfinex_candle_timestamps(data_frame.index, fetch_time_frame)
     if target_minutes is None or source_minutes == target_minutes:
         return data_frame.loc[
             data_frame.index + get_interval_offset(fetch_time_frame) <= timestamp_to

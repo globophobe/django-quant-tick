@@ -34,7 +34,12 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
             for minute in reversed(range(6))
         ]
         duplicate = [*source[:3], source[2], *source[3:]]
-        malformed_sources = [duplicate]
+        oldest_duplicate = [*source, [source[-1][0], "100", "100", "101", "99", "9"]]
+        unordered = [row.copy() for row in source]
+        unordered[2], unordered[3] = unordered[3], unordered[2]
+        before_start = [row.copy() for row in source]
+        before_start[-1][0] -= 1
+        malformed_sources = [duplicate, oldest_duplicate, unordered, before_start]
         for index in (0, 3):
             off_grid = [row.copy() for row in source]
             off_grid[index][0] += 30_000
@@ -78,12 +83,24 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                 ),
             ):
                 call_command(*args)
+                ExchangeCandleData.objects.create(
+                    symbol=symbol,
+                    frequency=1 if resolution == "1m" else 2,
+                    timestamp=start + pd.Timedelta("5min30s"),
+                    open=999,
+                    high=999,
+                    low=999,
+                    close=999,
+                )
+                call_command(*args)
                 saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
                 self.assertEqual(len(saved), 6 if resolution == "1m" else 3)
                 for malformed in malformed_sources:
                     with self.subTest(resolution=resolution, source=malformed):
                         current_source["rows"] = malformed
-                        with self.assertRaisesRegex(ValueError, "[Dd]uplicate|aligned"):
+                        with self.assertRaisesRegex(
+                            ValueError, "[Dd]uplicate|aligned|ordered|conflicting"
+                        ):
                             call_command(*args)
                         self.assertEqual(
                             list(
@@ -121,12 +138,22 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                         :limit
                     ]
 
-                def collect(end, retry=True, code_name=symbol.code_name):
+                def collect(
+                    end,
+                    retry=True,
+                    code_name=symbol.code_name,
+                    begin=None,
+                ):
+                    begin = (
+                        begin
+                        if begin is not None
+                        else pd.Timestamp("2026-01-01T00:00Z")
+                    )
                     call_command(
                         "exchange_candles",
                         code_name=[code_name],
-                        date_from="2026-01-01",
-                        time_from="00:00",
+                        date_from=begin.strftime("%Y-%m-%d"),
+                        time_from=begin.strftime("%H:%M"),
                         date_to=end.strftime("%Y-%m-%d"),
                         time_to=end.strftime("%H:%M"),
                         retry=retry,
@@ -147,6 +174,16 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                 ):
                     end = times[-1] + step
                     collect(end)
+                    ExchangeCandleData.objects.create(
+                        symbol=symbol,
+                        frequency=frequency,
+                        timestamp=times[-1] + pd.Timedelta(days=3),
+                        open=999,
+                        high=999,
+                        low=999,
+                        close=999,
+                    )
+                    collect(end)
                     self.assertEqual(
                         list(
                             ExchangeCandleData.objects.filter(
@@ -155,6 +192,24 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                         ),
                         list(times),
                     )
+                    current_source["rows"] = []
+                    for begin in (
+                        times[0],
+                        times[0] + pd.Timedelta(days=1),
+                        times[0] + pd.Timedelta(minutes=1),
+                    ):
+                        request.reset_mock()
+                        collect(end, retry=False, begin=begin)
+                        request.assert_not_called()
+                        self.assertEqual(
+                            list(
+                                ExchangeCandleData.objects.filter(
+                                    symbol=symbol
+                                ).values_list("timestamp", flat=True)
+                            ),
+                            list(times),
+                        )
+                    current_source["rows"] = source
                     for cutoff in (times[3], times[3] + pd.Timedelta(days=1)):
                         collect(cutoff)
                         self.assertEqual(
@@ -169,7 +224,7 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                         symbol=symbol, timestamp=times[2]
                     ).delete()
                     request.reset_mock()
-                    collect(end, retry=False)
+                    collect(end, retry=False, begin=times[0] + pd.Timedelta(days=1))
                     self.assertEqual(request.call_count, 1)
                     self.assertEqual(
                         list(
@@ -273,10 +328,8 @@ class BitfinexCandleTest(SimpleTestCase):
                 ) as request,
             ):
                 frame = bitfinex_candles("tBTCUSD", start, end, resolution=resolution)
-            self.assertEqual(request.call_count, 2)
-            self.assertEqual(
-                request.call_args.kwargs["pagination_id"], source[1][0] - 1
-            )
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(request.call_args.kwargs["pagination_id"], source[-1][0])
             self.assertEqual(
                 frame.index.tolist(), list(pd.date_range(start, periods=3, freq="2min"))
             )

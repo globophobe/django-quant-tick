@@ -48,6 +48,8 @@ def validate_candle_timestamps(
         raise ValueError(
             f"Source candle timestamps are not aligned to {resolution_minutes} minutes."
         )
+    if not index.is_monotonic_increasing:
+        raise ValueError("Source candle timestamps are not ordered.")
 
 
 def resample_candles(

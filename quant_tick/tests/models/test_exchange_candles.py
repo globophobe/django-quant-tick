@@ -141,7 +141,51 @@ class ExchangeCandleDataTest(BaseSymbolTest, TestCase):
         later = ExchangeCandleData.objects.get(
             symbol=symbol, timestamp=timestamp_from + pd.Timedelta("1h")
         )
+        malformed = ExchangeCandleData.objects.create(
+            symbol=symbol,
+            timestamp=timestamp_from + pd.Timedelta("45min"),
+            frequency=60,
+            open=999,
+            high=999,
+            low=999,
+            close=999,
+        )
         ExchangeCandleData.write(
-            symbol, 60, timestamp_from, timestamp_to, data.iloc[:1]
+            symbol,
+            60,
+            timestamp_from,
+            timestamp_to,
+            data.iloc[:1],
+            offset_minutes=0,
         )
         self.assertTrue(ExchangeCandleData.objects.filter(pk=later.pk).exists())
+        self.assertFalse(ExchangeCandleData.objects.filter(pk=malformed.pk).exists())
+
+    def test_write_preserves_partial_native_candles_without_an_explicit_grid(self):
+        symbol = self.get_symbol(exchange=Exchange.DERIBIT)
+        start = pd.Timestamp("2026-01-01T00:00Z")
+        data = pd.DataFrame(
+            [
+                {
+                    "timestamp": start + pd.Timedelta(hours=hour),
+                    "open": Decimal(100),
+                    "high": Decimal(102),
+                    "low": Decimal(99),
+                    "close": Decimal(101),
+                }
+                for hour in (8, 32)
+            ]
+        )
+        ExchangeCandleData.write(
+            symbol, 1440, start, start + pd.Timedelta(days=3), data
+        )
+        later = ExchangeCandleData.objects.get(
+            symbol=symbol, timestamp=start + pd.Timedelta(hours=32)
+        )
+
+        ExchangeCandleData.write(
+            symbol, 1440, start, start + pd.Timedelta(days=2), data
+        )
+
+        self.assertTrue(ExchangeCandleData.objects.filter(pk=later.pk).exists())
+        self.assertEqual(ExchangeCandleData.objects.filter(symbol=symbol).count(), 2)
