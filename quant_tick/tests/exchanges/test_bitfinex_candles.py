@@ -22,6 +22,67 @@ from ..base import BaseSymbolTest
 
 
 class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
+    def test_retry_rejects_malformed_values_without_replacing_saved_candles(self):
+        symbol = self.get_symbol(
+            exchange=Exchange.BITFINEX,
+            api_symbol="tBTCUSD",
+            exchange_candle_resolution="1m",
+        )
+        start = pd.Timestamp("2026-01-05T09:00Z")
+        source = [
+            [int(timestamp.timestamp() * 1000), "100", "101", "102", "99", "1"]
+            for timestamp in reversed(pd.date_range(start, periods=6, freq="min"))
+        ]
+        current = {"rows": source}
+
+        def response(url):
+            query = parse_qs(urlparse(url).query)
+            end, limit = int(query["end"][0]), int(query["limit"][0])
+            page = [row for row in current["rows"] if row[0] <= end][:limit]
+            return httpx2.Response(200, content=json.dumps(page).encode())
+
+        def collect():
+            call_command(
+                "exchange_candles",
+                code_name=[symbol.code_name],
+                date_from="2026-01-05",
+                time_from="09:00",
+                date_to="2026-01-05",
+                time_to="09:06",
+                retry=True,
+            )
+
+        with (
+            patch("quant_tick.exchanges.bitfinex.api.httpx2.get", side_effect=response),
+            patch("quant_tick.exchanges.bitfinex.api.throttle_api_requests"),
+            patch("quant_tick.exchanges.bitfinex.api.increment_api_total_requests"),
+            patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+            patch("quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0),
+        ):
+            collect()
+            saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
+            for changes in (
+                {3: 90, 4: 110},
+                {5: -1},
+                {1: True},
+                {2: 0},
+                {3: "NaN"},
+                {5: "Infinity"},
+                {1: 105},
+                {4: -1},
+            ):
+                with self.subTest(changes=changes):
+                    page = [row.copy() for row in source]
+                    for field, value in changes.items():
+                        page[2][field] = value
+                    current["rows"] = page
+                    with self.assertRaisesRegex(ValueError, "Invalid Bitfinex candle"):
+                        collect()
+                    self.assertEqual(
+                        list(ExchangeCandleData.objects.filter(symbol=symbol).values()),
+                        saved,
+                    )
+
     def test_retry_rejects_malformed_http_200_pages_without_deleting_candles(self):
         symbol = self.get_symbol(
             exchange=Exchange.BITFINEX,
@@ -97,6 +158,10 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
         before_start = [row.copy() for row in source]
         before_start[-1][0] -= 1
         malformed_sources = [duplicate, oldest_duplicate, unordered, before_start]
+        old = source[-1].copy()
+        old[0] -= int(pd.Timedelta(days=3).total_seconds() * 1000)
+        older = [old[0] - 60_000, *old[1:]]
+        malformed_sources.append([source[0], old, *source[1:4], older, *source[4:]])
         for index in (0, 3):
             off_grid = [row.copy() for row in source]
             off_grid[index][0] += 30_000
@@ -344,6 +409,13 @@ class BitfinexCandleTest(SimpleTestCase):
                 for row in source
                 if row[0] >= int(start.timestamp() * 1000) or row[0] == older + 30000
             ]
+            limits.clear()
+            frame = bitfinex_candles("tBTCUSD", start, end, time_frame="1m")
+            self.assertEqual(limits, [10000, 2])
+            self.assertEqual(len(frame), 10000)
+
+            old_row = next(row for row in source if row[0] == older + 30000)
+            del old_row[1:]
             limits.clear()
             frame = bitfinex_candles("tBTCUSD", start, end, time_frame="1m")
             self.assertEqual(limits, [10000, 2])

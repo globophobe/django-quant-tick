@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 
 from pandas import DataFrame, DatetimeIndex
@@ -100,6 +100,35 @@ def _validate_bitfinex_candle_timestamps(index, time_frame):
         raise ValueError("Source candle timestamps are not aligned to calendar months.")
 
 
+def _candle_decimal(value):
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        number = Decimal(str(value))
+        if not number.is_finite():
+            raise ValueError
+        return number
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Invalid Bitfinex candle number.") from exc
+
+
+def _decode_candle(row):
+    opened, closed, high, low, notional = map(_candle_decimal, row[1:])
+    if (
+        not 0 < low <= min(opened, closed) <= max(opened, closed) <= high
+        or notional < 0
+    ):
+        raise ValueError("Invalid Bitfinex candle prices or quantity.")
+    return {
+        "timestamp": get_bitfinex_candle_timestamp(row),
+        "open": opened,
+        "high": high,
+        "low": low,
+        "close": closed,
+        "notional": notional,
+    }
+
+
 def fetch_bitfinex_candles(
     api_symbol: str,
     timestamp_from: datetime,
@@ -146,18 +175,32 @@ def fetch_bitfinex_candles(
             pagination_id=pagination_id,
         )
         if not isinstance(page, list) or any(
-            not isinstance(row, list) or len(row) != 6 for row in page
+            not isinstance(row, list) or not row for row in page
         ):
             raise ValueError(
                 "Invalid Bitfinex candle page: expected a list of candles."
             )
+        for row in page:
+            observed = _candle_decimal(row[0])
+            if observed != observed.to_integral_value():
+                raise ValueError("Invalid Bitfinex candle timestamp.")
+            row[0] = int(observed)
+        # Every timestamp controls pagination, including rows outside the request.
+        if any(earlier[0] <= later[0] for earlier, later in pairwise(page)):
+            raise ValueError("Duplicate or unordered Bitfinex candle timestamps.")
         if boundary is not None and (not page or page[0] != boundary):
             raise ValueError("Missing or conflicting Bitfinex candle page boundary.")
         if page and page[0][0] > pagination_id:
             raise ValueError("Bitfinex candle page exceeds the requested end.")
         relevant = [row for row in page if row[0] >= validation_id]
-        if any(earlier[0] <= later[0] for earlier, later in pairwise(relevant)):
-            raise ValueError("Duplicate or unordered Bitfinex candle timestamps.")
+        # An initial page containing only old data still needs a valid candle
+        # before it can establish an empty requested window.
+        if not relevant and boundary is None and page:
+            relevant = page[:1]
+        if any(len(row) != 6 for row in relevant):
+            raise ValueError("Invalid Bitfinex candle page: expected six fields.")
+        if relevant and relevant[0][0] < validation_id:
+            _decode_candle(relevant[0])
         boundary = page[-1] if page else None
         return page
 
@@ -174,14 +217,7 @@ def fetch_bitfinex_candles(
         log_format=log_format,
     )
     candles = [
-        {
-            "timestamp": get_bitfinex_candle_timestamp(result),
-            "open": Decimal(result[1]),
-            "high": Decimal(result[3]),
-            "low": Decimal(result[4]),
-            "close": Decimal(result[2]),
-            "notional": Decimal(result[5]),
-        }
+        _decode_candle(result)
         for index, result in enumerate(results)
         # Only the verified, identical overlap between adjacent pages is repeated.
         if (index == 0 or result[0] != results[index - 1][0])
