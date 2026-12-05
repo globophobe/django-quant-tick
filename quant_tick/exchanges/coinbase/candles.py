@@ -101,7 +101,7 @@ def fetch_coinbase_candles(
             if not isinstance(page, list):
                 raise TypeError("Coinbase candles must be a list")
             timestamps = [get_coinbase_candle_timestamp(candle) for candle in page]
-            if timestamps and min(timestamps) >= cursor:
+            if any(timestamp >= cursor for timestamp in timestamps):
                 raise ValueError("Coinbase candle pagination did not move backward")
             # Coinbase can include candles preceding the requested start.
             results.extend(

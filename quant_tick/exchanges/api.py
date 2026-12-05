@@ -503,7 +503,7 @@ def exchange_candles(
             ExchangeCandleData.objects.in_range(
                 symbol,
                 frequency,
-                timestamp_from,
+                timestamp_from - interval,
                 timestamp_to,
             ).values_list("timestamp", flat=True)
         )
@@ -518,8 +518,23 @@ def exchange_candles(
             inclusive="left",
         ).to_pydatetime()
         timestamps = [ts for ts in timestamps if ts >= timestamp_from]
-        if not timestamps and timestamp_from + interval <= timestamp_to:
-            timestamps = [timestamp_from]
+        # A newly requested prefix can contain a completed shifted native open
+        # even when every later grid timestamp is already stored.
+        prefix_missing = not any(
+            ts <= timestamp_from < ts + interval for ts in existing
+        )
+        if (
+            prefix_missing
+            and timestamp_from + interval <= timestamp_to
+            and (
+                not timestamps
+                or (
+                    symbol.exchange in {Exchange.COINBASE, Exchange.BITFINEX}
+                    and timestamps[0] != timestamp_from
+                )
+            )
+        ):
+            timestamps.insert(0, timestamp_from)
         windows = []
         for ts_from, ts_to in iter_missing(
             timestamp_from,

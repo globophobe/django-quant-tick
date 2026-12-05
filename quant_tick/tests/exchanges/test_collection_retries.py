@@ -428,6 +428,31 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             self.assertEqual(len(self.market.calls), requests)
             self.assertEqual(self.candles(exchange).get().timestamp, start)
 
+    def test_extending_backfill_start_reads_the_new_partial_grid_interval(self):
+        exchange = Exchange.COINBASE
+        original = START + 10 * HOUR
+        extended = original - 30 * MINUTE
+        end = START + 12 * HOUR
+        self.market.set_candles(original, 2, HOUR)
+        self.collect(
+            "exchange_candles", exchange, original, end, retry=False, resolution="1h"
+        )
+        self.market.candles[ms(extended)] = ("90", "105", "85", "100")
+        self.market.calls.clear()
+        self.collect(
+            "exchange_candles", exchange, extended, end, retry=False, resolution="1h"
+        )
+        self.assertTrue(self.market.calls)
+        self.assertEqual(
+            list(self.candles(exchange).values_list("timestamp", flat=True)),
+            [extended, original, original + HOUR],
+        )
+        self.market.calls.clear()
+        self.collect(
+            "exchange_candles", exchange, extended, end, retry=False, resolution="1h"
+        )
+        self.assertFalse(self.market.calls)
+
     def test_coinbase_stale_continuation_cannot_replace_saved_window(self):
         exchange = Exchange.COINBASE
         self.market.set_candles(START, 300)
@@ -445,19 +470,20 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             for ts in sorted(self.market.candles, reverse=True)
             if ts > ms(START)
         ]
-        with (
-            patch(
-                "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
-                side_effect=[
-                    full,
-                    [[int((START + 2 * MINUTE).timestamp()), 95, 105, 100, 102, 3]],
-                ],
-            ) as request,
-            self.assertRaisesRegex(ValueError, "did not move backward"),
-        ):
-            self.collect("exchange_candles", exchange, START, START + 5 * HOUR)
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(list(self.candles(exchange).values()), before)
+        stale = [int((START + 2 * MINUTE).timestamp()), 95, 105, 100, 102, 3]
+        older = [int((START - MINUTE).timestamp()), 95, 105, 100, 102, 3]
+        for continuation in ([stale], [stale, older]):
+            with (
+                self.subTest(continuation=continuation),
+                patch(
+                    "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
+                    side_effect=[full, continuation],
+                ) as request,
+                self.assertRaisesRegex(ValueError, "did not move backward"),
+            ):
+                self.collect("exchange_candles", exchange, START, START + 5 * HOUR)
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(list(self.candles(exchange).values()), before)
 
     def test_boolean_funding_timestamps_preserve_saved_rates(self):
         boundary = START + 8 * HOUR
