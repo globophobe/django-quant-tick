@@ -95,6 +95,8 @@ def fetch_deribit_candles(
             resolution,
         )
         cursor = chunk_end + 1
+        if not isinstance(result, dict):
+            raise TypeError("Deribit candle result must be an object")
         if result.get("status") == "no_data":
             continue
         if result.get("status") != "ok":
@@ -111,6 +113,8 @@ def fetch_deribit_candles(
             "volume": result["cost"],
             "notional": result["volume"],
         }
+        if any(not isinstance(values, list) for values in columns.values()):
+            raise TypeError("Deribit candle columns must be arrays")
         lengths = {name: len(values) for name, values in columns.items()}
         if len(set(lengths.values())) != 1:
             raise ValueError(f"Deribit candle arrays differ in length: {lengths}")

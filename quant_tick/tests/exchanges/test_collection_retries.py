@@ -86,7 +86,7 @@ class Market:
                     "list": [
                         [str(ts), o, h, l, c, "3", "306"]
                         for ts, o, h, l, c in reversed(bars)
-                    ],
+                    ][: int(p["limit"])],
                 }
             )
         elif path.startswith("/products/") and path.endswith("/candles"):
@@ -513,6 +513,104 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             resolution="1h",
         )
         self.assertFalse(self.market.calls)
+
+    def test_native_gap_planning_finds_an_interior_shifted_hour(self):
+        start = START + 9 * HOUR + 30 * MINUTE
+        for exchange in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(exchange=exchange):
+                self.market.set_candles(start, 3, HOUR)
+                missing = self.market.candles.pop(ms(start + HOUR))
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start,
+                    start + 3 * HOUR,
+                    resolution="1h",
+                )
+                self.assertEqual(self.candles(exchange).count(), 2)
+                self.market.candles[ms(start + HOUR)] = missing
+                self.market.calls.clear()
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start + 45 * MINUTE,
+                    start + 125 * MINUTE,
+                    resolution="1h",
+                    retry=False,
+                )
+                self.assertTrue(self.market.calls)
+                self.assertEqual(self.candles(exchange).count(), 3)
+                self.market.calls.clear()
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start + 45 * MINUTE,
+                    start + 125 * MINUTE,
+                    resolution="1h",
+                    retry=False,
+                )
+                self.assertFalse(self.market.calls)
+
+    def test_bybit_bad_continuation_preserves_saved_history(self):
+        end = START + 1001 * MINUTE
+        for exchange in (Exchange.BYBIT, Exchange.BYBIT_LINEAR, Exchange.BYBIT_INVERSE):
+            self.market.set_candles(START, 1001)
+            self.collect("exchange_candles", exchange, START, end)
+            before = list(self.candles(exchange).values())
+            self.assertEqual(len(before), 1001)
+
+            def page(times):
+                return {
+                    "list": [
+                        [str(ms(at)), "100", "105", "95", "102", "3", "306"]
+                        for at in times
+                    ]
+                }
+
+            first = page([START + i * MINUTE for i in range(1000, 0, -1)])
+            for outside in (
+                [START - MINUTE],
+                [START + 2 * MINUTE],
+                [START + 2 * MINUTE, START - MINUTE],
+            ):
+                with (
+                    self.subTest(exchange=exchange, outside=outside),
+                    patch(
+                        "quant_tick.exchanges.bybit.candles.get_bybit_candle_response",
+                        side_effect=[first, page(outside)],
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, "pagination|window"):
+                        self.collect("exchange_candles", exchange, START, end)
+                    self.assertEqual(list(self.candles(exchange).values()), before)
+
+    def test_deribit_columns_must_be_arrays_before_replacing_candles(self):
+        exchange = Exchange.DERIBIT
+        self.market.set_candles(START, 2)
+        self.collect("exchange_candles", exchange, START, START + 2 * MINUTE)
+        before = list(self.candles(exchange).values())
+        malformed = {
+            "status": "ok",
+            "ticks": [ms(START), ms(START + MINUTE)],
+            "open": "98",
+            **{
+                key: ["100", "100"]
+                for key in ("high", "low", "close", "volume", "cost")
+            },
+        }
+        for response in (malformed, None):
+            with (
+                self.subTest(response=response),
+                patch(
+                    "quant_tick.exchanges.deribit.candles.get_deribit_candle_response",
+                    return_value=response,
+                ),
+            ):
+                with self.assertRaises((TypeError, ValueError)):
+                    self.collect(
+                        "exchange_candles", exchange, START, START + 2 * MINUTE
+                    )
+                self.assertEqual(list(self.candles(exchange).values()), before)
 
     def test_extending_backfill_start_reads_the_new_partial_grid_interval(self):
         for exchange in PRODUCTS:

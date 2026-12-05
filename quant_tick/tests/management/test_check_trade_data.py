@@ -264,6 +264,11 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
                 [None],
             ),
+            (
+                Exchange.DERIBIT,
+                "quant_tick.exchanges.deribit.candles.get_deribit_candle_response",
+                None,
+            ),
         ):
             self.symbol.exchange = exchange
             self.symbol.save(update_fields=["exchange"])
@@ -311,6 +316,16 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 "difference": Decimal(-60),
             },
         )
+        result = check_exchange(
+            self.symbol,
+            START,
+            {"volume": Decimal(0), "notional": Decimal(0)},
+            self.reference(START, notional=Decimal(0), volume=Decimal(260)),
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["quantity"], "volume")
+        self.assertEqual(result["exchange_quantity"], Decimal(260))
+        self.assertEqual(result["difference"], Decimal(-260))
 
     def test_empty_day_requires_observed_zero_exchange_quantities(self):
         TradeData.objects.create(

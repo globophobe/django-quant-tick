@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from itertools import pairwise
 
 from pandas import DataFrame
 
@@ -124,9 +125,11 @@ def fetch_bybit_candles(
         if not page:
             break
 
+        page_times = []
         for candle in page:
             if isinstance(candle[0], bool):
                 raise TypeError("Bybit candle timestamp must be numeric, not Boolean")
+            page_times.append(int(candle[0]))
             if category == "inverse":
                 quote_volume = candle[5]
                 base_volume = candle[6]
@@ -148,7 +151,11 @@ def fetch_bybit_candles(
                 }
             )
 
-        oldest_ms = int(page[-1][0])
+        if not any(start_ms <= value <= cursor_end_ms for value in page_times):
+            raise ValueError("Bybit candle pagination returned no rows in its window")
+        if any(later > earlier for earlier, later in pairwise(page_times)):
+            raise ValueError("Bybit candle pagination is not ordered newest first")
+        oldest_ms = page_times[-1]
         if oldest_ms <= start_ms:
             break
         next_end_ms = oldest_ms - 1
