@@ -514,6 +514,48 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
         )
         self.assertFalse(self.market.calls)
 
+    def test_native_gap_planning_handles_seconds_without_repeated_reads(self):
+        start = START + 9 * HOUR + 30 * MINUTE
+        for exchange in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(exchange=exchange):
+                self.market.set_candles(start, 1, HOUR)
+                self.market.candles[ms(start + pd.Timedelta(seconds=1))] = (
+                    self.market.candles.pop(ms(start))
+                )
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start,
+                    start + 61 * MINUTE,
+                    resolution="1h",
+                )
+                self.market.candles[ms(start + HOUR)] = ("100", "105", "95", "102")
+                self.market.calls.clear()
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start + 45 * MINUTE,
+                    start + 2 * HOUR,
+                    resolution="1h",
+                    retry=False,
+                )
+                self.assertTrue(self.market.calls)
+                self.assertEqual(
+                    list(self.candles(exchange).values_list("timestamp", flat=True)),
+                    [start + pd.Timedelta(seconds=1), start + HOUR],
+                )
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect(
+                        "exchange_candles",
+                        exchange,
+                        start,
+                        start + 2 * HOUR,
+                        resolution="1h",
+                        retry=False,
+                    )
+                    self.assertFalse(self.market.calls)
+
     def test_native_gap_planning_finds_an_interior_shifted_hour(self):
         start = START + 9 * HOUR + 30 * MINUTE
         for exchange in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
@@ -552,12 +594,12 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 self.assertFalse(self.market.calls)
 
     def test_bybit_bad_continuation_preserves_saved_history(self):
-        end = START + 1001 * MINUTE
+        end = START + 1002 * MINUTE
         for exchange in (Exchange.BYBIT, Exchange.BYBIT_LINEAR, Exchange.BYBIT_INVERSE):
-            self.market.set_candles(START, 1001)
+            self.market.set_candles(START, 1002)
             self.collect("exchange_candles", exchange, START, end)
             before = list(self.candles(exchange).values())
-            self.assertEqual(len(before), 1001)
+            self.assertEqual(len(before), 1002)
 
             def page(times):
                 return {
@@ -567,11 +609,12 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                     ]
                 }
 
-            first = page([START + i * MINUTE for i in range(1000, 0, -1)])
+            first = page([START + i * MINUTE for i in range(1001, 1, -1)])
             for outside in (
                 [START - MINUTE],
                 [START + 2 * MINUTE],
                 [START + 2 * MINUTE, START - MINUTE],
+                [START + 1003 * MINUTE, START + MINUTE, START - MINUTE],
             ):
                 with (
                     self.subTest(exchange=exchange, outside=outside),
@@ -598,7 +641,15 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 for key in ("high", "low", "close", "volume", "cost")
             },
         }
-        for response in (malformed, None):
+        for response in (
+            malformed,
+            None,
+            {
+                **malformed,
+                "open": ["100", "100"],
+                "ticks": [ms(START + 3 * MINUTE), ms(START + 4 * MINUTE)],
+            },
+        ):
             with (
                 self.subTest(response=response),
                 patch(

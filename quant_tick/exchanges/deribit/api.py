@@ -44,6 +44,8 @@ def get_deribit_result(
             )
             response.raise_for_status()
             payload = response.json()
+            if not isinstance(payload, dict):
+                raise TypeError("Deribit response must be an object")
             if payload.get("error"):
                 raise RuntimeError(f"Deribit {method} error: {payload['error']}")
             return payload["result"]

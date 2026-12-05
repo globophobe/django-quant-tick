@@ -151,8 +151,8 @@ def fetch_bybit_candles(
                 }
             )
 
-        if not any(start_ms <= value <= cursor_end_ms for value in page_times):
-            raise ValueError("Bybit candle pagination returned no rows in its window")
+        if any(not start_ms <= value <= cursor_end_ms for value in page_times):
+            raise ValueError("Bybit candle pagination returned rows outside its window")
         if any(later > earlier for earlier, later in pairwise(page_times)):
             raise ValueError("Bybit candle pagination is not ordered newest first")
         oldest_ms = page_times[-1]

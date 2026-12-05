@@ -2,13 +2,11 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from django.db import transaction
-from pandas import DataFrame, date_range
+from pandas import DataFrame
 
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
-    get_complete_interval_end,
     iter_chunks,
-    iter_missing,
     parse_fixed_resolution_minutes,
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
@@ -24,7 +22,7 @@ from .binance_futures.funding import (
     get_binance_futures_funding_interval,
 )
 from .bitfinex import bitfinex_candles, bitfinex_funding, bitfinex_trades
-from .bitfinex.candles import BITFINEX_CANDLE_OFFSETS, BITFINEX_TIME_FRAMES_BY_MINUTES
+from .bitfinex.candles import BITFINEX_TIME_FRAMES_BY_MINUTES
 from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
@@ -475,10 +473,9 @@ def exchange_candles(
 ) -> None:
     """Fetch missing or requested candles and replace only completed observations.
 
-    Gap planning uses the venue's normal candle anchor, with one interval of
-    context on either side to include shifted native opens and their closes.
-    Also inspect newly requested prefixes and complete intervals after each
-    saved native close; interior gaps need not coincide with the normal grid.
+    Gap planning follows stored native intervals at minute precision, with one
+    interval of context on either side to include shifted opens and their closes.
+    Newly requested prefixes and interior gaps need not follow a fixed time grid.
     Gap reads only update returned observations. Explicit retries replace their
     covered window, respecting each native candle's own closing boundary.
     """
@@ -491,18 +488,6 @@ def exchange_candles(
         return
     timestamp_from, timestamp_to = timestamp_range
     interval = timedelta(minutes=frequency)
-    offset_minutes = 0
-    if symbol.exchange == Exchange.BITFINEX:
-        offset_minutes = BITFINEX_CANDLE_OFFSETS.get(frequency, 0)
-    elif symbol.exchange == Exchange.DERIBIT and frequency == 1440:
-        offset_minutes = 480
-    elif frequency == 10080 and symbol.exchange in {
-        Exchange.BINANCE,
-        Exchange.BINANCE_FUTURES,
-        *BYBIT_EXCHANGES,
-        Exchange.HYPERLIQUID,
-    }:
-        offset_minutes = 4 * 1440  # Monday relative to the Unix epoch's Thursday.
     if timestamp_to <= timestamp_from:
         return
     windows = [(timestamp_from, timestamp_to)]
@@ -515,45 +500,20 @@ def exchange_candles(
                 timestamp_to,
             ).values_list("timestamp", flat=True)
         )
-        timestamps = date_range(
-            get_complete_interval_end(
-                timestamp_from, frequency, offset_minutes=offset_minutes
-            ),
-            get_complete_interval_end(
-                timestamp_to, frequency, offset_minutes=offset_minutes
-            ),
-            freq=f"{frequency}min",
-            inclusive="left",
-        ).to_pydatetime()
-        timestamps = [ts for ts in timestamps if ts >= timestamp_from]
-        # A newly requested prefix can contain a completed shifted native open
-        # even when every later grid timestamp is already stored.
-        prefix_missing = not any(
-            ts <= timestamp_from < ts + interval for ts in existing
-        )
-        if (
-            prefix_missing
-            and timestamp_from + interval <= timestamp_to
-            and (not timestamps or timestamps[0] != timestamp_from)
-        ):
-            timestamps.insert(0, timestamp_from)
-        planned = set(timestamps)
+        # Plan coverage at the API's minute resolution, retaining native timestamps
+        # in storage. Seconds of timing variation must not hide a completed next
+        # interval or create a perpetual hole in an already collected series.
+        gaps = []
         covered_until = timestamp_from
         for timestamp in sorted(existing):
-            if timestamp > covered_until and covered_until + interval <= timestamp_to:
-                planned.add(covered_until)
-            covered_until = max(covered_until, timestamp + interval)
+            opening = timestamp.replace(second=0, microsecond=0)
+            if opening > covered_until and covered_until + interval <= timestamp_to:
+                gaps.append((covered_until, min(opening + interval, timestamp_to)))
+            covered_until = max(covered_until, opening + interval)
         if covered_until + interval <= timestamp_to:
-            planned.add(covered_until)
-        timestamps = sorted(planned)
+            gaps.append((covered_until, timestamp_to))
         windows = []
-        for ts_from, ts_to in iter_missing(
-            timestamp_from,
-            timestamp_to,
-            existing,
-            value=f"{frequency}min",
-            timestamps=timestamps,
-        ):
+        for ts_from, ts_to in gaps:
             ts_from = max(timestamp_from, ts_from - interval)
             ts_to = min(timestamp_to, ts_to + interval)
             if windows and ts_from <= windows[-1][1]:

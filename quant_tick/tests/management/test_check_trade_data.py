@@ -298,6 +298,49 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 )
                 request.assert_called_once()
 
+    def test_deribit_top_level_array_is_unknown_without_stopping_audit(self):
+        self.symbol.exchange = Exchange.DERIBIT
+        self.symbol.save(update_fields=["exchange"])
+        phoenix = self.get_symbol(
+            exchange=Exchange.PHOENIX, symbol_type=SymbolType.PERPETUAL
+        )
+        self.write_summary()
+        TradeData.objects.create(
+            symbol=phoenix,
+            timestamp=START,
+            frequency=1440,
+            ok=True,
+            json_data={"candle": {"volume": 800, "notional": 8}},
+        )
+        response = httpx2.Response(
+            200, request=httpx2.Request("GET", "https://deribit.test/api"), json=[]
+        )
+        with (
+            TemporaryDirectory() as directory,
+            patch("httpx2.get", return_value=response),
+            patch("time.sleep"),
+            patch(
+                "quant_tick.exchanges.api.phoenix_candles",
+                return_value=self.reference(START),
+            ) as request,
+        ):
+            output = Path(directory) / "report.json"
+            with self.assertRaises(CommandError):
+                call_command(
+                    "check_trade_data",
+                    code_name=[self.symbol.code_name, phoenix.code_name],
+                    date_from="2026-11-01",
+                    date_to="2026-11-02",
+                    output=output,
+                    stdout=StringIO(),
+                )
+            results = json.loads(output.read_text())
+            self.assertEqual(
+                {row["exchange"]: row["status"] for row in results},
+                {Exchange.DERIBIT: "UNKNOWN", Exchange.PHOENIX: "PASS"},
+            )
+            request.assert_called_once()
+
     def test_exchange_report_uses_the_observed_quote_quantity(self):
         self.symbol.exchange = Exchange.PHOENIX
         result = check_exchange(
@@ -325,6 +368,20 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["quantity"], "volume")
         self.assertEqual(result["exchange_quantity"], Decimal(260))
+        self.assertEqual(result["difference"], Decimal(-260))
+
+    def test_nonempty_day_cannot_pass_with_a_reported_quote_mismatch(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        result = check_exchange(
+            self.symbol,
+            START,
+            {"volume": Decimal(0), "notional": Decimal(0), "ticks": 2},
+            self.reference(START, notional=Decimal(0), volume=Decimal(260)).assign(
+                trades=2
+            ),
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["quantity"], "volume")
         self.assertEqual(result["difference"], Decimal(-260))
 
     def test_empty_day_requires_observed_zero_exchange_quantities(self):
