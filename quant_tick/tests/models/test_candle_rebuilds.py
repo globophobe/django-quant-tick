@@ -7,6 +7,7 @@ from django.core.management import call_command
 from django.db import connection
 from django.test import TestCase, TransactionTestCase, override_settings
 
+from quant_tick import storage
 from quant_tick.constants import FileData
 from quant_tick.models import (
     CandleCache,
@@ -15,6 +16,7 @@ from quant_tick.models import (
     TimeBasedCandle,
     TradeData,
 )
+from quant_tick.services.aggregate_candles import MAX_CALLBACK_CANDLE_GAP
 from quant_tick.tests.base import BaseSymbolTest
 
 DAY = pd.Timestamp("2026-01-05T00:00Z")
@@ -199,11 +201,140 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
             saved,
         )
 
+    def test_legacy_recovery_preserves_state_when_partial_trade_history_changes(self):
+        for before, after in (
+            ([0, 90, 100, 110, 0], [0, 90, 110, 100, 0]),
+            ([0, 90], [50, 0, 90]),
+        ):
+            with self.subTest(before=before, after=after):
+                symbol = self.get_symbol(save_raw=True)
+                candle = TimeBasedCandle.objects.create(
+                    symbol=symbol,
+                    json_data={"source_data": FileData.RAW, "window": "2min"},
+                )
+                write(
+                    symbol,
+                    DAY,
+                    MINUTE,
+                    ticks(before, offsets=range(5, 5 + len(before))),
+                )
+                write(symbol, DAY + MINUTE, MINUTE, ticks([120], start=DAY + MINUTE))
+                collect_derived(candle, DAY, DAY + MINUTE)
+                self.legacy(candle, DAY)
+                saved = list(CandleCache.objects.filter(candle=candle).values())
+                write(symbol, DAY, MINUTE, ticks(after))
+                with self.assertRaisesRegex(ValueError, "do not match"):
+                    collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
+                self.assertEqual(
+                    list(CandleCache.objects.filter(candle=candle).values()), saved
+                )
+                self.assertFalse(CandleData.objects.filter(candle=candle).exists())
+                collect_derived(candle, DAY, DAY + 2 * MINUTE, retry=True)
+                result = CandleData.objects.get(candle=candle)
+                self.assertEqual(
+                    (result.open, result.ticks), (after[0], len(after) + 1)
+                )
+
+    def test_legacy_callback_recovery_keeps_supported_gap_tolerance(self):
+        results = []
+        for legacy in (False, True):
+            symbol = self.get_symbol(save_raw=True)
+            candle = TimeBasedCandle.objects.create(
+                symbol=symbol,
+                json_data={"source_data": FileData.RAW, "window": "4min"},
+            )
+            for i, prices in ((0, [0, 90]), (2, [100]), (3, [110])):
+                at = DAY + i * MINUTE
+                write(symbol, at, MINUTE, ticks(prices, start=at))
+            candle.candles(DAY, DAY + 3 * MINUTE, max_gap=MAX_CALLBACK_CANDLE_GAP)
+            if legacy:
+                self.legacy(candle, DAY + 2 * MINUTE)
+            candle.candles(
+                DAY + 3 * MINUTE, DAY + 4 * MINUTE, max_gap=MAX_CALLBACK_CANDLE_GAP
+            )
+            fields = ("open", "close", "ticks", "realized_variance")
+            actual = CandleData.objects.filter(candle=candle).values_list(*fields).get()
+            candle.candles(
+                DAY, DAY + 4 * MINUTE, retry=True, max_gap=MAX_CALLBACK_CANDLE_GAP
+            )
+            self.assertEqual(
+                CandleData.objects.filter(candle=candle).values_list(*fields).get(),
+                actual,
+            )
+            results.append(actual)
+        self.assertEqual(results[0], results[1])
+
 
 @override_settings(
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+    def test_retry_does_not_save_values_read_before_source_replacement(self):
+        symbol = self.get_symbol(save_raw=True)
+        write(symbol, DAY, MINUTE, ticks([100]))
+        candle = TimeBasedCandle.objects.create(
+            symbol=symbol, json_data={"source_data": FileData.RAW, "window": "1min"}
+        )
+        collect_derived(candle, DAY, DAY + MINUTE)
+        saved = list(CandleCache.objects.filter(candle=candle).values())
+        original = TimeBasedCandle.iter_all
+
+        def replace_source(instance, *args, **kwargs):
+            yield from original(instance, *args, **kwargs)
+            self.assertFalse(connection.in_atomic_block)
+            write(symbol, DAY, MINUTE, ticks([110]))
+
+        with (
+            patch.object(TimeBasedCandle, "iter_all", replace_source),
+            self.assertRaisesRegex(RuntimeError, "Trade source changed"),
+        ):
+            collect_derived(candle, DAY, DAY + MINUTE, retry=True)
+        self.assertEqual(
+            list(CandleCache.objects.filter(candle=candle).values()), saved
+        )
+        collect_derived(candle, DAY, DAY + MINUTE, retry=True)
+        self.assertEqual(CandleData.objects.get(candle=candle).close, 110)
+
+    def test_daily_compaction_rechecks_complete_cache_after_overlapping_rebuild(self):
+        symbol = self.get_symbol(save_raw=True)
+        candle = ConstantCandle.objects.create(
+            symbol=symbol,
+            json_data={
+                "source_data": FileData.RAW,
+                "sample_type": "notional",
+                "target_value": 1,
+            },
+        )
+        for i in range(24):
+            at = DAY + i * HOUR
+            write(symbol, at, HOUR, ticks([100 + i], start=at))
+        collect_derived(candle, DAY, DAY + 24 * HOUR)
+        original = storage.has_timestamps
+        rebuilt = False
+
+        def replace_cache(start, end, existing):
+            nonlocal rebuilt
+            complete = original(start, end, existing)
+            if complete and not rebuilt:
+                rebuilt = True
+                self.assertFalse(connection.in_atomic_block)
+                collect_derived(candle, DAY, DAY + HOUR, retry=True)
+            return complete
+
+        with patch.object(storage, "has_timestamps", replace_cache):
+            storage.convert_candle_cache_to_daily(candle)
+        self.assertTrue(rebuilt)
+        self.assertEqual(
+            list(
+                CandleCache.objects.filter(candle=candle).values_list(
+                    "frequency", flat=True
+                )
+            ),
+            [60],
+        )
+        collect_derived(candle, DAY, DAY + 24 * HOUR)
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 24)
+
     def test_newer_completed_rebuild_survives_earlier_prepared_retry(self):
         symbol = self.get_symbol(save_raw=True)
         write(symbol, DAY, MINUTE, ticks([100]))

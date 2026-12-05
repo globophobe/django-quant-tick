@@ -809,6 +809,50 @@ class TradeStorageConcurrencyTest(
                 )
                 self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 2)
 
+    def test_fileless_first_trade_anchors_the_first_positive_price_comparison(self):
+        start = self.timestamp_from
+        at = start + pd.Timedelta(minutes=30)
+        symbol = self.get_symbol(save_raw=False)
+        frame = pd.DataFrame(
+            [
+                self.get_random_trade(
+                    timestamp=at + pd.Timedelta(seconds=i + 5),
+                    price=Decimal(price),
+                    notional=Decimal(1),
+                    tick_rule=1,
+                )
+                for i, price in enumerate((0, 110, 110))
+            ]
+        )
+        frame.loc[0, ["price", "volume"]] = Decimal(0)
+        frame.loc[2, "timestamp"] = start + pd.Timedelta(minutes=40)
+        fine = TradeData.objects.create(
+            symbol=symbol,
+            timestamp=at,
+            frequency=1,
+            ok=True,
+            json_data={"candle": aggregate_candle(frame.iloc[:2])},
+        )
+        for first_positive in (100, 110):
+            coarse = frame.copy()
+            coarse.loc[1, "price"] = coarse.loc[1, "volume"] = Decimal(first_positive)
+            TradeData.objects.update_or_create(
+                symbol=symbol,
+                timestamp=start,
+                frequency=60,
+                defaults={
+                    "ok": True,
+                    "json_data": {"candle": aggregate_candle(coarse)},
+                },
+            )
+            self.assertEqual(
+                clean_trade_data_overlaps(symbol, start, start + pd.Timedelta(hours=1)),
+                int(first_positive == 110),
+            )
+            self.assertEqual(
+                TradeData.objects.filter(pk=fine.pk).exists(), first_positive != 110
+            )
+
     def test_fileless_cleanup_preserves_sell_counts_and_adjacent_variance(self):
         for conflict in ("sells", "variance"):
             with self.subTest(conflict=conflict):

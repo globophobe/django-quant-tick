@@ -47,7 +47,8 @@ def convert_candle_cache_to_daily(
 ) -> None:
     """Convert candle cache, by minute or hour, to daily.
 
-    * Convert, from past to present, in order.
+    Convert from past to present. Recheck full-day coverage under the same
+    candle lock as collection before replacing the current cache rows.
     """
     candle_cache = CandleCache.objects.filter(candle=candle)
     last_daily_cache = (
@@ -96,14 +97,22 @@ def convert_candle_cache_to_daily(
                     with transaction.atomic():
                         if assert_lease_owned is not None:
                             assert_lease_owned()
+                        Candle.objects.non_polymorphic().select_for_update().only(
+                            "pk"
+                        ).get(pk=candle.pk)
+                        current = list(target_cache.order_by("timestamp"))
+                        existing = get_existing(
+                            {"timestamp": row.timestamp, "frequency": row.frequency}
+                            for row in current
+                        )
+                        if not has_timestamps(daily_ts_from, daily_ts_to, existing):
+                            continue
                         daily_cache, _created = CandleCache.objects.get_or_create(
                             candle=candle,
                             timestamp=daily_ts_from,
                             frequency=Frequency.DAY,
                         )
-                        daily_cache.json_data = (
-                            target_cache.order_by("-timestamp").first().json_data
-                        )
+                        daily_cache.json_data = current[-1].json_data
                         daily_cache.save()
                         target_cache.delete()
                     logger.info(
@@ -758,7 +767,9 @@ def _matching_summary_coverage(covering, rows):
         ),
         match_variance_open=bool(positive_rows)
         and has_timestamps(
-            covering.timestamp,
+            get_min_time(pd.Timestamp(candle["timestamp"]), "1min")
+            if "timestamp" in candle
+            else covering.timestamp,
             positive_rows[0].timestamp
             + pd.Timedelta(minutes=positive_rows[0].frequency),
             existing,
