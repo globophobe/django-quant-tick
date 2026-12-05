@@ -45,6 +45,8 @@ def get_coinbase_candle_url(
 
 
 def get_coinbase_candle_timestamp(candle: list) -> datetime:
+    if isinstance(candle[0], bool):
+        raise TypeError("Coinbase candle timestamp must be numeric, not Boolean")
     return datetime.fromtimestamp(candle[0], tz=UTC)
 
 
@@ -69,7 +71,12 @@ def fetch_coinbase_candles(
     granularity: int,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Visit every bounded page; quiet buckets do not establish history's end."""
+    """Visit bounded windows, following full pages back to their first observation.
+
+    Native timestamps can place more than 300 candles in a nominal 300-bar
+    window. A saturated page proves coverage only back to its oldest timestamp.
+    Quiet windows do not establish history's end.
+    """
     url = f"{API_URL}/products/{api_symbol}/candles?granularity={granularity}"
     results = []
     for start, end in iter_chunks(
@@ -78,30 +85,39 @@ def fetch_coinbase_candles(
         value=timedelta(seconds=granularity * CANDLE_MAX_RESULTS),
         reverse=True,
     ):
-        request_start = time.monotonic()
-        page = get_coinbase_api_response(
-            partial(
-                get_coinbase_candle_url,
-                granularity=granularity,
-                max_results=CANDLE_MAX_RESULTS,
-            ),
-            url,
-            timestamp_from=start,
-            pagination_id=end,
-        )
-        if not isinstance(page, list):
-            raise TypeError("Coinbase candles must be a list")
-        # Coinbase can include candles preceding the requested start.
-        results.extend(
-            candle
-            for candle in page
-            if start <= get_coinbase_candle_timestamp(candle) < end
-        )
-        if log_format:
-            logger.info(log_format.format(timestamp=start.isoformat()))
-        elapsed = time.monotonic() - request_start
-        if elapsed < MIN_ELAPSED_PER_REQUEST:
-            time.sleep(MIN_ELAPSED_PER_REQUEST - elapsed)
+        cursor = end
+        while start < cursor:
+            request_start = time.monotonic()
+            page = get_coinbase_api_response(
+                partial(
+                    get_coinbase_candle_url,
+                    granularity=granularity,
+                    max_results=CANDLE_MAX_RESULTS,
+                ),
+                url,
+                timestamp_from=start,
+                pagination_id=cursor,
+            )
+            if not isinstance(page, list):
+                raise TypeError("Coinbase candles must be a list")
+            timestamps = [get_coinbase_candle_timestamp(candle) for candle in page]
+            # Coinbase can include candles preceding the requested start.
+            results.extend(
+                candle
+                for candle, timestamp in zip(page, timestamps, strict=True)
+                if start <= timestamp < cursor
+            )
+            if log_format:
+                logger.info(log_format.format(timestamp=start.isoformat()))
+            elapsed = time.monotonic() - request_start
+            if elapsed < MIN_ELAPSED_PER_REQUEST:
+                time.sleep(MIN_ELAPSED_PER_REQUEST - elapsed)
+            if len(page) < CANDLE_MAX_RESULTS or min(timestamps) <= start:
+                break
+            oldest = min(timestamps)
+            if oldest >= cursor:
+                raise ValueError("Coinbase candle pagination did not move backward")
+            cursor = oldest
     candles = [
         {
             "timestamp": get_coinbase_candle_timestamp(candle),

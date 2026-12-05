@@ -11,7 +11,7 @@ from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import Exchange, SymbolType
-from quant_tick.exchanges.api import candles_api, exchange_candles_api
+from quant_tick.exchanges.api import candles_api, exchange_candles, exchange_candles_api
 from quant_tick.exchanges.bitfinex.candles import (
     bitfinex_candles,
     get_bitfinex_fetch_time_frame,
@@ -22,6 +22,47 @@ from ..base import BaseSymbolTest
 
 
 class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
+    def test_gap_repair_waits_for_unusual_native_open_to_close(self):
+        symbol = self.get_symbol(exchange=Exchange.BITFINEX, api_symbol="tBTCUSD")
+        start = pd.Timestamp("2026-01-05T09:00Z")
+        end = start + pd.Timedelta(minutes=6)
+        times = [start + pd.Timedelta(minutes=i) for i in (0, 1, 3, 4, 5)]
+        rows = [
+            [int(t.timestamp() * 1000), "100", "101", "102", "99", "1"]
+            for t in reversed(times)
+        ]
+
+        def response(get_url, url, *, timestamp_from, pagination_id):
+            limit = int(parse_qs(urlparse(url).query)["limit"][0])
+            return [row for row in rows if row[0] <= pagination_id][:limit]
+
+        with (
+            patch(
+                "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
+                side_effect=response,
+            ),
+            patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+            patch("quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0),
+        ):
+            exchange_candles(symbol, start, end, resolution=1)
+            self.assertEqual(
+                ExchangeCandleData.objects.filter(symbol=symbol).count(), 5
+            )
+            shifted = start + pd.Timedelta(minutes=2, seconds=30)
+            rows.insert(
+                3, [int(shifted.timestamp() * 1000), "100", "101", "102", "99", "1"]
+            )
+            for _ in range(2):
+                exchange_candles(symbol, start, end, resolution=1)
+                self.assertEqual(
+                    ExchangeCandleData.objects.filter(symbol=symbol).count(), 6
+                )
+                self.assertTrue(
+                    ExchangeCandleData.objects.filter(
+                        symbol=symbol, timestamp=shifted
+                    ).exists()
+                )
+
     def test_retry_preserves_reported_values_and_rejects_undecodable_numbers(self):
         symbol = self.get_symbol(
             exchange=Exchange.BITFINEX,
@@ -357,7 +398,8 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                     ).delete()
                     request.reset_mock()
                     collect(end, retry=False, begin=times[0] + step / 2)
-                    self.assertEqual(request.call_count, 1)
+                    # The extended gap read fills a page and verifies its boundary.
+                    self.assertEqual(request.call_count, 2)
                     self.assertEqual(
                         list(
                             ExchangeCandleData.objects.filter(

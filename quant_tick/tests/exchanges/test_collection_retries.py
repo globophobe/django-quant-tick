@@ -18,6 +18,7 @@ MINUTE = pd.Timedelta("1min")
 HOUR = pd.Timedelta("1h")
 START = pd.Timestamp("2026-01-05T00:00Z")
 PRODUCTS = {
+    Exchange.BINANCE: "BTCUSDT",
     Exchange.BINANCE_FUTURES: "BTCUSDT",
     Exchange.BYBIT: "BTCUSDT",
     Exchange.BYBIT_LINEAR: "BTCUSDT",
@@ -27,7 +28,7 @@ PRODUCTS = {
     Exchange.HYPERLIQUID: "BTC",
     Exchange.PHOENIX: "BTC",
 }
-PERPETUALS = set(PRODUCTS) - {Exchange.BYBIT, Exchange.COINBASE}
+PERPETUALS = set(PRODUCTS) - {Exchange.BINANCE, Exchange.BYBIT, Exchange.COINBASE}
 
 
 def ms(timestamp):
@@ -71,7 +72,10 @@ class Market:
         def bybit(result):
             return {"retCode": 0, "retMsg": "OK", "result": result}
 
-        if path.endswith("/market/kline"):
+        if path.endswith("/klines"):
+            bars = self.choose(0, int(p["endTime"]), path)[-int(p["limit"]) :]
+            wire = [[ts, o, h, l, c, "3"] for ts, o, h, l, c in bars]
+        elif path.endswith("/market/kline"):
             bars = self.choose(int(p["start"]), int(p["end"]), path)
             wire = bybit(
                 {}
@@ -94,7 +98,7 @@ class Market:
                 if self.envelope
                 else [
                     [ts // 1000, float(l), float(h), float(o), float(c), 3]
-                    for ts, o, h, l, c in reversed(bars)
+                    for ts, o, h, l, c in list(reversed(bars))[:300]
                 ]
             )
         elif path.endswith("/get_tradingview_chart_data"):
@@ -284,6 +288,34 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
     def rates(self, exchange):
         return FundingData.objects.filter(symbol=self.symbols[exchange])
 
+    def test_weekly_backfill_keeps_native_monday_anchor(self):
+        for exchange in (
+            Exchange.BINANCE,
+            Exchange.BINANCE_FUTURES,
+            Exchange.BYBIT,
+            Exchange.BYBIT_LINEAR,
+            Exchange.BYBIT_INVERSE,
+            Exchange.HYPERLIQUID,
+        ):
+            for retry in (False, True):
+                with self.subTest(exchange=exchange, retry=retry):
+                    self.candles(exchange).delete()
+                    self.market.set_candles(START, 2, 7 * 24 * HOUR)
+                    self.collect(
+                        "exchange_candles",
+                        exchange,
+                        START,
+                        START + 10 * 24 * HOUR,
+                        resolution="1w",
+                        retry=retry,
+                    )
+                    self.assertEqual(
+                        list(
+                            self.candles(exchange).values_list("timestamp", flat=True)
+                        ),
+                        [START],
+                    )
+
     def test_coinbase_retry_fetches_older_pages_after_sparse_or_empty_page(self):
         exchange = Exchange.COINBASE
         self.market.set_candles(START, 600)
@@ -313,6 +345,131 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             .filter(timestamp=START + 299 * MINUTE + MINUTE / 2)
             .exists()
         )
+
+        # A native open just before the boundary puts 301 rows in the older page.
+        self.market.set_candles(START, 600)
+        original = ms(START + 300 * MINUTE)
+        self.market.candles[original - 1000] = self.market.candles.pop(original)
+        self.collect("exchange_candles", exchange, START, START + 10 * HOUR)
+        self.assertEqual(self.candles(exchange).count(), 600)
+        self.assertTrue(self.candles(exchange).filter(timestamp=START).exists())
+        self.assertEqual(len(self.market.calls), 3)
+
+    def test_boolean_candle_timestamp_preserves_saved_window(self):
+        for exchange, path, row in (
+            (
+                Exchange.COINBASE,
+                "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
+                [False, 90, 110, 100, 101, 1],
+            ),
+            (
+                Exchange.PHOENIX,
+                "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+                {"time": False},
+            ),
+        ):
+            with self.subTest(exchange=exchange):
+                self.market.set_candles(START, 6)
+                self.collect("exchange_candles", exchange, START, START + 6 * MINUTE)
+                before = list(self.candles(exchange).values())
+                with (
+                    patch(path, return_value=[row]),
+                    self.assertRaisesRegex(TypeError, "timestamp"),
+                ):
+                    self.collect(
+                        "exchange_candles", exchange, START, START + 6 * MINUTE
+                    )
+                self.assertEqual(list(self.candles(exchange).values()), before)
+
+    def test_malformed_funding_response_preserves_saved_rate(self):
+        boundary = START + 8 * HOUR
+        for exchange, path, payloads in (
+            (
+                Exchange.DERIBIT,
+                "quant_tick.exchanges.deribit.funding.get_deribit_result",
+                ({}, ""),
+            ),
+            (
+                Exchange.PHOENIX,
+                "quant_tick.exchanges.phoenix.funding.get_phoenix_response",
+                (
+                    {"symbol": "BTC", "rates": {}},
+                    {"symbol": "BTC", "rates": ""},
+                    {
+                        "symbol": "BTC",
+                        "rates": [
+                            {
+                                "timestamp": int(boundary.timestamp()),
+                                "fundingRatePercentage": False,
+                            }
+                        ],
+                    },
+                ),
+            ),
+        ):
+            self.market.settlements = [ms(boundary)]
+            self.collect("funding", exchange, boundary, boundary + HOUR)
+            before = list(self.rates(exchange).values())
+            for payload in payloads:
+                with self.subTest(exchange=exchange, payload=payload):
+                    with (
+                        patch(path, return_value=payload),
+                        self.assertRaises((TypeError, ValueError)),
+                    ):
+                        self.collect("funding", exchange, boundary, boundary + HOUR)
+                    self.assertEqual(list(self.rates(exchange).values()), before)
+
+        # A numeric zero remains a valid reported funding rate.
+        with patch(
+            "quant_tick.exchanges.phoenix.funding.get_phoenix_response",
+            return_value={
+                "symbol": "BTC",
+                "rates": [
+                    {"timestamp": int(boundary.timestamp()), "fundingRatePercentage": 0}
+                ],
+            },
+        ):
+            self.collect("funding", Exchange.PHOENIX, boundary, boundary + HOUR)
+        self.assertEqual(self.rates(Exchange.PHOENIX).get().funding_rate, 0)
+
+    def test_deribit_two_day_candles_use_midnight_aligned_source(self):
+        def response(symbol, start_ms, end_ms, resolution):
+            times = [
+                START + offset * HOUR
+                for offset in ((8, 32) if resolution == "1D" else (0, 12, 24, 36))
+            ]
+            return {
+                "status": "ok",
+                "ticks": [ms(t) for t in times],
+                **{
+                    key: [value] * len(times)
+                    for key, value in {
+                        "open": "100",
+                        "high": "110",
+                        "low": "90",
+                        "close": "101",
+                        "volume": "1",
+                        "cost": "100",
+                    }.items()
+                },
+            }
+
+        with patch(
+            "quant_tick.exchanges.deribit.candles.get_deribit_candle_response",
+            side_effect=response,
+        ) as request:
+            self.collect(
+                "exchange_candles",
+                Exchange.DERIBIT,
+                START,
+                START + 48 * HOUR,
+                resolution="2d",
+                retry=False,
+            )
+        self.assertEqual(request.call_args.args[-1], "720")
+        candle = self.candles(Exchange.DERIBIT).get()
+        self.assertEqual(candle.timestamp, START)
+        self.assertEqual(candle.notional, 4)
 
     def test_malformed_candle_response_preserves_saved_window(self):
         for exchange in (

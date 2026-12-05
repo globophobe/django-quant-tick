@@ -56,6 +56,8 @@ def get_binance_futures_funding_interval(api_symbol: str) -> timedelta:
     """Get Binance Futures funding interval."""
     symbol = str(api_symbol).strip().upper()
     rows = get_binance_funding_response(f"{API_URL}/fundingInfo")
+    if not isinstance(rows, list):
+        raise TypeError("Binance funding metadata must be a list")
     matching = [item for item in rows if item.get("symbol") == symbol]
     if not matching:
         return BINANCE_DEFAULT_FUNDING_INTERVAL

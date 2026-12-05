@@ -22,6 +22,8 @@ def get_deribit_fetch_resolution(
         minutes
         for minutes in CANDLE_RESOLUTIONS_BY_MINUTES
         if target_minutes % minutes == 0
+        # Native daily candles start at 08:00; derived multi-day bars use UTC midnight.
+        and (minutes != 1440 or target_minutes == minutes)
     ]
     if not candidates:
         raise ValueError(f"Unsupported Deribit candle resolution: {resolution}")

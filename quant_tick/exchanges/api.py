@@ -471,8 +471,8 @@ def exchange_candles(
 
     Gap planning uses the venue's normal candle anchor. Native observations keep
     their own closing boundaries; only DQT-resampled candles replace whole grid
-    buckets. In particular, a narrow gap must not erase an unusual native open
-    whose close lies outside that fetch.
+    buckets. Gap reads extend one interval beyond the missing grid slots, within
+    the requested range, so shifted native opens can finish before replacement.
     """
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:
@@ -487,6 +487,13 @@ def exchange_candles(
         offset_minutes = BITFINEX_CANDLE_OFFSETS.get(frequency, 0)
     elif symbol.exchange == Exchange.DERIBIT and frequency == 1440:
         offset_minutes = 480
+    elif frequency == 10080 and symbol.exchange in {
+        Exchange.BINANCE,
+        Exchange.BINANCE_FUTURES,
+        *BYBIT_EXCHANGES,
+        Exchange.HYPERLIQUID,
+    }:
+        offset_minutes = 4 * 1440  # Monday relative to the Unix epoch's Thursday.
     if timestamp_to <= timestamp_from:
         return
     windows = [(timestamp_from, timestamp_to)]
@@ -521,6 +528,8 @@ def exchange_candles(
         )
 
     for ts_from, ts_to in windows:
+        if not retry:
+            ts_to = min(timestamp_to, ts_to + timedelta(minutes=frequency))
         data_frame = exchange_candles_api(
             symbol,
             ts_from,

@@ -29,7 +29,11 @@ def get_bybit_funding_interval(api_symbol: str, *, category: str) -> timedelta:
             "symbol": symbol,
         },
     )
-    matching = [item for item in result.get("list", []) if item.get("symbol") == symbol]
+    if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+        raise TypeError("Bybit funding metadata must contain a list")
+    if result.get("category", category) != category:
+        raise ValueError("Bybit funding metadata returned an unexpected category")
+    matching = [item for item in result["list"] if item.get("symbol") == symbol]
     if len(matching) != 1:
         raise ValueError(f"Bybit funding interval is unavailable for {symbol}.")
     try:

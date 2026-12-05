@@ -417,7 +417,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         )
         fetched = self.get_candle_data(
             timestamp_from + pd.Timedelta("1h"),
-            timestamp_from + pd.Timedelta("2h"),
+            timestamp_from + pd.Timedelta("2h30min"),
         )
 
         with patch(
@@ -429,7 +429,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         mocked.assert_called_once_with(
             symbol,
             timestamp_from + pd.Timedelta("1h"),
-            datetime(2026, 4, 25, 3, tzinfo=UTC),
+            timestamp_to,
             resolution="1h",
         )
         timestamps = list(
@@ -443,7 +443,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
             [
                 timestamp_from,
                 timestamp_from + pd.Timedelta("1h"),
-                timestamp_from + pd.Timedelta("2h"),
+                timestamp_from + pd.Timedelta("2h30min"),
             ],
         )
 
@@ -464,6 +464,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         fetched = self.get_candle_data(
             timestamp_from + pd.Timedelta("1h"),
             timestamp_from + pd.Timedelta("2h"),
+            timestamp_from + pd.Timedelta("3h"),
         )
 
         with patch(
@@ -475,7 +476,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         mocked.assert_called_once_with(
             symbol,
             timestamp_from + pd.Timedelta("1h"),
-            timestamp_from + pd.Timedelta("3h"),
+            timestamp_to,
             resolution="1h",
         )
         timestamps = list(

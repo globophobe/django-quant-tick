@@ -72,9 +72,10 @@ def deribit_funding(
     while cursor <= inclusive_end_ms:
         chunk_end = min(cursor + window_ms - 1, inclusive_end_ms)
         # Deribit excludes an event exactly equal to start_timestamp.
-        rows.extend(
-            get_deribit_funding_response(api_symbol, max(0, cursor - 1), chunk_end)
-        )
+        page = get_deribit_funding_response(api_symbol, max(0, cursor - 1), chunk_end)
+        if not isinstance(page, list):
+            raise TypeError("Deribit funding must be a list")
+        rows.extend(page)
         cursor = chunk_end + 1
 
     if not rows:

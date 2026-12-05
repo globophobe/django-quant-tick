@@ -38,11 +38,20 @@ def phoenix_funding(
                 "limit": FUNDING_MAX_RESULTS,
             },
         )
-        if result["symbol"] != symbol:
+        if not isinstance(result, dict) or not isinstance(result.get("rates"), list):
+            raise TypeError("Phoenix funding must contain a rates list")
+        if result.get("symbol") != symbol:
             raise ValueError("Phoenix funding returned an unexpected market")
         if len(result["rates"]) >= FUNDING_MAX_RESULTS:
             raise ValueError("Phoenix funding window reached the response limit")
         for row in result["rates"]:
+            if any(
+                isinstance(row[key], bool)
+                for key in ("timestamp", "fundingRatePercentage")
+            ):
+                raise TypeError(
+                    "Phoenix funding timestamp and rate must be numeric, not Boolean"
+                )
             timestamp = datetime.fromtimestamp(int(row["timestamp"]), tz=UTC)
             if not start <= timestamp < end:
                 raise ValueError("Phoenix funding is outside the requested window")

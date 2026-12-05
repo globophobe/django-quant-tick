@@ -535,6 +535,47 @@ class FundingFetchTest(BaseSymbolTest, TestCase):
 
 
 class FundingIntervalRefreshTest(BaseSymbolTest, TestCase):
+    def test_invalid_metadata_cannot_persist_a_schedule(self):
+        for exchange, path, invalid, valid, hours in (
+            (
+                Exchange.BYBIT_LINEAR,
+                "quant_tick.exchanges.bybit.funding.get_bybit_result",
+                {
+                    "category": "inverse",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": "60"}],
+                },
+                {
+                    "category": "linear",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": "480"}],
+                },
+                8,
+            ),
+            (
+                Exchange.BINANCE_FUTURES,
+                "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response",
+                {},
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 4}],
+                4,
+            ),
+        ):
+            with self.subTest(exchange=exchange):
+                symbol = self.get_symbol(
+                    exchange=exchange,
+                    api_symbol="BTCUSDT",
+                    symbol_type=SymbolType.PERPETUAL,
+                )
+                with (
+                    patch(path, return_value=invalid),
+                    self.assertRaises((ValueError, TypeError)),
+                ):
+                    refresh_funding_interval(symbol)
+                symbol.refresh_from_db()
+                self.assertIsNone(symbol.funding_interval)
+                with patch(path, return_value=valid):
+                    refresh_funding_interval(symbol)
+                symbol.refresh_from_db()
+                self.assertEqual(symbol.funding_interval, timedelta(hours=hours))
+
     def test_refresh_persists_adapter_interval(self):
         symbol = self.get_symbol(
             exchange=Exchange.HYPERLIQUID,
