@@ -23,7 +23,7 @@ from quant_tick.lib import (
     merge_cache,
     parse_datetime,
 )
-from quant_tick.lib.candles import variance_prices
+from quant_tick.lib.candles import set_variance_prices, variance_prices
 from quant_tick.lib.volume_brackets import parse_volume_brackets
 
 from .base import AbstractCodeName, BigDecimalField, JSONField
@@ -106,6 +106,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 else:
                     ts_from = cache_end
             data = candle_cache.json_data
+            if ts_from < ts_to:
+                self._restore_partial_variance(data, cache_end)
         else:
             data = self.get_initial_cache(ts_from)
         return ts_from, ts_to, data
@@ -175,28 +177,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         logs report both cases to Sentry. Cache endpoints record processed
         partitions, not continuous coverage. Management commands remain strict.
         Retries prepare replacements in a temporary spool before one atomic
-        write, keeping source reads outside database locks. An old partial cache
-        with unknown variance endpoints is rebuilt from saved trades before resuming.
+        write, keeping source reads outside database locks. Concurrent writes
+        invalidate prepared state. Legacy variance endpoints are recovered only
+        from the partial candle's own trades, preserving the series and its cache.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
-        cached = self.get_candle_cache(timestamp_from, timestamp_to, retry)
-        pending = (cached.json_data or {}).get("next") if cached else None
-        if pending and "open" in pending:
-            try:
-                variance_prices(pending)
-            except ValueError:
-                first = (
-                    TradeData.objects.filter(symbol=self.symbol)
-                    .only("timestamp")
-                    .first()
-                )
-                if first is None or first.timestamp > parse_datetime(
-                    pending["timestamp"]
-                ):
-                    raise ValueError(
-                        "Saved trades are unavailable to rebuild the partial candle"
-                    ) from None
-                timestamp_from, retry = first.timestamp, True
         with (
             SpooledTemporaryFile(max_size=1024 * 1024)
             if retry
@@ -211,6 +196,71 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 prepared=prepared,
             )
 
+    def _cache_revision(self):
+        return (
+            CandleCache.objects.filter(candle=self)
+            .order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+        )
+
+    def _lock_write(self, revision):
+        """Fence prepared state using replacement cache IDs under the candle lock."""
+        Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
+        if self._cache_revision() != revision:
+            raise RuntimeError(
+                "Candle state changed during aggregation; retry collection"
+            )
+
+    def _restore_partial_variance(self, cache_data, cache_end):
+        pending = (cache_data or {}).get("next")
+        if not pending or "open" not in pending:
+            return
+        try:
+            variance_prices(pending)
+            return
+        except ValueError:
+            pass
+        start = parse_datetime(pending["timestamp"])
+        frames = []
+        processed_until = start
+        for lower, upper, trade_data in self.iter_all(start, cache_end):
+            frames.append(self.get_data_frame(lower, upper, trade_data))
+            processed_until = upper
+        frames = [frame for frame in frames if not frame.empty]
+        if processed_until < cache_end or not frames:
+            raise ValueError(
+                "Saved trades are unavailable to rebuild the partial candle"
+            )
+        df = pd.concat(frames, ignore_index=True)
+        # Multiple threshold candles may start at the same venue timestamp.
+        # The pending candle is the suffix represented by its saved trade count.
+        counts = df.get(
+            "totalTicks", df.get("ticks", pd.Series(1, index=df.index))
+        ).fillna(1)
+        df = df.loc[counts.iloc[::-1].cumsum().iloc[::-1] <= pending["ticks"]]
+        if df.empty:
+            raise ValueError("Saved trades do not match the partial candle")
+        rebuilt = self._aggregate_candle(df, timestamp=start)
+        if any(
+            rebuilt[key] != pending[key]
+            for key in (
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "notional",
+                "ticks",
+                "buyVolume",
+                "buyNotional",
+                "buyTicks",
+            )
+            if key in pending
+        ):
+            raise ValueError("Saved trades do not match the partial candle")
+        set_variance_prices(pending, *variance_prices(rebuilt))
+
     def _collect_candles(
         self,
         timestamp_from,
@@ -221,9 +271,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
         max_gap,
         prepared,
     ):
+        revision = self._cache_revision()
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from, timestamp_to, retry
         )
+        if min_ts_from >= max_ts_to:
+            return
         if retry:
             timestamp_delete_from = self.get_retry_timestamp_delete_from(
                 min_ts_from, cache_data
@@ -257,10 +310,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 prepared_count += 1
             else:
                 with transaction.atomic():
+                    self._lock_write(revision)
                     if assert_lease_owned is not None:
                         assert_lease_owned()
                     self.write_cache(ts_from, ts_to, cache_data)
                     self.write_data(ts_from, ts_to, boundary_data + data)
+                    revision = self._cache_revision()
             ts = ts_to.replace(tzinfo=None)
             logger.info(f"Candle {self}: {ts}")
             processed_until = ts_to
@@ -271,6 +326,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         if prepared is not None:
             prepared.seek(0)
             with transaction.atomic():
+                self._lock_write(revision)
                 if assert_lease_owned is not None:
                     assert_lease_owned()
                 self.on_retry(

@@ -1,0 +1,242 @@
+from decimal import Decimal
+from io import StringIO
+from unittest.mock import patch
+
+import pandas as pd
+from django.core.management import call_command
+from django.db import connection
+from django.test import TestCase, TransactionTestCase, override_settings
+
+from quant_tick.constants import FileData
+from quant_tick.models import (
+    CandleCache,
+    CandleData,
+    ConstantCandle,
+    TimeBasedCandle,
+    TradeData,
+)
+from quant_tick.tests.base import BaseSymbolTest
+
+DAY = pd.Timestamp("2026-01-05T00:00Z")
+HOUR, MINUTE = pd.Timedelta("1h"), pd.Timedelta("1min")
+
+
+def ticks(prices, *, start=DAY, offsets=None, side=1):
+    offsets = range(len(prices)) if offsets is None else offsets
+    return pd.DataFrame(
+        [
+            {
+                "uid": str(i + 1),
+                "timestamp": start + pd.Timedelta(seconds=offset),
+                "nanoseconds": 0,
+                "price": Decimal(price),
+                "volume": Decimal(price),
+                "notional": Decimal(1),
+                "tickRule": side,
+            }
+            for i, (price, offset) in enumerate(zip(prices, offsets, strict=True))
+        ]
+    )
+
+
+def write(symbol, start, span, frame):
+    reference = frame.groupby(frame.timestamp.dt.floor("min")).agg(
+        notional=("notional", "sum"), volume=("volume", "sum"), trades=("uid", "count")
+    )
+    (row,) = TradeData.write(symbol, start, start + span, reference, raw_trades=frame)
+    row.refresh_from_db()
+    return row
+
+
+def collect_derived(candle, start, end, *, retry=False):
+    call_command(
+        "candles",
+        code_name=[candle.code_name],
+        date_from=start.strftime("%Y-%m-%d"),
+        time_from=start.strftime("%H:%M"),
+        date_to=end.strftime("%Y-%m-%d"),
+        time_to=end.strftime("%H:%M"),
+        retry=retry,
+        stdout=StringIO(),
+    )
+
+
+@override_settings(
+    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+)
+class CandleRebuildTest(BaseSymbolTest, TestCase):
+    def threshold(self, symbol, size):
+        return ConstantCandle.objects.create(
+            symbol=symbol,
+            json_data={
+                "source_data": FileData.RAW,
+                "sample_type": "notional",
+                "target_value": size,
+            },
+        )
+
+    def legacy(self, candle, at):
+        row = CandleCache.objects.get(candle=candle, timestamp=at)
+        state = row.json_data["next"]
+        self.assertIn("varianceOpen", state)
+        state.pop("varianceOpen", None)
+        state.pop("varianceClose", None)
+        row.save(update_fields=["json_data"])
+
+    def test_completed_constant_bars_survive_nonretry_read_of_historical_legacy_cache(
+        self,
+    ):
+        symbol = self.get_symbol(save_raw=True)
+        candle = self.threshold(symbol, 3)
+        for i, prices in enumerate(([100, 100, 100], [0, 90], [110])):
+            ts = DAY + i * MINUTE
+            write(symbol, ts, MINUTE, ticks(prices, start=ts))
+        collect_derived(candle, DAY, DAY + 3 * MINUTE)
+        saved = list(
+            CandleData.objects.filter(candle=candle).values_list("timestamp", "close")
+        )
+        self.assertEqual([x[1] for x in saved], [100, 110])
+        self.legacy(candle, DAY + MINUTE)
+        collect_derived(candle, DAY, DAY + MINUTE)
+        self.assertEqual(
+            list(
+                CandleData.objects.filter(candle=candle).values_list(
+                    "timestamp", "close"
+                )
+            ),
+            saved,
+        )
+
+    def test_legacy_constant_restart_preserves_series_start_and_threshold(self):
+        for old_cache in (False, True):
+            with self.subTest(old_cache=old_cache):
+                symbol = self.get_symbol(api_symbol=str(old_cache), save_raw=True)
+                candle = self.threshold(symbol, 3)
+                for i, prices in enumerate(([50], [0, 90], [110])):
+                    ts = DAY + i * MINUTE
+                    write(symbol, ts, MINUTE, ticks(prices, start=ts))
+                collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
+                self.assertEqual(CandleData.objects.filter(candle=candle).count(), 0)
+                if old_cache:
+                    self.legacy(candle, DAY + MINUTE)
+                collect_derived(candle, DAY + 2 * MINUTE, DAY + 3 * MINUTE)
+                self.assertEqual(
+                    list(
+                        CandleData.objects.filter(candle=candle).values_list(
+                            "timestamp", "close"
+                        )
+                    ),
+                    [(DAY + MINUTE, 110)],
+                )
+
+    def test_legacy_partial_uses_its_own_trades_at_a_shared_timestamp(self):
+        symbol = self.get_symbol(save_raw=True)
+        candle = self.threshold(symbol, 3)
+        write(symbol, DAY, MINUTE, ticks([100, 100, 100, 0, 90], offsets=[0] * 5))
+        write(symbol, DAY + MINUTE, MINUTE, ticks([110], start=DAY + MINUTE))
+        collect_derived(candle, DAY, DAY + MINUTE)
+        self.legacy(candle, DAY)
+        collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
+        self.assertEqual(
+            list(
+                CandleData.objects.filter(candle=candle).values_list(
+                    "open", "close", "ticks"
+                )
+            ),
+            [(100, 100, 3), (0, 110, 3)],
+        )
+
+    def test_legacy_resume_with_an_earlier_gap_and_all_recent_source_available(self):
+        recent = DAY + 2 * HOUR
+        for old_cache in (False, True):
+            with self.subTest(old_cache=old_cache):
+                symbol = self.get_symbol(api_symbol=str(old_cache), save_raw=True)
+                candle = TimeBasedCandle.objects.create(
+                    symbol=symbol,
+                    json_data={"source_data": FileData.RAW, "window": "2min"},
+                )
+                for index, prices in (
+                    (0, [100]),
+                    (1, [101]),
+                    (120, [0, 90]),
+                    (121, [110]),
+                ):
+                    at = DAY + index * MINUTE
+                    write(symbol, at, MINUTE, ticks(prices, start=at))
+                collect_derived(candle, DAY, DAY + 2 * MINUTE)
+                collect_derived(candle, recent, recent + MINUTE, retry=True)
+                if old_cache:
+                    self.legacy(candle, recent)
+                try:
+                    collect_derived(candle, recent + MINUTE, recent + 2 * MINUTE)
+                    error = None
+                except ValueError as exc:
+                    error = str(exc)
+                collect_derived(candle, recent, recent + 2 * MINUTE, retry=True)
+                self.assertEqual(
+                    CandleData.objects.get(candle=candle, timestamp=recent).ticks, 3
+                )
+                self.assertIsNone(error)
+
+    def test_retry_strictly_before_first_trade_preserves_future_state(self):
+        symbol = self.get_symbol(save_raw=True)
+        candle = self.threshold(symbol, 1)
+        for i, price in enumerate((100, 110)):
+            at = DAY + i * MINUTE
+            write(symbol, at, MINUTE, ticks([price], start=at))
+        collect_derived(candle, DAY, DAY + 2 * MINUTE)
+        saved = list(
+            CandleData.objects.filter(candle=candle).values_list("timestamp", "close")
+        )
+        self.assertEqual(len(saved), 2)
+        collect_derived(candle, DAY - 2 * HOUR, DAY - HOUR, retry=True)
+        self.assertEqual(
+            list(
+                CandleData.objects.filter(candle=candle).values_list(
+                    "timestamp", "close"
+                )
+            ),
+            saved,
+        )
+
+
+@override_settings(
+    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+)
+class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+    def test_newer_completed_rebuild_survives_earlier_prepared_retry(self):
+        symbol = self.get_symbol(save_raw=True)
+        write(symbol, DAY, MINUTE, ticks([100]))
+        candle = TimeBasedCandle.objects.create(
+            symbol=symbol, json_data={"source_data": FileData.RAW, "window": "1min"}
+        )
+        end = DAY + MINUTE
+        collect_derived(candle, DAY, end)
+
+        def close():
+            return CandleData.objects.get(candle=candle).close
+
+        self.assertEqual(close(), 100)
+        old_iter = TimeBasedCandle.iter_all
+
+        def one_later_rebuild(instance, *args, **kwargs):
+            yield from old_iter(instance, *args, **kwargs)
+            write(symbol, DAY, MINUTE, ticks([110]))
+            with patch.object(TimeBasedCandle, "iter_all", old_iter):
+                collect_derived(candle, DAY, end, retry=True)
+            self.assertFalse(connection.in_atomic_block)
+            self.assertEqual(close(), 110)
+
+        with (
+            patch.object(TimeBasedCandle, "iter_all", one_later_rebuild),
+            self.assertRaisesRegex(RuntimeError, "state changed"),
+        ):
+            collect_derived(candle, DAY, end, retry=True)
+        self.assertEqual(
+            list(
+                TradeData.objects.get(symbol=symbol).get_data_frame(FileData.RAW).price
+            ),
+            [110],
+        )
+        collect_derived(candle, DAY, end)
+        self.assertEqual(close(), 110)
