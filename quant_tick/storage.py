@@ -740,10 +740,15 @@ def _matching_summary_coverage(covering, rows):
         metrics,
         complete=complete,
         match_open=bool(populated)
-        and has_timestamps(
-            covering.timestamp,
-            populated[0].timestamp + pd.Timedelta(minutes=populated[0].frequency),
-            existing,
+        and (
+            "timestamp" in candle
+            and "timestamp" in metrics
+            and pd.Timestamp(candle["timestamp"]) == pd.Timestamp(metrics["timestamp"])
+            or has_timestamps(
+                covering.timestamp,
+                populated[0].timestamp + pd.Timedelta(minutes=populated[0].frequency),
+                existing,
+            )
         ),
         match_close=bool(populated)
         and has_timestamps(

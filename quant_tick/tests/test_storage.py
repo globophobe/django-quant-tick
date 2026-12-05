@@ -694,7 +694,12 @@ class TradeStorageConcurrencyTest(
     def test_fileless_partial_coverage_keeps_side_totals_and_first_trade_constraints(
         self,
     ):
-        for conflict in ("sell_quantity", "empty_first_minute", "later_first_trade"):
+        for conflict in (
+            "sell_quantity",
+            "empty_first_minute",
+            "later_first_trade",
+            "first_price",
+        ):
             with self.subTest(conflict=conflict):
                 symbol = self.get_symbol(save_raw=False)
                 start, end = (
@@ -732,6 +737,10 @@ class TradeStorageConcurrencyTest(
                     altered.update(volume=Decimal(500), notional=Decimal(5))
                 elif conflict == "empty_first_minute":
                     payload = None
+                elif conflict == "first_price":
+                    # The hour identifies this exact first trade, even without
+                    # finer coverage for the quiet prefix of the hour.
+                    payload["open"] = Decimal(110)
                 else:
                     payload["timestamp"] = minute_at + pd.Timedelta(seconds=35)
                 finer = TradeData.objects.create(
