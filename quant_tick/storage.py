@@ -542,9 +542,28 @@ def _frame_coverage_totals(frame, partition):
     return _coverage_totals(aggregate_candle(frame) if len(frame) else None)
 
 
+def _matching_candle_prices(actual, expected, *, complete=True):
+    for key in ("open", "high", "low", "close"):
+        if key not in expected:
+            continue
+        if key not in actual:
+            return False
+        value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
+        if is_decimal_close(value, observed):
+            continue
+        if (
+            complete
+            or (key == "high" and value < observed)
+            or (key == "low" and value > observed)
+        ):
+            return False
+    return True
+
+
 def _matching_summary_coverage(covering, rows):
     totals = _coverage_totals(None)
-    reported = _coverage_totals((covering.json_data or {}).get("candle"))
+    candle = (covering.json_data or {}).get("candle") or {}
+    reported = _coverage_totals(candle or None)
     complete = _complete_coverage(covering, rows)
     for row in rows:
         for key, value in _coverage_totals((row.json_data or {}).get("candle")).items():
@@ -553,11 +572,20 @@ def _matching_summary_coverage(covering, rows):
             complete |= value < 0
     # Equal counts leave no additional trades to explain different net quantities.
     complete |= reported["ticks"] == totals["ticks"]
-    return _matching_totals(
-        reported,
-        totals,
-        complete=complete,
-    )
+    if not _matching_totals(reported, totals, complete=complete):
+        return False
+    candles = [(row.json_data or {}).get("candle") for row in rows]
+    candles = [item for item in candles if item is not None]
+    prices = {}
+    if candles:
+        for key, item in (("open", candles[0]), ("close", candles[-1])):
+            if key in item:
+                prices[key] = item[key]
+        for key, aggregate in (("high", max), ("low", min)):
+            values = [Decimal(str(item[key])) for item in candles if key in item]
+            if values:
+                prices[key] = aggregate(values)
+    return _matching_candle_prices(candle, prices, complete=complete)
 
 
 def _complete_coverage(covering, rows):
@@ -613,7 +641,7 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
         actual = _frame_coverage_totals(frame, covering)
         if not _matching_totals(actual, totals):
             return False
-        for frequency in {row.frequency for row in verified}:
+        for frequency in {row.frequency for row in finer}:
             groups = (
                 frame.groupby(
                     frame.timestamp.dt.floor(f"{frequency}min"), sort=False
@@ -621,15 +649,18 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
                 if len(frame)
                 else {}
             )
-            for row in verified:
+            for row in finer:
                 if row.frequency != frequency:
                     continue
                 subset = frame.iloc[groups.get(row.timestamp, [])]
-                if not _matching_totals(
-                    _frame_coverage_totals(subset, row),
-                    _coverage_totals((row.json_data or {}).get("candle")),
-                ):
-                    return False
+                if row.ok is True:
+                    candle = (row.json_data or {}).get("candle") or {}
+                    summary = aggregate_candle(subset) if len(subset) else {}
+                    if not _matching_totals(
+                        _coverage_totals(summary or None),
+                        _coverage_totals(candle or None),
+                    ) or not _matching_candle_prices(summary, candle):
+                        return False
                 if getattr(row, field).name and not _matching_trade_observations(
                     subset, row.get_data_frame(field)
                 ):
@@ -755,7 +786,8 @@ def clean_trade_data_overlaps(
     """Delete finer rows only under validated coverage for every stored file type.
 
     Recheck the covering row under lock. Covering files must preserve each finer
-    file's ordered observations as well as its saved quantity, value and counts.
+    file's ordered observations regardless of validation status, as well as its
+    verified summary. Fileless coverage must also preserve recorded prices.
     Disjoint hourly and minute summaries combine as one coverage; overlapping
     summaries must agree before deleting either observation.
     """
