@@ -105,11 +105,28 @@ def fetch_binance_format_candles(
     api_url = get_binance_candle_api_url(symbol_type)
     url = f"{api_url}/klines?symbol={api_symbol}&interval={interval}&limit={limit}"
     ts_to = get_interval_inclusive_end(timestamp_from, timestamp_to, interval)
+    requester = get_response or partial(
+        get_binance_api_response, get_binance_candle_url
+    )
+
+    def get_page(url, *, timestamp_from, pagination_id):
+        page = requester(
+            url, timestamp_from=timestamp_from, pagination_id=pagination_id
+        )
+        if not isinstance(page, list) or any(
+            not isinstance(row, (list, tuple)) or len(row) < 6 for row in page
+        ):
+            raise ValueError("Malformed Binance candle page")
+        cutoff = parse_datetime(pagination_id, unit="ms")
+        if any(get_binance_candle_timestamp(row) > cutoff for row in page):
+            raise ValueError("Binance candle page exceeds its requested cutoff")
+        return page
+
     results, _, _ = iter_api(
         url,
         get_binance_candle_pagination_id,
         get_binance_candle_timestamp,
-        get_response or partial(get_binance_api_response, get_binance_candle_url),
+        get_page,
         limit,
         MIN_ELAPSED_PER_REQUEST,
         timestamp_from=timestamp_from,

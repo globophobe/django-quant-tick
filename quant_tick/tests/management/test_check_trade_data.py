@@ -217,11 +217,15 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                         check_exchange(symbol, START, totals, reference)["status"],
                         "PASS",
                     )
+                    result = check_exchange(
+                        symbol, START, totals, reference.assign(trades=3)
+                    )
+                    self.assertEqual(result["status"], "FAIL")
+                    self.assertEqual(result["quantity"], "ticks")
+                    self.assertEqual(result["difference"], -1)
                     self.assertEqual(
-                        check_exchange(
-                            symbol, START, totals, reference.assign(trades=3)
-                        )["status"],
-                        "FAIL",
+                        result["trade_counts"],
+                        {"trade_data": 2, "exchange_quantity": 3, "difference": -1},
                     )
                     del values["ticks"]
                     row.save(update_fields=["json_data"])
@@ -298,8 +302,13 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 )
                 request.assert_called_once()
 
-    def test_top_level_array_is_unknown_without_stopping_audit(self):
-        for exchange in (Exchange.DERIBIT, Exchange.BYBIT):
+    def test_malformed_envelope_is_unknown_without_stopping_audit(self):
+        for exchange, payload in (
+            (Exchange.DERIBIT, []),
+            (Exchange.BYBIT, []),
+            (Exchange.BINANCE, {"code": -1121, "msg": "Invalid symbol"}),
+            (Exchange.BINANCE_FUTURES, {"code": -1121, "msg": "Invalid symbol"}),
+        ):
             with self.subTest(exchange=exchange):
                 TradeData.objects.all().delete()
                 self.symbol.exchange = exchange
@@ -317,8 +326,8 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 )
                 response = httpx2.Response(
                     200,
-                    request=httpx2.Request("GET", "https://deribit.test/api"),
-                    json=[],
+                    request=httpx2.Request("GET", "https://exchange.test/api"),
+                    json=payload,
                 )
                 with (
                     TemporaryDirectory() as directory,

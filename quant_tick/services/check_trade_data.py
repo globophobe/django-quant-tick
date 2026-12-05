@@ -141,12 +141,36 @@ def check_exchange(symbol, start, totals, reference):
         key = "volume"
         actual, expected = totals[key], reference.iloc[0][key]
         ok = False
+    counts = None
+    if (
+        len(reference)
+        and "trades" in reference
+        and pd.notna(reference.iloc[0]["trades"])
+    ):
+        actual_count = totals.get("ticks")
+        expected_count = Decimal(str(reference.iloc[0]["trades"]))
+        counts = {
+            "trade_data": actual_count,
+            "exchange_quantity": expected_count,
+            "difference": actual_count - expected_count
+            if actual_count is not None
+            else None,
+        }
+        if (
+            ok is False
+            and actual_count is not None
+            and actual_count != expected_count
+            and expected is not None
+            and is_decimal_close(actual, expected)
+        ):
+            key, actual, expected = "ticks", actual_count, expected_count
     return {
         "status": "PASS" if ok is True else "FAIL" if ok is False else "UNKNOWN",
         "quantity": key,
         "trade_data": actual,
         "exchange_quantity": expected,
         "difference": actual - expected if expected is not None else None,
+        **({"trade_counts": counts} if counts is not None else {}),
     }
 
 

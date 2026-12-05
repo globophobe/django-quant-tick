@@ -503,6 +503,10 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             list(self.candles(exchange).values_list("timestamp", flat=True)),
             [start, start + HOUR],
         )
+        # The previous 10:30 candle cannot prove that a 10:35 open is absent.
+        # It closes at this request's end even though it overlaps the saved bar.
+        last_open = start + 65 * MINUTE
+        self.market.candles[ms(last_open)] = ("100", "105", "95", "102")
         self.market.calls.clear()
         self.collect(
             "exchange_candles",
@@ -512,7 +516,8 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             retry=False,
             resolution="1h",
         )
-        self.assertFalse(self.market.calls)
+        self.assertTrue(self.market.calls)
+        self.assertTrue(self.candles(exchange).filter(timestamp=last_open).exists())
 
     def test_native_gap_planning_handles_seconds_without_repeated_reads(self):
         start = START + 9 * HOUR + 30 * MINUTE
@@ -1112,3 +1117,84 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 with self.assertRaisesRegex(ValueError, "unexpected market"):
                     self.collect("funding", exchange, boundary, boundary + HOUR)
                 self.assertEqual(list(self.rates(exchange).values()), before)
+
+    def test_wide_gap_backfill_finds_shifted_predecessors_final_complete_bar(self):
+        start = START + 9 * HOUR
+        second = start + 2 * HOUR
+        end = second + HOUR
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                seed = start - HOUR + MINUTE
+                self.market.set_candles(seed, 3, HOUR)
+                self.collect(
+                    "exchange_candles", venue, seed, seed + 3 * HOUR, resolution="1h"
+                )
+                self.assertEqual(self.candles(venue).count(), 3)
+                self.market.candles[ms(second)] = ("100", "105", "95", "102")
+                self.market.calls.clear()
+                self.collect(
+                    "exchange_candles", venue, start, end, retry=False, resolution="1h"
+                )
+                wide = self.candles(venue).filter(timestamp=second).exists()
+                calls = list(self.market.calls)
+                self.collect(
+                    "exchange_candles", venue, second, end, retry=False, resolution="1h"
+                )
+                self.assertTrue(self.candles(venue).filter(timestamp=second).exists())
+                self.assertTrue(wide, f"broad backfill issued {len(calls)} reads")
+
+    def test_shifted_bars_cover_clipped_window_without_refetching_forever(self):
+        start = START + 9 * HOUR
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                seed = start
+                self.market.set_candles(seed, 3, HOUR)
+                self.collect(
+                    "exchange_candles", venue, seed, seed + 3 * HOUR, resolution="1h"
+                )
+                self.assertEqual(self.candles(venue).count(), 3)
+                reads = []
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect(
+                        "exchange_candles",
+                        venue,
+                        start + HOUR + 15 * MINUTE,
+                        start + 2 * HOUR + 15 * MINUTE,
+                        retry=False,
+                        resolution="1h",
+                    )
+                    reads.append(len(self.market.calls))
+                self.assertEqual(reads, [0, 0])
+
+    def test_binance_continuation_page_above_its_own_cursor_preserves_saved_rows(self):
+        start = START
+        end = start + 1003 * MINUTE
+        for venue in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            with self.subTest(venue=venue):
+                self.market.set_candles(start, 1003)
+                self.market.candles.pop(ms(start + 10 * MINUTE))
+                self.collect("exchange_candles", venue, start, end, resolution="1m")
+                saved = set(self.candles(venue).values_list("timestamp", flat=True))
+                self.assertEqual(len(saved), 1002)
+                seen = []
+
+                def response(url, *, seen=seen, **kwargs):
+                    cutoff = int(dict(parse_qsl(urlsplit(url).query))["endTime"])
+                    seen.append(cutoff)
+                    if len(seen) == 1:
+                        return self.market.get(url, **kwargs)
+                    self.assertEqual(cutoff, ms(start + 2 * MINUTE) - 1)
+                    late = start + 10 * MINUTE
+                    return self.market.reply(
+                        "GET", url, [[ms(late), "100", "105", "95", "102", "3"]]
+                    )
+
+                with (
+                    patch("httpx2.get", side_effect=response),
+                    self.assertRaisesRegex(ValueError, "requested cutoff"),
+                ):
+                    self.collect("exchange_candles", venue, start, end, resolution="1m")
+                self.assertEqual(len(seen), 2)
+                current = set(self.candles(venue).values_list("timestamp", flat=True))
+                self.assertEqual((saved - current, current - saved), (set(), set()))
