@@ -355,6 +355,61 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                     )
                     request.assert_called_once()
 
+    def test_invalid_phoenix_count_does_not_abort_the_next_market_or_report(self):
+        symbols = [
+            self.get_symbol(
+                exchange=Exchange.PHOENIX,
+                api_symbol=market,
+                symbol_type=SymbolType.PERPETUAL,
+            )
+            for market in ("BTC", "ETH")
+        ]
+        for symbol in symbols:
+            TradeData.objects.create(
+                symbol=symbol,
+                timestamp=START,
+                frequency=1440,
+                ok=True,
+                json_data={"candle": {"volume": 800, "notional": 8, "ticks": 2}},
+            )
+
+        def response(path, params):
+            return [
+                {
+                    "time": int(START.timestamp() * 1000),
+                    "open": 100,
+                    "high": 110,
+                    "low": 90,
+                    "close": 100,
+                    "volume": 8,
+                    "volumeQuote": 800,
+                    "tradeCount": "undecodable" if path.endswith("/BTC") else "2",
+                }
+            ]
+
+        with (
+            TemporaryDirectory() as directory,
+            patch(
+                "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+                side_effect=response,
+            ),
+        ):
+            output = Path(directory) / "report.json"
+            with self.assertRaises(CommandError):
+                call_command(
+                    "check_trade_data",
+                    code_name=[symbol.code_name for symbol in symbols],
+                    date_from="2026-11-01",
+                    date_to="2026-11-02",
+                    output=output,
+                    stdout=StringIO(),
+                )
+            results = json.loads(output.read_text())
+        self.assertEqual(
+            {row["api_symbol"]: row["status"] for row in results},
+            {"BTC": "UNKNOWN", "ETH": "PASS"},
+        )
+
     def test_exchange_report_uses_the_observed_quote_quantity(self):
         self.symbol.exchange = Exchange.PHOENIX
         result = check_exchange(

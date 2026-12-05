@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from functools import partial
 
-from pandas import DataFrame
+from pandas import DataFrame, isna
 
 from quant_tick.constants import SymbolType
 from quant_tick.controllers import iter_api
@@ -81,7 +81,10 @@ def get_binance_candle_pagination_id(
 
 
 def get_binance_candle_timestamp(candle: list) -> datetime:
-    return parse_datetime(candle[0], unit="ms")
+    timestamp = parse_datetime(candle[0], unit="ms")
+    if isna(timestamp):
+        raise ValueError("Binance candle timestamp is missing")
+    return timestamp
 
 
 def get_binance_candle_api_url(symbol_type: str) -> str:

@@ -15,6 +15,17 @@ from .api import get_phoenix_response, to_millis
 from .constants import CANDLE_MAX_RESULTS, CANDLE_RESOLUTIONS_BY_MINUTES
 
 
+def _trade_count(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("Phoenix trade count must be numeric, not Boolean")
+    number = Decimal(str(value))
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError("Phoenix trade count must be an integer")
+    return int(number)
+
+
 def phoenix_candles(
     api_symbol: str,
     timestamp_from: datetime,
@@ -68,8 +79,6 @@ def phoenix_candles(
                 continue
             if candle.get("externalSource"):
                 raise ValueError("Phoenix returned an external-source candle")
-            if isinstance(candle.get("tradeCount"), bool):
-                raise TypeError("Phoenix trade count must be numeric, not Boolean")
             rows.append(
                 {
                     "timestamp": timestamp,
@@ -79,7 +88,7 @@ def phoenix_candles(
                         else None
                         for name, key in fields.items()
                     },
-                    "trades": candle.get("tradeCount"),
+                    "trades": _trade_count(candle.get("tradeCount")),
                 }
             )
     if not rows:

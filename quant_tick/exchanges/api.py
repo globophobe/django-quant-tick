@@ -6,6 +6,7 @@ from pandas import DataFrame
 
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
+    get_complete_interval_end,
     iter_chunks,
     parse_fixed_resolution_minutes,
 )
@@ -26,9 +27,14 @@ from .bitfinex.candles import BITFINEX_TIME_FRAMES_BY_MINUTES
 from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
+from .bybit.constants import CANDLE_RESOLUTIONS_BY_MINUTES as BYBIT_CANDLE_RESOLUTIONS
 from .bybit.funding import BybitFunding, get_bybit_funding_interval
 from .coinbase import coinbase_candles, coinbase_trades
+from .coinbase.candles import COINBASE_GRANULARITY_BY_MINUTES
 from .deribit import deribit_candles, deribit_funding, deribit_trades
+from .deribit.constants import (
+    CANDLE_RESOLUTIONS_BY_MINUTES as DERIBIT_CANDLE_RESOLUTIONS,
+)
 from .deribit.funding import DeribitFunding
 from .funding import ExchangeFunding
 from .hyperliquid import (
@@ -38,6 +44,9 @@ from .hyperliquid import (
 )
 from .hyperliquid.funding import HyperliquidFunding
 from .phoenix import phoenix_candles, phoenix_funding, phoenix_trades
+from .phoenix.constants import (
+    CANDLE_RESOLUTIONS_BY_MINUTES as PHOENIX_CANDLE_RESOLUTIONS,
+)
 from .phoenix.funding import PhoenixFunding
 
 BYBIT_EXCHANGES = {
@@ -48,6 +57,13 @@ BYBIT_EXCHANGES = {
 BYBIT_DERIVATIVE_EXCHANGES = {
     Exchange.BYBIT_LINEAR,
     Exchange.BYBIT_INVERSE,
+}
+NATIVE_CANDLE_RESOLUTIONS = {
+    Exchange.BITFINEX: BITFINEX_TIME_FRAMES_BY_MINUTES,
+    Exchange.COINBASE: COINBASE_GRANULARITY_BY_MINUTES,
+    Exchange.DERIBIT: DERIBIT_CANDLE_RESOLUTIONS,
+    Exchange.PHOENIX: PHOENIX_CANDLE_RESOLUTIONS,
+    **{exchange: BYBIT_CANDLE_RESOLUTIONS for exchange in BYBIT_EXCHANGES},
 }
 
 TRADE_SUPPORTED_EXCHANGES = frozenset(
@@ -478,6 +494,7 @@ def exchange_candles(
     Newly requested prefixes and interior gaps need not follow a fixed time grid.
     Gap reads only update returned observations. Explicit retries replace their
     covered window, respecting each native candle's own closing boundary.
+    DQT-resampled intervals use their fixed grid and exclude unfinished buckets.
     """
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:
@@ -488,6 +505,12 @@ def exchange_candles(
         return
     timestamp_from, timestamp_to = timestamp_range
     interval = timedelta(minutes=frequency)
+    if not retry and frequency not in NATIVE_CANDLE_RESOLUTIONS.get(
+        symbol.exchange, (frequency,)
+    ):
+        start = get_complete_interval_end(timestamp_from, frequency)
+        timestamp_from = start + interval if start < timestamp_from else start
+        timestamp_to = get_complete_interval_end(timestamp_to, frequency)
     if timestamp_to <= timestamp_from:
         return
     windows = [(timestamp_from, timestamp_to)]
@@ -506,6 +529,7 @@ def exchange_candles(
         gaps = []
         covered_until = timestamp_from
         last_opening = None
+        latest_opening = timestamp_to - interval
         for timestamp in sorted(existing):
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
@@ -513,10 +537,14 @@ def exchange_candles(
             if timestamp.replace(second=0, microsecond=0) <= covered_until < opening:
                 covered_until = opening
             last_opening = opening
-            if opening > covered_until and covered_until + interval <= timestamp_to:
-                gaps.append((covered_until, min(opening + interval, timestamp_to)))
+            if opening > covered_until and timestamp_from <= latest_opening:
+                gaps.append(
+                    (
+                        min(covered_until, latest_opening),
+                        min(opening + interval, timestamp_to),
+                    )
+                )
             covered_until = max(covered_until, opening + interval)
-        latest_opening = timestamp_to - interval
         if timestamp_from <= latest_opening and (
             last_opening is None or last_opening < latest_opening
         ):

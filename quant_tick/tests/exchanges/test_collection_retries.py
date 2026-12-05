@@ -1198,3 +1198,110 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 self.assertEqual(len(seen), 2)
                 current = set(self.candles(venue).values_list("timestamp", flat=True))
                 self.assertEqual((saved - current, current - saved), (set(), set()))
+
+    def test_gap_before_already_stored_closing_bar(self):
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                seed = START + 8 * HOUR + 2 * MINUTE
+                self.market.set_candles(seed, 3, HOUR)
+                self.market.candles[ms(START + 12 * HOUR)] = ("100", "105", "95", "102")
+                self.collect(
+                    "exchange_candles", venue, seed, seed + 5 * HOUR, resolution="1h"
+                )
+                self.assertEqual(self.candles(venue).count(), 4)
+                missing = START + 11 * HOUR
+                self.market.candles[ms(missing)] = ("100", "105", "95", "102")
+                self.market.calls.clear()
+                self.collect(
+                    "exchange_candles",
+                    venue,
+                    START + 9 * HOUR,
+                    START + 12 * HOUR + MINUTE,
+                    retry=False,
+                    resolution="1h",
+                )
+                broad = self.candles(venue).filter(timestamp=missing).exists()
+                reads = len(self.market.calls)
+                self.collect(
+                    "exchange_candles",
+                    venue,
+                    missing,
+                    missing + HOUR,
+                    retry=False,
+                    resolution="1h",
+                )
+                self.assertTrue(self.candles(venue).filter(timestamp=missing).exists())
+                self.assertTrue(broad, f"broader run made {reads} reads")
+
+    def test_resampled_clipped_tail_has_no_missing_completed_bucket(self):
+        for venue in (Exchange.PHOENIX, Exchange.DERIBIT):
+            with self.subTest(venue=venue):
+                self.market.set_candles(START, 7)
+                self.collect(
+                    "exchange_candles",
+                    venue,
+                    START,
+                    START + 7 * MINUTE,
+                    resolution="2m",
+                )
+                self.assertEqual(self.candles(venue).count(), 3)
+                reads = []
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect(
+                        "exchange_candles",
+                        venue,
+                        START,
+                        START + 7 * MINUTE,
+                        retry=False,
+                        resolution="2m",
+                    )
+                    reads.append(len(self.market.calls))
+                self.assertEqual(reads, [0, 0])
+
+    def test_binance_retry_keeps_bars_with_undecodable_open(self):
+        for venue in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            for invalid in [None, ""]:
+                with self.subTest(venue=venue, invalid=invalid):
+                    self.market.set_candles(START, 2)
+                    end = START + 2 * MINUTE
+                    self.collect("exchange_candles", venue, START, end, resolution="1m")
+                    self.assertEqual(self.candles(venue).count(), 2)
+
+                    def wire(url, *, invalid=invalid, **kwargs):
+                        rows = self.market.get(url, **kwargs).json()
+                        rows[-1][0] = invalid
+                        return self.market.reply("GET", url, rows)
+
+                    with (
+                        patch("httpx2.get", side_effect=wire),
+                        self.assertRaisesRegex(ValueError, "timestamp is missing"),
+                    ):
+                        self.collect(
+                            "exchange_candles", venue, START, end, resolution="1m"
+                        )
+                    self.assertEqual(self.candles(venue).count(), 2)
+
+    def test_phoenix_decodes_text_counts_before_resampling(self):
+        venue = Exchange.PHOENIX
+        self.market.set_candles(START, 2)
+        self.collect(
+            "exchange_candles", venue, START, START + 2 * MINUTE, resolution="2m"
+        )
+        self.assertEqual(self.candles(venue).get().json_data["trades"], 10)
+
+        def wire(url, **kwargs):
+            rows = self.market.get(url, **kwargs).json()
+            for row in rows:
+                row["tradeCount"] = "5"
+            return self.market.reply("GET", url, rows)
+
+        with patch("httpx2.get", side_effect=wire):
+            self.collect(
+                "exchange_candles",
+                venue,
+                START,
+                START + 2 * MINUTE,
+                resolution="2m",
+            )
+        self.assertEqual(self.candles(venue).get().json_data["trades"], 10)
