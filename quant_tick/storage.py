@@ -4,6 +4,7 @@ import warnings
 from collections.abc import Callable
 from decimal import Decimal
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 
 import pandas as pd
@@ -23,6 +24,7 @@ from quant_tick.lib import (
     iter_timeframe,
     merge_cache,
 )
+from quant_tick.lib.cache import _calc_cross_segment_variance
 from quant_tick.models import Candle, CandleCache, Symbol, TradeData
 from quant_tick.models.trades import (
     upload_aggregated_data_to,
@@ -200,8 +202,9 @@ def convert_trade_data(
     """Compact stored trades, or complete summaries when no files are stored.
 
     Each output file must cover all source partitions and match their saved
-    totals before replacement. Rebuild full metrics from complete files; otherwise
-    use complete summaries only when no files are present.
+    totals and each summary's source representation before replacement.
+    Rebuild full metrics from complete files; otherwise use complete summaries
+    only when no files are present.
     """
     objs = list(trade_data)
     delta = timestamp_to - timestamp_from
@@ -235,11 +238,20 @@ def convert_trade_data(
                         ):
                             raise ValueError("Incomplete compaction file coverage.")
                         continue
-                    totals = _frame_coverage_totals(data_frames[obj], obj)
+                    summary = _frame_candle(data_frames[obj], obj)
+                    totals = _coverage_totals(summary or None)
                     if (payload is not None or obj.ok is True) and not _matching_totals(
                         totals, _coverage_totals(payload)
                     ):
                         raise ValueError("Compaction file differs from saved totals.")
+                    if (
+                        payload is not None
+                        and file_data == obj.get_candle_source_data()
+                        and not _matching_candle_metrics(summary, payload)
+                    ):
+                        raise ValueError(
+                            "Compaction file differs from its saved summary."
+                        )
             except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
                 logger.warning(
                     "Preserving %s source partitions with incomplete trade files",
@@ -529,7 +541,7 @@ def _matching_totals(actual, expected, *, complete=True):
     )
 
 
-def _frame_coverage_totals(frame, partition):
+def _frame_candle(frame, partition):
     if len(frame):
         end = partition.timestamp + pd.Timedelta(minutes=partition.frequency)
         if (
@@ -539,23 +551,38 @@ def _frame_coverage_totals(frame, partition):
             ).all()
         ):
             raise ValueError("Trade file timestamps exceed its partition.")
-    return _coverage_totals(aggregate_candle(frame) if len(frame) else None)
+    return (
+        aggregate_candle(frame, min_volume_exponent=1, min_notional_exponent=1)
+        if len(frame)
+        else {}
+    )
 
 
-def _matching_candle_prices(actual, expected, *, complete=True):
-    for key in ("open", "high", "low", "close"):
-        if key not in expected:
+def _matching_candle_metrics(
+    actual, expected, *, complete=True, match_open=False, match_close=False
+):
+    """Compare recorded metrics; price observations retain their exact precision."""
+    for key in expected:
+        if key == "timestamp":
             continue
         if key not in actual:
             return False
         value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
-        if is_decimal_close(value, observed):
+        if value == observed:
             continue
-        if (
-            complete
-            or (key == "high" and value < observed)
-            or (key == "low" and value > observed)
+        if key == "realizedVariance" and is_decimal_close(
+            value,
+            observed,
+            epsilon=max(abs(value), abs(observed)) * Decimal("1e-12")
+            + Decimal("1e-24"),
         ):
+            # Variance is derived through floating-point logs and segment sums.
+            continue
+        if complete or key == "open" and match_open or key == "close" and match_close:
+            return False
+        if key == "high" and value < observed or key == "low" and value > observed:
+            return False
+        if key not in {"open", "high", "low", "close"} and not 0 <= observed <= value:
             return False
     return True
 
@@ -574,18 +601,58 @@ def _matching_summary_coverage(covering, rows):
     complete |= reported["ticks"] == totals["ticks"]
     if not _matching_totals(reported, totals, complete=complete):
         return False
-    candles = [(row.json_data or {}).get("candle") for row in rows]
-    candles = [item for item in candles if item is not None]
-    prices = {}
+    populated = [row for row in rows if (row.json_data or {}).get("candle") is not None]
+    candles = [row.json_data["candle"] for row in populated]
+    metrics = {}
     if candles:
         for key, item in (("open", candles[0]), ("close", candles[-1])):
             if key in item:
-                prices[key] = item[key]
+                metrics[key] = item[key]
         for key, aggregate in (("high", max), ("low", min)):
             values = [Decimal(str(item[key])) for item in candles if key in item]
             if values:
-                prices[key] = aggregate(values)
-    return _matching_candle_prices(candle, prices, complete=complete)
+                metrics[key] = aggregate(values)
+        for key in set().union(*candles) - {
+            "timestamp",
+            "open",
+            "high",
+            "low",
+            "close",
+        }:
+            values = [Decimal(str(item[key])) for item in candles if key in item]
+            if len(values) != len(candles):
+                return False
+            metrics[key] = sum(values, Decimal(0))
+        if complete and "realizedVariance" in metrics:
+            metrics["realizedVariance"] += sum(
+                (
+                    _calc_cross_segment_variance(
+                        previous.get("close"), current.get("open")
+                    )
+                    for previous, current in pairwise(candles)
+                ),
+                Decimal(0),
+            )
+    existing = get_existing(
+        {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
+    )
+    return _matching_candle_metrics(
+        candle,
+        metrics,
+        complete=complete,
+        match_open=bool(populated)
+        and has_timestamps(
+            covering.timestamp,
+            populated[0].timestamp + pd.Timedelta(minutes=populated[0].frequency),
+            existing,
+        ),
+        match_close=bool(populated)
+        and has_timestamps(
+            populated[-1].timestamp,
+            covering.timestamp + pd.Timedelta(minutes=covering.frequency),
+            existing,
+        ),
+    )
 
 
 def _complete_coverage(covering, rows):
@@ -620,13 +687,21 @@ def _matching_trade_observations(actual, expected):
 
 
 def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) -> bool:
-    """Verify finer observations and summaries before discarding their copies."""
+    """Verify finer observations and summaries before discarding their copies.
+
+    Match each file to the same representation. A summary describes its chosen
+    candle source; aggregated and raw trades can legitimately have different OHLC.
+    """
     totals = _coverage_totals((covering.json_data or {}).get("candle"))
-    verified = sorted(
-        (row for row in finer if row.ok is True),
+    observed = sorted(
+        (
+            row
+            for row in finer
+            if row.ok is True or (row.json_data or {}).get("candle") is not None
+        ),
         key=lambda row: (row.timestamp, -row.frequency),
     )
-    for row in verified:
+    for row in observed:
         if row.timestamp != get_min_time(row.timestamp, f"{row.frequency}min"):
             return False
         if (row.json_data or {}).get("candle") is None and any(
@@ -638,8 +713,13 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
         if not getattr(covering, field).name:
             continue
         frame = covering.get_data_frame(field)
-        actual = _frame_coverage_totals(frame, covering)
+        summary = _frame_candle(frame, covering)
+        actual = _coverage_totals(summary or None)
         if not _matching_totals(actual, totals):
+            return False
+        if field == covering.get_candle_source_data() and not _matching_candle_metrics(
+            summary, (covering.json_data or {}).get("candle") or {}
+        ):
             return False
         for frequency in {row.frequency for row in finer}:
             groups = (
@@ -653,13 +733,21 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
                 if row.frequency != frequency:
                     continue
                 subset = frame.iloc[groups.get(row.timestamp, [])]
-                if row.ok is True:
+                if row.ok is True or (row.json_data or {}).get("candle") is not None:
                     candle = (row.json_data or {}).get("candle") or {}
-                    summary = aggregate_candle(subset) if len(subset) else {}
+                    summary = _frame_candle(subset, row)
                     if not _matching_totals(
                         _coverage_totals(summary or None),
                         _coverage_totals(candle or None),
-                    ) or not _matching_candle_prices(summary, candle):
+                    ):
+                        return False
+                    source = (
+                        row.get_candle_source_data()
+                        or covering.get_candle_source_data()
+                    )
+                    if field == source and not _matching_candle_metrics(
+                        summary, candle
+                    ):
                         return False
                 if getattr(row, field).name and not _matching_trade_observations(
                     subset, row.get_data_frame(field)
@@ -669,7 +757,7 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
 
     selected, nested = [], {}
     end = covering.timestamp + pd.Timedelta(minutes=covering.frequency)
-    for row in verified:
+    for row in observed:
         row_end = row.timestamp + pd.Timedelta(minutes=row.frequency)
         if row.timestamp < covering.timestamp or row_end > end:
             return False
