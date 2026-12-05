@@ -477,6 +477,8 @@ def exchange_candles(
 
     Gap planning uses the venue's normal candle anchor, with one interval of
     context on either side to include shifted native opens and their closes.
+    Also inspect newly requested prefixes and complete intervals after the last
+    saved native close; neither boundary must coincide with the normal grid.
     Gap reads only update returned observations. Explicit retries replace their
     covered window, respecting each native candle's own closing boundary.
     """
@@ -532,15 +534,13 @@ def exchange_candles(
         if (
             prefix_missing
             and timestamp_from + interval <= timestamp_to
-            and (
-                not timestamps
-                or (
-                    symbol.exchange in {Exchange.COINBASE, Exchange.BITFINEX}
-                    and timestamps[0] != timestamp_from
-                )
-            )
+            and (not timestamps or timestamps[0] != timestamp_from)
         ):
             timestamps.insert(0, timestamp_from)
+        if existing:
+            tail = max(timestamp_from, max(existing) + interval)
+            if tail + interval <= timestamp_to and tail not in timestamps:
+                timestamps.append(tail)
         windows = []
         for ts_from, ts_to in iter_missing(
             timestamp_from,

@@ -121,7 +121,11 @@ def check_exchange(symbol, start, totals, reference):
         if symbol.exchange == Exchange.BYBIT_INVERSE or "notional" not in reference
         else "notional"
     )
+    if len(reference) and pd.isna(reference.iloc[0][key]) and "volume" in reference:
+        key = "volume"
     expected = reference.iloc[0][key] if len(reference) else None
+    if pd.isna(expected):
+        expected = None
     actual = totals[key]
     return {
         "status": "PASS" if ok is True else "FAIL" if ok is False else "UNKNOWN",

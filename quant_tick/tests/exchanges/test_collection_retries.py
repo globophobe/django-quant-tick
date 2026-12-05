@@ -356,16 +356,48 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
         self.assertEqual(len(self.market.calls), 3)
 
     def test_boolean_candle_timestamp_preserves_saved_window(self):
-        for exchange, path, row in (
+        bybit_page = {"list": [[False, "100", "110", "90", "101", "1", "100"]]}
+        for exchange, path, response in (
             (
                 Exchange.COINBASE,
                 "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
-                [False, 90, 110, 100, 101, 1],
+                [[False, 90, 110, 100, 101, 1]],
             ),
             (
                 Exchange.PHOENIX,
                 "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
-                {"time": False},
+                [{"time": False}],
+            ),
+            *(
+                (
+                    exchange,
+                    "quant_tick.exchanges.bybit.candles.get_bybit_candle_response",
+                    bybit_page,
+                )
+                for exchange in (
+                    Exchange.BYBIT,
+                    Exchange.BYBIT_LINEAR,
+                    Exchange.BYBIT_INVERSE,
+                )
+            ),
+            (
+                Exchange.DERIBIT,
+                "quant_tick.exchanges.deribit.candles.get_deribit_candle_response",
+                {
+                    "status": "ok",
+                    "ticks": [False],
+                    "open": [100],
+                    "high": [110],
+                    "low": [90],
+                    "close": [101],
+                    "cost": [100],
+                    "volume": [1],
+                },
+            ),
+            (
+                Exchange.HYPERLIQUID,
+                "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                [{"t": False, "o": "100", "h": "110", "l": "90", "c": "101", "v": "1"}],
             ),
         ):
             with self.subTest(exchange=exchange):
@@ -373,7 +405,7 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 self.collect("exchange_candles", exchange, START, START + 6 * MINUTE)
                 before = list(self.candles(exchange).values())
                 with (
-                    patch(path, return_value=[row]),
+                    patch(path, return_value=response),
                     self.assertRaisesRegex(TypeError, "timestamp"),
                 ):
                     self.collect(
@@ -412,6 +444,34 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                         self.candles(exchange).filter(pk=neighbor.pk).exists()
                     )
 
+    def test_hyperliquid_trade_count_cannot_coerce_boolean_or_fractional_values(self):
+        exchange = Exchange.HYPERLIQUID
+        self.market.set_candles(START, 1)
+        self.collect("exchange_candles", exchange, START, START + MINUTE)
+        before = list(self.candles(exchange).values())
+        row = {"t": ms(START), "o": "100", "h": "105", "l": "95", "c": "102", "v": "0"}
+        for count in (False, 0.5):
+            with (
+                self.subTest(count=count),
+                patch(
+                    "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                    return_value=[{**row, "n": count}],
+                ),
+            ):
+                with self.assertRaisesRegex((TypeError, ValueError), "trade count"):
+                    self.collect("exchange_candles", exchange, START, START + MINUTE)
+                self.assertEqual(list(self.candles(exchange).values()), before)
+
+        for count in (0, 1):
+            with patch(
+                "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                return_value=[{**row, "n": count}],
+            ):
+                self.collect("exchange_candles", exchange, START, START + MINUTE)
+                self.assertEqual(
+                    self.candles(exchange).get().json_data["trades"], count
+                )
+
     def test_coinbase_gap_planning_includes_completed_shifted_hour(self):
         exchange = Exchange.COINBASE
         start = START + 9 * HOUR + 30 * MINUTE
@@ -428,8 +488,38 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             self.assertEqual(len(self.market.calls), requests)
             self.assertEqual(self.candles(exchange).get().timestamp, start)
 
+        self.market.set_candles(start, 2, HOUR)
+        self.market.calls.clear()
+        self.collect(
+            "exchange_candles",
+            exchange,
+            start + 45 * MINUTE,
+            start + 125 * MINUTE,
+            retry=False,
+            resolution="1h",
+        )
+        self.assertTrue(self.market.calls)
+        self.assertEqual(
+            list(self.candles(exchange).values_list("timestamp", flat=True)),
+            [start, start + HOUR],
+        )
+        self.market.calls.clear()
+        self.collect(
+            "exchange_candles",
+            exchange,
+            start + 45 * MINUTE,
+            start + 125 * MINUTE,
+            retry=False,
+            resolution="1h",
+        )
+        self.assertFalse(self.market.calls)
+
     def test_extending_backfill_start_reads_the_new_partial_grid_interval(self):
-        exchange = Exchange.COINBASE
+        for exchange in PRODUCTS:
+            with self.subTest(exchange=exchange):
+                self._check_extended_start(exchange)
+
+    def _check_extended_start(self, exchange):
         original = START + 10 * HOUR
         extended = original - 30 * MINUTE
         end = START + 12 * HOUR
@@ -736,7 +826,9 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             resolution="1d",
             retry=False,
         )
-        self.assertEqual(self.market.calls, [])
+        # Extending the requested prefix now checks for native opens there too.
+        self.assertTrue(self.market.calls)
+        self.assertEqual(self.candles(exchange).get().timestamp, start)
 
     def test_funding_retry_and_gap_fill_use_the_same_normalized_window(self):
         boundary = START + 8 * HOUR

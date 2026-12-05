@@ -114,6 +114,8 @@ def fetch_deribit_candles(
         lengths = {name: len(values) for name, values in columns.items()}
         if len(set(lengths.values())) != 1:
             raise ValueError(f"Deribit candle arrays differ in length: {lengths}")
+        if any(isinstance(value, bool) for value in columns["timestamp"]):
+            raise TypeError("Deribit candle timestamp must be numeric, not Boolean")
         # Deribit repeats the containing candle when a page starts mid-candle.
         rows.extend(
             {

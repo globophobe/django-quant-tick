@@ -246,18 +246,31 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
             json_data={"candle": {"volume": 800, "notional": 8}},
         )
         timestamp = int(START.timestamp())
-        for candle in (
-            [False, 90, 110, 100, 100, 8],
-            [timestamp, 90, 110, 100, 100],
-            [timestamp, 90, 110, "not a number", 100, 8],
-        ):
-            with (
-                self.subTest(candle=candle),
-                TemporaryDirectory() as directory,
-                patch(
+        for exchange, path, response in (
+            *(
+                (
+                    Exchange.COINBASE,
                     "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
-                    return_value=[candle],
-                ),
+                    [candle],
+                )
+                for candle in (
+                    [False, 90, 110, 100, 100, 8],
+                    [timestamp, 90, 110, 100, 100],
+                    [timestamp, 90, 110, "not a number", 100, 8],
+                )
+            ),
+            (
+                Exchange.HYPERLIQUID,
+                "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                [None],
+            ),
+        ):
+            self.symbol.exchange = exchange
+            self.symbol.save(update_fields=["exchange"])
+            with (
+                self.subTest(exchange=exchange, response=response),
+                TemporaryDirectory() as directory,
+                patch(path, return_value=response),
                 patch(
                     "quant_tick.exchanges.api.phoenix_candles",
                     return_value=self.reference(START),
@@ -276,9 +289,28 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 results = json.loads(output.read_text())
                 self.assertEqual(
                     {row["exchange"]: row["status"] for row in results},
-                    {Exchange.COINBASE: "UNKNOWN", Exchange.PHOENIX: "PASS"},
+                    {exchange: "UNKNOWN", Exchange.PHOENIX: "PASS"},
                 )
                 request.assert_called_once()
+
+    def test_exchange_report_uses_the_observed_quote_quantity(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        result = check_exchange(
+            self.symbol,
+            START,
+            {"volume": Decimal(200), "notional": Decimal(2)},
+            self.reference(START, notional=None, volume=Decimal(260)),
+        )
+        self.assertEqual(
+            result,
+            {
+                "status": "FAIL",
+                "quantity": "volume",
+                "trade_data": Decimal(200),
+                "exchange_quantity": Decimal(260),
+                "difference": Decimal(-60),
+            },
+        )
 
     def test_empty_day_requires_observed_zero_exchange_quantities(self):
         TradeData.objects.create(

@@ -125,6 +125,8 @@ def fetch_bybit_candles(
             break
 
         for candle in page:
+            if isinstance(candle[0], bool):
+                raise TypeError("Bybit candle timestamp must be numeric, not Boolean")
             if category == "inverse":
                 quote_volume = candle[5]
                 base_volume = candle[6]

@@ -133,6 +133,17 @@ def _native_retention_start(interval_ms):
     return start - start % interval_ms
 
 
+def _trade_count(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("Hyperliquid trade count must be numeric, not Boolean")
+    number = Decimal(str(value))
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError("Hyperliquid trade count must be an integer")
+    return int(number)
+
+
 def native_hyperliquid_candles(
     api_symbol, timestamp_from, timestamp_to, resolution="1m"
 ):
@@ -157,6 +168,12 @@ def native_hyperliquid_candles(
         if not isinstance(data, list):
             raise TypeError("Hyperliquid candles must be a list")
         for item in data:
+            if not isinstance(item, dict):
+                raise TypeError("Hyperliquid candle must be an object")
+            if isinstance(item["t"], bool):
+                raise TypeError(
+                    "Hyperliquid candle timestamp must be numeric, not Boolean"
+                )
             if item.get("s", normalize_coin(api_symbol)) != normalize_coin(api_symbol):
                 raise ValueError("Hyperliquid candles returned an unexpected market")
             if item.get("i", interval) != interval:
@@ -193,9 +210,7 @@ def native_hyperliquid_candles(
             "low": [Decimal(str(item["l"])) for item in rows],
             "close": [Decimal(str(item["c"])) for item in rows],
             "notional": [Decimal(str(item["v"])) for item in rows],
-            "trades": [
-                None if item.get("n") is None else int(item["n"]) for item in rows
-            ],
+            "trades": [_trade_count(item.get("n")) for item in rows],
         }
     )
     frame = candles_to_data_frame(
