@@ -216,6 +216,50 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(ok)
         self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
 
+    def test_missing_minutes_cannot_cancel_each_others_trade_quantities(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                symbol = self.get_symbol(
+                    exchange=Exchange.PHOENIX,
+                    api_symbol=f"cancellation-{partial}",
+                    save_raw=True,
+                )
+                start = self.timestamp_from
+                quantities = [1, 1, -1] if partial else [1, -1]
+                candles = pd.DataFrame(
+                    {
+                        "notional": [Decimal(value) for value in quantities],
+                        "volume": [Decimal(value * 100) for value in quantities],
+                    },
+                    index=[
+                        start + pd.Timedelta(minutes=i) for i in range(len(quantities))
+                    ],
+                )
+                raw = (
+                    pd.DataFrame(
+                        [
+                            self.get_random_trade(
+                                timestamp=start,
+                                price=Decimal(100),
+                                notional=Decimal(1),
+                            )
+                        ]
+                    )
+                    if partial
+                    else pd.DataFrame()
+                )
+                TradeData.write(
+                    symbol,
+                    start,
+                    start + pd.Timedelta(hours=1),
+                    candles,
+                    raw_trades=raw,
+                )
+                self.assertTrue(TradeData.objects.filter(symbol=symbol).exists())
+                self.assertFalse(
+                    TradeData.objects.filter(symbol=symbol, ok=True).exists()
+                )
+
     def test_bybit_inverse_validates_contract_volume_despite_rounded_turnover(self):
         symbol = self.get_symbol(
             exchange=Exchange.BYBIT_INVERSE,

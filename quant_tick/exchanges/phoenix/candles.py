@@ -66,6 +66,8 @@ def phoenix_candles(
                 continue
             if candle.get("externalSource"):
                 raise ValueError("Phoenix returned an external-source candle")
+            if isinstance(candle.get("tradeCount"), bool):
+                raise TypeError("Phoenix trade count must be numeric, not Boolean")
             rows.append(
                 {
                     "timestamp": timestamp,

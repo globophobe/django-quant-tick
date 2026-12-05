@@ -71,6 +71,50 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def test_boolean_trade_count_cannot_certify_a_zero_quantity_fill_as_empty(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        candle = {
+            "time": int(start.timestamp() * 1000),
+            **dict.fromkeys(("open", "high", "low", "close"), "1000"),
+            "volume": "0",
+            "volumeQuote": "0",
+            "tradeCount": False,
+        }
+        with (
+            patch(
+                "quant_tick.controllers.rest.get_current_time",
+                return_value=start + timedelta(minutes=20),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+                return_value=[candle],
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={
+                    "data": [fill(start, base="0", quote="0")],
+                    "hasMore": False,
+                },
+            ) as request,
+        ):
+            with self.assertRaisesRegex(TypeError, "trade count"):
+                api(symbol, start, end)
+            self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
+            candle["tradeCount"] = 1
+            api(symbol, start, end, retry=True)
+            request.assert_called_once()
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertTrue(saved.ok)
+            self.assertEqual(saved.json_data["candle"]["ticks"], 1)
+            self.assertEqual(len(saved.get_data_frame("raw_data")), 1)
+
     def test_missing_zero_quantity_fill_remains_retryable(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         end = start + timedelta(minutes=1)

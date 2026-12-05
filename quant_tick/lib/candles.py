@@ -319,6 +319,17 @@ def _aggregate_realized_variance(df: DataFrame) -> dict:
     return {"realizedVariance": ZERO}
 
 
+def _zero_trade_quantities(candles: DataFrame) -> bool | None:
+    columns = [key for key in ("notional", "volume") if key in candles]
+    if not columns or not len(candles):
+        return None
+    quantities = candles[columns]
+    observed = quantities.notna()
+    if (observed & quantities.ne(0)).any().any():
+        return False
+    return True if observed.any(axis=1).all() else None
+
+
 def has_zero_trade_candle(
     exchange: str,
     candles: DataFrame,
@@ -328,12 +339,6 @@ def has_zero_trade_candle(
     missing_candle_is_zero = exchange == Exchange.BITFINEX
     if not len(candles):
         return missing_candle_is_zero
-    if "notional" in candles.columns:
-        key = "notional"
-    elif "volume" in candles.columns:
-        key = "volume"
-    else:
-        return False
     candle = filter_by_timestamp(candles, timestamp_from, timestamp_to)
     if not len(candle):
         return missing_candle_is_zero
@@ -342,9 +347,13 @@ def has_zero_trade_candle(
     ):
         # Phoenix can report real fills with zero base and quote quantities.
         return False
-    if "trades" in candle and candle["trades"].fillna(0).ne(0).any():
-        return False
-    return candle[key].notna().all() and candle[key].eq(0).all()
+    if "trades" in candle:
+        counts = candle["trades"]
+        if counts.map(lambda value: isinstance(value, (bool, np.bool_))).any():
+            return False
+        if counts.fillna(0).ne(0).any():
+            return False
+    return _zero_trade_quantities(candle) is True
 
 
 def validate_aggregated_candles(
@@ -368,6 +377,8 @@ def validate_aggregated_candles(
 
     if "trades" in exchange_candles:
         counts = exchange_candles.trades.dropna()
+        if counts.map(lambda value: isinstance(value, (bool, np.bool_))).any():
+            return None
         actual = aggregated_candles.get("ticks", pd.Series(dtype=int)).reindex(
             counts.index, fill_value=0
         )
@@ -386,10 +397,16 @@ def validate_aggregated_candles(
             except KeyError:
                 missing_exchange_rows = True
             else:
-                value = getattr(candle, key)
+                quantity = key
+                if pd.isna(candle[quantity]) and "volume" in candle:
+                    quantity = "volume"
+                value = candle[quantity]
+                if pd.isna(value):
+                    missing_exchange_rows = True
+                    continue
                 if isinstance(value, int):
                     value = Decimal(value)
-                if not is_decimal_close(getattr(row, key), value):
+                if not is_decimal_close(getattr(row, quantity), value):
                     has_false = True
         if has_false:
             ok = False
@@ -397,14 +414,14 @@ def validate_aggregated_candles(
             ok = None
         else:
             ok = True
-    elif exchange_candles[key].sum() == 0:
-        ok = True
+    else:
+        ok = _zero_trade_quantities(exchange_candles)
 
     if ok in (True, None):
-        # Maybe candle with no volume or notional.
         missing = exchange_candles.index.difference(aggregated_candles.index)
-        if len(missing) and exchange_candles.loc[missing, key].sum() != 0:
-            # Maybe validates on retry.
-            ok = False
+        if len(missing):
+            empty = _zero_trade_quantities(exchange_candles.loc[missing])
+            if empty is not True:
+                ok = empty
 
     return ok

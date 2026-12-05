@@ -245,33 +245,76 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
             ok=True,
             json_data={"candle": {"volume": 800, "notional": 8}},
         )
-        with (
-            TemporaryDirectory() as directory,
-            patch(
-                "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
-                return_value=[[False, 90, 110, 100, 100, 8]],
-            ),
-            patch(
-                "quant_tick.exchanges.api.phoenix_candles",
-                return_value=self.reference(START),
-            ) as request,
+        timestamp = int(START.timestamp())
+        for candle in (
+            [False, 90, 110, 100, 100, 8],
+            [timestamp, 90, 110, 100, 100],
+            [timestamp, 90, 110, "not a number", 100, 8],
         ):
-            output = Path(directory) / "report.json"
-            with self.assertRaises(CommandError):
-                call_command(
-                    "check_trade_data",
-                    code_name=[self.symbol.code_name, phoenix.code_name],
-                    date_from="2026-11-01",
-                    date_to="2026-11-02",
-                    output=output,
-                    stdout=StringIO(),
+            with (
+                self.subTest(candle=candle),
+                TemporaryDirectory() as directory,
+                patch(
+                    "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
+                    return_value=[candle],
+                ),
+                patch(
+                    "quant_tick.exchanges.api.phoenix_candles",
+                    return_value=self.reference(START),
+                ) as request,
+            ):
+                output = Path(directory) / "report.json"
+                with self.assertRaises(CommandError):
+                    call_command(
+                        "check_trade_data",
+                        code_name=[self.symbol.code_name, phoenix.code_name],
+                        date_from="2026-11-01",
+                        date_to="2026-11-02",
+                        output=output,
+                        stdout=StringIO(),
+                    )
+                results = json.loads(output.read_text())
+                self.assertEqual(
+                    {row["exchange"]: row["status"] for row in results},
+                    {Exchange.COINBASE: "UNKNOWN", Exchange.PHOENIX: "PASS"},
                 )
-            results = json.loads(output.read_text())
-            self.assertEqual(
-                {row["exchange"]: row["status"] for row in results},
-                {Exchange.COINBASE: "UNKNOWN", Exchange.PHOENIX: "PASS"},
-            )
-            request.assert_called_once()
+                request.assert_called_once()
+
+    def test_empty_day_requires_observed_zero_exchange_quantities(self):
+        TradeData.objects.create(
+            symbol=self.symbol, timestamp=START, frequency=1440, ok=True
+        )
+        for notional, volume, expected in (
+            (None, Decimal(306), "FAIL"),
+            (Decimal(0), Decimal(306), "FAIL"),
+            (None, None, "UNKNOWN"),
+            (None, Decimal(0), "PASS"),
+        ):
+            with (
+                self.subTest(notional=notional, volume=volume),
+                TemporaryDirectory() as directory,
+                patch(
+                    "quant_tick.services.check_trade_data.candles_api",
+                    return_value=self.reference(
+                        START, notional=notional, volume=volume
+                    ),
+                ),
+            ):
+                output = Path(directory) / "report.json"
+                kwargs = {
+                    "code_name": [self.symbol.code_name],
+                    "date_from": "2026-11-01",
+                    "date_to": "2026-11-02",
+                    "output": output,
+                    "stdout": StringIO(),
+                }
+                if expected == "PASS":
+                    call_command("check_trade_data", **kwargs)
+                else:
+                    with self.assertRaises(CommandError):
+                        call_command("check_trade_data", **kwargs)
+                results = json.loads(output.read_text())
+                self.assertEqual(results[0]["status"], expected)
 
     def test_native_inverse_quantity_and_missing_exchange_candles(self):
         totals = {"volume": Decimal(800), "notional": Decimal(8)}
