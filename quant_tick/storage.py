@@ -544,14 +544,17 @@ def _frame_coverage_totals(frame, partition):
 
 def _matching_summary_coverage(covering, rows):
     totals = _coverage_totals(None)
+    reported = _coverage_totals((covering.json_data or {}).get("candle"))
     complete = _complete_coverage(covering, rows)
     for row in rows:
         for key, value in _coverage_totals((row.json_data or {}).get("candle")).items():
             totals[key] += value
             # Keep signed inputs visible even when their combined total is positive.
             complete |= value < 0
+    # Equal counts leave no additional trades to explain different net quantities.
+    complete |= reported["ticks"] == totals["ticks"]
     return _matching_totals(
-        _coverage_totals((covering.json_data or {}).get("candle")),
+        reported,
         totals,
         complete=complete,
     )
@@ -581,6 +584,7 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
             getattr(row, field).name for field in FileData
         ):
             return False
+    file_coverage = False
     for field in FileData:
         if not getattr(covering, field).name:
             continue
@@ -605,6 +609,7 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
                     _coverage_totals((row.json_data or {}).get("candle")),
                 ):
                     return False
+        file_coverage = True
 
     selected, nested = [], {}
     end = covering.timestamp + pd.Timedelta(minutes=covering.frequency)
@@ -621,6 +626,10 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
                 nested.setdefault(parent.pk, []).append(row)
                 continue
         selected.append(row)
+    # Files proved every finer interval separately, including signed quantities.
+    # Whole-partition totals can legitimately include additional trades elsewhere.
+    if file_coverage:
+        return True
     for parent in selected:
         children = nested.get(parent.pk, [])
         if children and not _matching_summary_coverage(parent, children):

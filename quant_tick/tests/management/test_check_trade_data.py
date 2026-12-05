@@ -13,7 +13,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
 
-from quant_tick.constants import Exchange, FileData
+from quant_tick.constants import Exchange, FileData, SymbolType
 from quant_tick.lib import aggregate_candle
 from quant_tick.models import (
     AdaptiveCandle,
@@ -190,6 +190,89 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
         row.refresh_from_db()
         self.assertTrue(row.ok)
 
+    def test_daily_exchange_check_preserves_saved_trade_counts(self):
+        for exchange in (Exchange.PHOENIX, Exchange.HYPERLIQUID):
+            for quantity in (0, 2):
+                with self.subTest(exchange=exchange, quantity=quantity):
+                    symbol = self.get_symbol(exchange=exchange)
+                    values = {
+                        "volume": quantity * 100,
+                        "notional": quantity,
+                        "ticks": 2,
+                    }
+                    row = TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=START,
+                        frequency=1440,
+                        ok=True,
+                        json_data={"candle": values},
+                    )
+                    totals, _ = trade_totals(symbol, START, START + DAY)
+                    reference = self.reference(
+                        START,
+                        notional=Decimal(quantity),
+                        volume=Decimal(quantity * 100),
+                    ).assign(trades=2)
+                    self.assertEqual(
+                        check_exchange(symbol, START, totals, reference)["status"],
+                        "PASS",
+                    )
+                    self.assertEqual(
+                        check_exchange(
+                            symbol, START, totals, reference.assign(trades=3)
+                        )["status"],
+                        "FAIL",
+                    )
+                    del values["ticks"]
+                    row.save(update_fields=["json_data"])
+                    totals, _ = trade_totals(symbol, START, START + DAY)
+                    with self.assertRaisesRegex(
+                        AuditUnavailable, "Missing saved trade counts"
+                    ):
+                        check_exchange(symbol, START, totals, reference)
+
+    def test_malformed_candle_does_not_abort_other_markets_or_report(self):
+        self.symbol.exchange = Exchange.COINBASE
+        self.symbol.save(update_fields=["exchange"])
+        phoenix = self.get_symbol(
+            exchange=Exchange.PHOENIX, symbol_type=SymbolType.PERPETUAL
+        )
+        self.write_summary()
+        TradeData.objects.create(
+            symbol=phoenix,
+            timestamp=START,
+            frequency=1440,
+            ok=True,
+            json_data={"candle": {"volume": 800, "notional": 8}},
+        )
+        with (
+            TemporaryDirectory() as directory,
+            patch(
+                "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
+                return_value=[[False, 90, 110, 100, 100, 8]],
+            ),
+            patch(
+                "quant_tick.exchanges.api.phoenix_candles",
+                return_value=self.reference(START),
+            ) as request,
+        ):
+            output = Path(directory) / "report.json"
+            with self.assertRaises(CommandError):
+                call_command(
+                    "check_trade_data",
+                    code_name=[self.symbol.code_name, phoenix.code_name],
+                    date_from="2026-11-01",
+                    date_to="2026-11-02",
+                    output=output,
+                    stdout=StringIO(),
+                )
+            results = json.loads(output.read_text())
+            self.assertEqual(
+                {row["exchange"]: row["status"] for row in results},
+                {Exchange.COINBASE: "UNKNOWN", Exchange.PHOENIX: "PASS"},
+            )
+            request.assert_called_once()
+
     def test_native_inverse_quantity_and_missing_exchange_candles(self):
         totals = {"volume": Decimal(800), "notional": Decimal(8)}
         self.symbol.exchange = Exchange.BYBIT_INVERSE
@@ -313,7 +396,7 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
         row.json_data = None
         row.save()
         totals, _ = trade_totals(self.symbol, START, START + DAY)
-        self.assertEqual(totals, {"volume": 0, "notional": 0})
+        self.assertEqual(totals, {"volume": 0, "notional": 0, "ticks": 0})
 
     def test_crossing_candles_and_pending_remainders_reconcile_without_replay(self):
         candle = self.make_candle()

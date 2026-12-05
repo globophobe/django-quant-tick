@@ -1,7 +1,8 @@
-"""Compare daily quantities without downloading trade files or rebuilding candles.
+"""Compare daily quantities and trade counts without rebuilding trade files.
 
 TradeData summaries are compared with fresh venue candles using collection's
-quantity tolerance. Stored CandleData and opening/closing cache remainders are
+quantity tolerance. Missing saved counts cannot certify reported venue counts.
+Stored CandleData and opening/closing cache remainders are
 then reconciled with those summaries. Cache boundaries must match the requested
 interval; pending candle timestamps delimit the completed candle rows.
 """
@@ -41,6 +42,7 @@ def quantities(data):
 
 def trade_totals(symbol, start, end):
     totals = dict.fromkeys(QUANTITIES, Decimal(0))
+    ticks = Decimal(0)
     flags = Counter()
     cursor = start
     rows = TradeData.objects.overlapping(symbol, start, end, (1, 60, 1440)).only(
@@ -54,14 +56,28 @@ def trade_totals(symbol, start, end):
             )
         if row.json_data is None and row.ok is True:
             values = dict.fromkeys(QUANTITIES, Decimal(0))
+            count = 0
         else:
-            values = quantities((row.json_data or {}).get("candle"))
+            candle = (row.json_data or {}).get("candle")
+            values = quantities(candle)
+            count = candle.get("ticks")
+        if count is None:
+            ticks = None
+        elif ticks is not None:
+            try:
+                ticks += Decimal(str(count))
+            except (InvalidOperation, ValueError) as exc:
+                raise AuditUnavailable("Invalid saved trade count") from exc
         for key in QUANTITIES:
             totals[key] += values[key]
         flags[str(row.ok)] += 1
         cursor = upper
     if cursor != end:
         raise AuditUnavailable(f"Trade partition gap at {cursor} to {end}")
+    if ticks is not None:
+        if not ticks.is_finite():
+            raise AuditUnavailable("Invalid saved trade count")
+        totals["ticks"] = ticks
     return totals, dict(flags)
 
 
@@ -90,6 +106,12 @@ def check_exchange(symbol, start, totals, reference):
     reference = reference.loc[reference.index == start]
     if len(reference) > 1:
         raise AuditUnavailable(f"Duplicate exchange candles at {start}")
+    if (
+        "trades" in reference
+        and reference.trades.notna().any()
+        and "ticks" not in totals
+    ):
+        raise AuditUnavailable("Missing saved trade counts for exchange comparison")
     saved = pd.DataFrame([totals], index=[start])
     if not any(totals.values()):
         saved = saved.iloc[:0]

@@ -233,7 +233,10 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
             self.assertTrue(row.ok)
             self.assertFalse(row.raw_data.name)
         before, _ = trade_totals(symbol, start, end)
-        self.assertEqual(before, {"volume": Decimal(100), "notional": Decimal(1)})
+        self.assertEqual(
+            before,
+            {"volume": Decimal(100), "notional": Decimal(1), "ticks": Decimal(1)},
+        )
 
         convert_trade_data_to_daily(symbol, start, end)
 
@@ -324,7 +327,12 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                 convert_trade_data_to_daily(symbol, start, end)
                 totals, flags = trade_totals(symbol, start, end)
                 self.assertEqual(
-                    totals, {"volume": Decimal(6000), "notional": Decimal(60)}
+                    totals,
+                    {
+                        "volume": Decimal(6000),
+                        "notional": Decimal(60),
+                        "ticks": Decimal(60),
+                    },
                 )
                 self.assertEqual(flags, {"True": 1})
 
@@ -888,14 +896,16 @@ class TradeStorageConcurrencyTest(
         for frequency, field, (values, conflict) in product(
             (Frequency.HOUR, Frequency.DAY),
             ("volume", "notional"),
-            (([-30], -10), ([-100, 200], 120)),
+            (([-30], -10), ([-100, 200], 120), ([100], 120)),
         ):
             with self.subTest(frequency=frequency, field=field, values=values):
                 symbol = self.get_symbol(save_raw=False)
                 start = self.timestamp_from
                 end = start + pd.Timedelta(minutes=frequency)
+                # A positive minute total can hide two signed trades, -100 and +200.
+                ticks_per_row = 2 if values == [100] else 1
                 totals = {
-                    "ticks": len(values),
+                    "ticks": ticks_per_row * len(values),
                     "volume": 100 * len(values),
                     "notional": len(values),
                     field: sum(values),
@@ -908,7 +918,7 @@ class TradeStorageConcurrencyTest(
                         ok=True,
                         json_data={
                             "candle": {
-                                "ticks": 1,
+                                "ticks": ticks_per_row,
                                 "volume": 100,
                                 "notional": 1,
                                 field: value,
@@ -933,6 +943,47 @@ class TradeStorageConcurrencyTest(
                     clean_trade_data_overlaps(symbol, start, end), len(values)
                 )
                 self.assertFalse(existing.exists())
+
+    def test_signed_partial_coverage_uses_exact_raw_intervals(self):
+        symbol = self.get_symbol(save_raw=True)
+        start = self.timestamp_from
+        frame = pd.DataFrame(
+            [
+                self.get_random_trade(
+                    timestamp=start + pd.Timedelta(minutes=i),
+                    price=Decimal(100),
+                    notional=Decimal(1),
+                    tick_rule=1,
+                )
+                | {"volume": Decimal(volume)}
+                for i, volume in enumerate((-100, 200, 50))
+            ]
+        )
+        for i in range(2):
+            subset = frame.iloc[i : i + 1]
+            row = TradeData.objects.create(
+                symbol=symbol,
+                timestamp=start + pd.Timedelta(minutes=i),
+                frequency=1,
+                ok=True,
+                json_data={"candle": aggregate_candle(subset)},
+            )
+            row.raw_data.save("data.parquet", TradeData.prepare_data(subset), save=True)
+        covering = TradeData.objects.create(
+            symbol=symbol,
+            timestamp=start,
+            frequency=60,
+            ok=True,
+            json_data={"candle": aggregate_candle(frame)},
+        )
+        covering.raw_data.save("data.parquet", TradeData.prepare_data(frame), save=True)
+        self.assertEqual(
+            clean_trade_data_overlaps(symbol, start, start + pd.Timedelta(hours=1)), 2
+        )
+        self.assertEqual(TradeData.objects.filter(symbol=symbol).count(), 1)
+        totals, _ = trade_totals(symbol, start, start + pd.Timedelta(hours=1))
+        self.assertEqual(totals["volume"], 150)
+        self.assertEqual(totals["ticks"], 3)
 
     def test_daily_cleanup_combines_disjoint_and_overlapping_summary_coverage(self):
         for overlap in (False, True):
