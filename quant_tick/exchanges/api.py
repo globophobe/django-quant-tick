@@ -2,12 +2,11 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from django.db import transaction
-from pandas import DataFrame
+from pandas import DataFrame, date_range
 
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
     get_complete_interval_end,
-    get_range,
     iter_chunks,
     iter_missing,
     parse_fixed_resolution_minutes,
@@ -25,7 +24,7 @@ from .binance_futures.funding import (
     get_binance_futures_funding_interval,
 )
 from .bitfinex import bitfinex_candles, bitfinex_funding, bitfinex_trades
-from .bitfinex.candles import BITFINEX_CANDLE_OFFSETS
+from .bitfinex.candles import BITFINEX_CANDLE_OFFSETS, BITFINEX_TIME_FRAMES_BY_MINUTES
 from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
@@ -468,7 +467,13 @@ def exchange_candles(
     *,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Fetch direct exchange candles and persist ExchangeCandleData rows."""
+    """Fetch missing or requested candles and replace only completed observations.
+
+    Gap planning uses the venue's normal candle anchor. Native observations keep
+    their own closing boundaries; only DQT-resampled candles replace whole grid
+    buckets. In particular, a narrow gap must not erase an unusual native open
+    whose close lies outside that fetch.
+    """
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:
         raise ValueError("Exchange candle resolution is required.")
@@ -477,14 +482,11 @@ def exchange_candles(
     if timestamp_range is None:
         return
     timestamp_from, timestamp_to = timestamp_range
-    offset_minutes = (
-        BITFINEX_CANDLE_OFFSETS.get(frequency, 0)
-        if symbol.exchange == Exchange.BITFINEX
-        else 0
-    )
-    timestamp_to = get_complete_interval_end(
-        timestamp_to, frequency, offset_minutes=offset_minutes
-    )
+    offset_minutes = 0
+    if symbol.exchange == Exchange.BITFINEX:
+        offset_minutes = BITFINEX_CANDLE_OFFSETS.get(frequency, 0)
+    elif symbol.exchange == Exchange.DERIBIT and frequency == 1440:
+        offset_minutes = 480
     if timestamp_to <= timestamp_from:
         return
     windows = [(timestamp_from, timestamp_to)]
@@ -497,15 +499,16 @@ def exchange_candles(
                 timestamp_to,
             ).values_list("timestamp", flat=True)
         )
-        timestamps = None
-        if symbol.exchange == Exchange.BITFINEX:
-            timestamps = get_range(
-                get_complete_interval_end(
-                    timestamp_from, frequency, offset_minutes=offset_minutes
-                ),
-                timestamp_to,
-                value=f"{frequency}min",
-            )
+        timestamps = date_range(
+            get_complete_interval_end(
+                timestamp_from, frequency, offset_minutes=offset_minutes
+            ),
+            get_complete_interval_end(
+                timestamp_to, frequency, offset_minutes=offset_minutes
+            ),
+            freq=f"{frequency}min",
+            inclusive="left",
+        ).to_pydatetime()
         windows = list(
             iter_missing(
                 timestamp_from,
@@ -531,7 +534,10 @@ def exchange_candles(
             ts_to,
             data_frame,
             offset_minutes=(
-                offset_minutes if symbol.exchange == Exchange.BITFINEX else None
+                0
+                if symbol.exchange == Exchange.BITFINEX
+                and frequency not in BITFINEX_TIME_FRAMES_BY_MINUTES
+                else None
             ),
             assert_lease_owned=assert_lease_owned,
         )

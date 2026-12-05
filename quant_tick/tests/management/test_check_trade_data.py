@@ -147,6 +147,38 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 self.assertEqual(result["status"], "PASS")
                 self.assertEqual(flags, {"True": 1440 // frequency})
 
+    def test_daily_command_accepts_matching_signed_exchange_totals(self):
+        for field in ("volume", "notional"):
+            with self.subTest(field=field):
+                TradeData.objects.all().delete()
+                totals = {
+                    "volume": Decimal(100),
+                    "notional": Decimal(1),
+                    field: Decimal(-10),
+                }
+                TradeData.objects.create(
+                    symbol=self.symbol,
+                    timestamp=START,
+                    frequency=1440,
+                    ok=True,
+                    json_data={"candle": totals},
+                )
+                stdout = StringIO()
+                with patch(
+                    "quant_tick.services.check_trade_data.candles_api",
+                    return_value=self.reference(START, **totals),
+                ):
+                    call_command(
+                        "check_trade_data",
+                        code_name=[self.symbol.code_name],
+                        date_from="2026-11-01",
+                        date_to="2026-11-02",
+                        stdout=stdout,
+                    )
+                self.assertEqual(
+                    self.table_rows(stdout)[-1], ("TOTAL", "", "", "", "1", "0", "0")
+                )
+
     def test_valid_flag_does_not_hide_a_daily_volume_mismatch(self):
         row = self.write_summary()
         totals, _ = trade_totals(self.symbol, START, START + DAY)

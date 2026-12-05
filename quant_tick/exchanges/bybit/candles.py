@@ -111,7 +111,16 @@ def fetch_bybit_candles(
             interval,
             category,
         )
-        page = result.get("list", [])
+        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+            raise TypeError("Bybit candles must contain a list")
+        if (
+            result.get("symbol", str(api_symbol).strip().upper())
+            != str(api_symbol).strip().upper()
+        ):
+            raise ValueError("Bybit candles returned an unexpected market")
+        if result.get("category", category) != category:
+            raise ValueError("Bybit candles returned an unexpected category")
+        page = result["list"]
         if not page:
             break
 

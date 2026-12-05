@@ -37,8 +37,8 @@ class DeribitFundingTest(SimpleTestCase):
 
         mocked.assert_called_once_with(
             "BTC-PERPETUAL",
-            int(timestamp_from.timestamp() * 1000) - 1,
-            int(timestamp_to.timestamp() * 1000) - 1,
+            int((timestamp_from - timedelta(minutes=30)).timestamp() * 1000) - 1,
+            int((timestamp_to - timedelta(minutes=30)).timestamp() * 1000) - 1,
         )
         self.assertEqual(list(result.index), [pd.Timestamp(timestamp_from)])
         row = result.iloc[0]
@@ -61,8 +61,10 @@ class DeribitFundingTest(SimpleTestCase):
                 timestamp_to,
             )
 
-        start_ms = int(timestamp_from.timestamp() * 1000)
-        first_end_ms = int((timestamp_from + timedelta(days=30)).timestamp() * 1000) - 1
+        raw_from = timestamp_from - timedelta(minutes=30)
+        raw_to = timestamp_to - timedelta(minutes=30)
+        start_ms = int(raw_from.timestamp() * 1000)
+        first_end_ms = int((raw_from + timedelta(days=30)).timestamp() * 1000) - 1
         self.assertEqual(
             mocked.call_args_list,
             [
@@ -70,7 +72,7 @@ class DeribitFundingTest(SimpleTestCase):
                 call(
                     "BTC-PERPETUAL",
                     first_end_ms,
-                    int(timestamp_to.timestamp() * 1000) - 1,
+                    int(raw_to.timestamp() * 1000) - 1,
                 ),
             ],
         )

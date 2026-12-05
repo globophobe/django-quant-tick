@@ -337,7 +337,9 @@ def has_zero_trade_candle(
     candle = filter_by_timestamp(candles, timestamp_from, timestamp_to)
     if not len(candle):
         return missing_candle_is_zero
-    return candle[key].sum() == 0
+    if "trades" in candle and candle["trades"].fillna(0).ne(0).any():
+        return False
+    return candle[key].notna().all() and candle[key].eq(0).all()
 
 
 def validate_aggregated_candles(

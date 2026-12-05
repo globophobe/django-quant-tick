@@ -35,15 +35,23 @@ def hyperliquid_funding(
     timestamp_to: datetime,
 ) -> DataFrame:
     """Fetch Hyperliquid perpetual funding events."""
-    start_ms = to_millis(timestamp_from)
-    end_ms = to_millis(timestamp_to)
+    fetch_from, fetch_to = HyperliquidFunding.fetch_window(timestamp_from, timestamp_to)
+    start_ms = to_millis(fetch_from)
+    end_ms = to_millis(fetch_to)
     if end_ms <= start_ms:
         return HyperliquidFunding.empty_frame(["funding_rate", "premium"])
 
     cursor = start_ms
     rows = []
     while cursor < end_ms:
-        data = get_hyperliquid_funding_response(api_symbol, cursor, end_ms)
+        data = get_hyperliquid_funding_response(api_symbol, cursor, end_ms - 1)
+        if not isinstance(data, list):
+            raise TypeError("Hyperliquid funding must be a list")
+        for item in data:
+            if item.get("coin", normalize_coin(api_symbol)) != normalize_coin(
+                api_symbol
+            ):
+                raise ValueError("Hyperliquid funding returned an unexpected market")
         if not data:
             break
         rows.extend(data)

@@ -53,8 +53,9 @@ def deribit_funding(
     timestamp_to: datetime,
 ) -> DataFrame:
     """Fetch Deribit funding."""
-    start_ms = to_millis(timestamp_from)
-    end_ms = to_millis(timestamp_to)
+    fetch_from, fetch_to = DeribitFunding.fetch_window(timestamp_from, timestamp_to)
+    start_ms = to_millis(fetch_from)
+    end_ms = to_millis(fetch_to)
     columns = [
         "funding_rate",
         "interest_8h",

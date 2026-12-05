@@ -34,7 +34,7 @@ def quantities(data):
         raise AuditUnavailable(
             "Missing or invalid volume/notional in saved state"
         ) from exc
-    if any(not value.is_finite() or value < 0 for value in values.values()):
+    if any(not value.is_finite() for value in values.values()):
         raise AuditUnavailable("Invalid volume/notional in saved state")
     return values
 

@@ -22,13 +22,12 @@ def phoenix_funding(
     """Convert hourly funding percentages to fractional rates at the hourly boundary.
 
     Response timestamps are seconds; request bounds are milliseconds. Preserve
-    the raw timestamp when the hourly snapshot lands slightly after the hour.
+    the raw timestamp when the hourly snapshot lands before or after the hour.
     """
     symbol = api_symbol.strip().upper()
     rows = []
     for start, end in iter_chunks(
-        timestamp_from,
-        timestamp_to,
+        *PhoenixFunding.fetch_window(timestamp_from, timestamp_to),
         value=PhoenixFunding.interval * (FUNDING_MAX_RESULTS - 1),
     ):
         result = get_phoenix_response(

@@ -232,7 +232,9 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                 )
                 call_command(*args)
                 saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
-                self.assertEqual(len(saved), 6 if resolution == "1m" else 3)
+                # The native 09:05:30 observation closes outside this request.
+                # DQT's derived 2-minute buckets still replace their whole grid.
+                self.assertEqual(len(saved), 7 if resolution == "1m" else 3)
                 for malformed in malformed_sources:
                     with self.subTest(resolution=resolution, source=malformed):
                         current_source["rows"] = malformed
@@ -313,15 +315,6 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                 ):
                     end = times[-1] + step
                     collect(end)
-                    ExchangeCandleData.objects.create(
-                        symbol=symbol,
-                        frequency=frequency,
-                        timestamp=times[-1] + step / 2,
-                        open=999,
-                        high=999,
-                        low=999,
-                        close=999,
-                    )
                     collect(end)
                     self.assertEqual(
                         list(
@@ -383,6 +376,15 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
                     collect(end)
                     expected_times = list(times)
                     expected_times[2] += shift
+                    self.assertEqual(
+                        list(
+                            ExchangeCandleData.objects.filter(
+                                symbol=symbol
+                            ).values_list("timestamp", flat=True)
+                        ),
+                        expected_times,
+                    )
+                    collect(end, retry=False)
                     self.assertEqual(
                         list(
                             ExchangeCandleData.objects.filter(

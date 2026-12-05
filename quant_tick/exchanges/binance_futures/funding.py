@@ -81,17 +81,27 @@ def binance_futures_funding(
     if timestamp_to <= timestamp_from:
         return BinanceFuturesFunding.empty_frame(columns)
 
-    cursor = timestamp_from
+    cursor, fetch_to = BinanceFuturesFunding.fetch_window(
+        timestamp_from, timestamp_to, interval=funding_interval
+    )
     rows = []
-    while cursor < timestamp_to:
+    while cursor < fetch_to:
         url = (
             f"{API_URL}/fundingRate"
             f"?symbol={str(api_symbol).strip()}"
             f"&startTime={format_binance_funding_timestamp(cursor)}"
-            f"&endTime={format_binance_funding_timestamp(timestamp_to)}"
+            f"&endTime={format_binance_funding_timestamp(fetch_to) - 1}"
             f"&limit={BINANCE_FUNDING_MAX_RESULTS}"
         )
         data = get_binance_funding_response(url)
+        if not isinstance(data, list):
+            raise TypeError("Binance funding must be a list")
+        for item in data:
+            if (
+                item.get("symbol", str(api_symbol).strip().upper())
+                != str(api_symbol).strip().upper()
+            ):
+                raise ValueError("Binance funding returned an unexpected market")
         if not data:
             break
         rows.extend(data)

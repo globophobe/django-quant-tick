@@ -56,6 +56,10 @@ class PhoenixTrades(ExchangeREST):
         parsed = []
         occurrences = Counter()
         for index, row in enumerate(data):
+            if any(
+                isinstance(row[key], bool) for key in ("price", "baseQty", "quoteQty")
+            ):
+                raise ValueError("Phoenix fill has a Boolean instead of a number")
             price = Decimal(row["price"])
             base = Decimal(row["baseQty"])
             quote = Decimal(row["quoteQty"])

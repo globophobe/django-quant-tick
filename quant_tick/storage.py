@@ -521,8 +521,10 @@ def _coverage_totals(candle: dict | None) -> dict[str, Decimal]:
 
 
 def _matching_totals(actual, expected, *, complete=True):
+    # Signed quantities are not monotonic: a larger total cannot prove coverage.
     return all(
-        (not complete and actual[key] >= value) or is_decimal_close(actual[key], value)
+        (not complete and 0 <= value <= actual[key])
+        or is_decimal_close(actual[key], value)
         for key, value in expected.items()
     )
 

@@ -11,7 +11,6 @@ from quant_tick.exchanges.api import candles_api
 from quant_tick.exchanges.coinbase.candles import (
     coinbase_candles,
     fetch_coinbase_candles,
-    get_coinbase_candle_pagination_id,
     get_coinbase_fetch_granularity,
 )
 
@@ -72,77 +71,31 @@ class CoinbaseCandleTest(SimpleTestCase):
         self.assertEqual(candle.close, Decimal(3))
         self.assertEqual(candle.notional, Decimal(20))
 
-    def test_get_coinbase_candle_pagination_id_steps_to_oldest_candle(self):
-        timestamp = datetime(2026, 4, 1, 5, tzinfo=UTC)
-
-        pagination_id = get_coinbase_candle_pagination_id(timestamp)
-
-        self.assertEqual(pagination_id, timestamp)
-
-    def test_fetch_coinbase_candles_backfills_with_iter_api(self):
-        timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 1, 6, tzinfo=UTC)
-        results = [
-            [
-                int((timestamp_from + pd.Timedelta("5h59min")).timestamp()),
-                "0",
-                "4",
-                "3",
-                "3.5",
-                "12",
-            ],
-            [
-                int((timestamp_from + pd.Timedelta("5h")).timestamp()),
-                "0",
-                "3",
-                "2.5",
-                "2.75",
-                "7",
-            ],
-            [
-                int((timestamp_from + pd.Timedelta("4h59min")).timestamp()),
-                "0",
-                "2",
-                "1",
-                "1.5",
-                "10",
-            ],
-            [
-                int(timestamp_from.timestamp()),
-                "0",
-                "1",
-                "0.5",
-                "0.75",
-                "5",
-            ],
+    def test_fetch_visits_older_windows_after_sparse_or_empty_pages(self):
+        start = datetime(2026, 4, 1, tzinfo=UTC)
+        end = start + pd.Timedelta("15h")
+        rows = [[int(start.timestamp()), "0", "1", "0.5", "0.75", "5"]]
+        recent = [
+            [int((end - pd.Timedelta("2min")).timestamp()), "0", "4", "3", "3.5", "12"]
         ]
-
-        with patch(
-            "quant_tick.exchanges.coinbase.candles.iter_api",
-            return_value=(results, False, timestamp_from),
-        ) as mocked:
-            result = fetch_coinbase_candles(
-                "BTC-USD",
-                timestamp_from,
-                timestamp_to,
-                granularity=60,
-            )
-
-        mocked.assert_called_once()
-        self.assertEqual(mocked.call_args.kwargs["timestamp_from"], timestamp_from)
+        with (
+            patch(
+                "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
+                side_effect=[recent, [], rows],
+            ) as request,
+            patch("quant_tick.exchanges.coinbase.candles.MIN_ELAPSED_PER_REQUEST", 0),
+        ):
+            result = fetch_coinbase_candles("BTC-USD", start, end, granularity=60)
+        self.assertEqual(list(result.index), [start, end - pd.Timedelta("2min")])
+        self.assertEqual(result.notional.tolist(), [Decimal(5), Decimal(12)])
         self.assertEqual(
-            mocked.call_args.kwargs["pagination_id"],
-            timestamp_to,
-        )
-        terminal_page = mocked.call_args.kwargs["is_terminal_page"]
-        self.assertFalse(terminal_page(results))
-        self.assertEqual(
-            list(result.index),
             [
-                timestamp_from,
-                timestamp_from + pd.Timedelta("4h59min"),
-                timestamp_from + pd.Timedelta("5h"),
-                timestamp_from + pd.Timedelta("5h59min"),
+                (call.kwargs["timestamp_from"], call.kwargs["pagination_id"])
+                for call in request.call_args_list
+            ],
+            [
+                (start + pd.Timedelta(hours=hour), start + pd.Timedelta(hours=hour + 5))
+                for hour in (10, 5, 0)
             ],
         )
 

@@ -883,6 +883,35 @@ class TradeStorageConcurrencyTest(
                     finer.refresh_from_db()
                     self.assertEqual(finer.json_data["candle"]["volume"], Decimal(100))
 
+    def test_partial_signed_summaries_require_matching_totals_before_cleanup(self):
+        for frequency in (Frequency.HOUR, Frequency.DAY):
+            for field in ("volume", "notional"):
+                with self.subTest(frequency=frequency, field=field):
+                    symbol = self.get_symbol(save_raw=False)
+                    start = self.timestamp_from
+                    end = start + pd.Timedelta(minutes=frequency)
+                    totals = {"ticks": 1, "volume": 100, "notional": 1, field: -30}
+                    finer = TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start,
+                        frequency=1,
+                        ok=True,
+                        json_data={"candle": totals},
+                    )
+                    covering = TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start,
+                        frequency=frequency,
+                        ok=True,
+                        json_data={"candle": totals | {field: -10}},
+                    )
+                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
+                    self.assertTrue(TradeData.objects.filter(pk=finer.pk).exists())
+                    covering.json_data = {"candle": totals}
+                    covering.save(update_fields=["json_data"])
+                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 1)
+                    self.assertFalse(TradeData.objects.filter(pk=finer.pk).exists())
+
     def test_daily_cleanup_combines_disjoint_and_overlapping_summary_coverage(self):
         for overlap in (False, True):
             for complete in (False, True):
@@ -967,7 +996,7 @@ class TradeStorageConcurrencyTest(
 
     def test_cleanup_skips_malformed_file_and_continues_to_next_hour(self):
         symbol = self.get_symbol()
-        start = self.timestamp_from
+        start = self.timestamp_from - pd.Timedelta(days=1)
         finer = []
         for hour in range(2):
             at = start + pd.Timedelta(hours=hour)

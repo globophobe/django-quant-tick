@@ -154,6 +154,13 @@ def native_hyperliquid_candles(
             cursor,
             chunk_end,
         )
+        if not isinstance(data, list):
+            raise TypeError("Hyperliquid candles must be a list")
+        for item in data:
+            if item.get("s", normalize_coin(api_symbol)) != normalize_coin(api_symbol):
+                raise ValueError("Hyperliquid candles returned an unexpected market")
+            if item.get("i", interval) != interval:
+                raise ValueError("Hyperliquid candles returned an unexpected interval")
         if not data:
             cursor = chunk_end
             continue

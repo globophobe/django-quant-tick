@@ -71,6 +71,96 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def test_recent_zero_quantity_fill_is_collected_when_trade_count_is_nonzero(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        with (
+            patch(
+                "quant_tick.controllers.rest.get_current_time",
+                return_value=start + timedelta(minutes=20),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal(0)], "trades": [1]}, index=[start]
+                ),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={
+                    "data": [fill(start, base="0", quote="0")],
+                    "hasMore": False,
+                },
+            ) as request,
+        ):
+            api(symbol, start, end)
+            request.assert_called_once()
+            for retry in (False, True):
+                api(symbol, start, end, retry=retry)
+                saved = TradeData.objects.get(symbol=symbol)
+                self.assertTrue(saved.ok)
+                self.assertEqual(saved.json_data["candle"]["ticks"], 1)
+                self.assertEqual(
+                    saved.get_data_frame("raw_data").price.tolist(), [Decimal(1000)]
+                )
+
+    def test_boolean_fill_numbers_cannot_replace_numeric_observations(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        row = fill(start)
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal("0.2")]}, index=[start]
+                ),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": [row], "hasMore": False},
+            ),
+        ):
+            api(symbol, start, end, retry=True)
+            before = list(TradeData.objects.filter(symbol=symbol).values())
+            for key in ("price", "baseQty", "quoteQty"):
+                for boolean in (False, True):
+                    with self.subTest(key=key, boolean=boolean):
+                        old = row[key]
+                        row[key] = boolean
+                        with self.assertRaisesRegex(ValueError, "Boolean"):
+                            api(symbol, start, end, retry=True)
+                        row[key] = old
+                        self.assertEqual(
+                            list(TradeData.objects.filter(symbol=symbol).values()),
+                            before,
+                        )
+                        self.assertEqual(
+                            TradeData.objects.get(symbol=symbol)
+                            .get_data_frame("raw_data")
+                            .price.tolist(),
+                            [Decimal(1000)],
+                        )
+            row["price"] = 0
+            api(symbol, start, end, retry=True)
+            self.assertEqual(
+                TradeData.objects.get(symbol=symbol)
+                .get_data_frame("raw_data")
+                .price.tolist(),
+                [Decimal(0)],
+            )
+
     def test_collection_preserves_reported_prices_and_signed_quantities(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         end = start + timedelta(minutes=1)

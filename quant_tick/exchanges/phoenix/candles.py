@@ -56,6 +56,8 @@ def phoenix_candles(
                 "enableExternalSource": "false",
             },
         )
+        if not isinstance(data, list):
+            raise TypeError("Phoenix candles must be a list")
         for candle in data:
             timestamp = datetime.fromtimestamp(candle["time"] / 1000, tz=UTC)
             if not start <= timestamp < end or timestamp + interval > timestamp_to:
