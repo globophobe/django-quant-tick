@@ -557,6 +557,33 @@ class FundingIntervalRefreshTest(BaseSymbolTest, TestCase):
                 [{"symbol": "BTCUSDT", "fundingIntervalHours": 4}],
                 4,
             ),
+            (
+                Exchange.BINANCE_FUTURES,
+                "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response",
+                [{"fundingIntervalHours": 1}],
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 1}],
+                1,
+            ),
+            (
+                Exchange.BINANCE_FUTURES,
+                "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response",
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 1.5}],
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 4}],
+                4,
+            ),
+            (
+                Exchange.BYBIT_LINEAR,
+                "quant_tick.exchanges.bybit.funding.get_bybit_result",
+                {
+                    "category": "linear",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": 90.5}],
+                },
+                {
+                    "category": "linear",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": 480}],
+                },
+                8,
+            ),
         ):
             with self.subTest(exchange=exchange):
                 symbol = self.get_symbol(

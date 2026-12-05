@@ -58,9 +58,18 @@ def get_binance_futures_funding_interval(api_symbol: str) -> timedelta:
     rows = get_binance_funding_response(f"{API_URL}/fundingInfo")
     if not isinstance(rows, list):
         raise TypeError("Binance funding metadata must be a list")
+    if any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("symbol"), str)
+        or not item["symbol"].strip()
+        for item in rows
+    ):
+        raise ValueError("Binance funding override lacks its market symbol")
     matching = [item for item in rows if item.get("symbol") == symbol]
     if not matching:
         return BINANCE_DEFAULT_FUNDING_INTERVAL
+    if len(matching) != 1:
+        raise ValueError(f"Binance funding interval is ambiguous for {symbol}.")
 
     try:
         hours = funding_integer(

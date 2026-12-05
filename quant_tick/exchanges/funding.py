@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 from pandas import DataFrame
@@ -7,10 +8,16 @@ from quant_tick.lib import filter_by_timestamp, iter_missing
 
 
 def funding_integer(value: object, *, field: str = "Funding timestamp") -> int:
-    """Decode an integer wire field without treating a JSON Boolean as 0 or 1."""
+    """Decode an integer wire field without Boolean coercion or truncation."""
     if isinstance(value, bool):
         raise TypeError(f"{field} must be numeric, not Boolean")
-    return int(value)
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"{field} must be an integer") from exc
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError(f"{field} must be an integer")
+    return int(number)
 
 
 class ExchangeFunding:
