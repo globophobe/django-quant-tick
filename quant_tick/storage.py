@@ -542,12 +542,19 @@ def _frame_coverage_totals(frame, partition):
     return _coverage_totals(aggregate_candle(frame) if len(frame) else None)
 
 
-def _summed_coverage(rows):
+def _matching_summary_coverage(covering, rows):
     totals = _coverage_totals(None)
+    complete = _complete_coverage(covering, rows)
     for row in rows:
         for key, value in _coverage_totals((row.json_data or {}).get("candle")).items():
             totals[key] += value
-    return totals
+            # Keep signed inputs visible even when their combined total is positive.
+            complete |= value < 0
+    return _matching_totals(
+        _coverage_totals((covering.json_data or {}).get("candle")),
+        totals,
+        complete=complete,
+    )
 
 
 def _complete_coverage(covering, rows):
@@ -616,17 +623,9 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
         selected.append(row)
     for parent in selected:
         children = nested.get(parent.pk, [])
-        if children and not _matching_totals(
-            _coverage_totals((parent.json_data or {}).get("candle")),
-            _summed_coverage(children),
-            complete=_complete_coverage(parent, children),
-        ):
+        if children and not _matching_summary_coverage(parent, children):
             return False
-    return _matching_totals(
-        totals,
-        _summed_coverage(selected),
-        complete=_complete_coverage(covering, selected),
-    )
+    return _matching_summary_coverage(covering, selected)
 
 
 def _clean_overlapping_trade_data_rows(

@@ -348,7 +348,7 @@ def validate_aggregated_candles(
     *,
     missing_candles_are_zero: bool = False,
 ) -> bool | None:
-    """Validate data_frame with candles from Exchange API."""
+    """Compare collected quantities and available trade counts to venue candles."""
     if not len(exchange_candles):
         if missing_candles_are_zero and not len(aggregated_candles):
             return True
@@ -360,6 +360,14 @@ def validate_aggregated_candles(
         key = "volume"
     else:
         raise NotImplementedError
+
+    if "trades" in exchange_candles:
+        counts = exchange_candles.trades.dropna()
+        actual = aggregated_candles.get("ticks", pd.Series(dtype=int)).reindex(
+            counts.index, fill_value=0
+        )
+        if not actual.eq(counts).all():
+            return False
 
     ok = None
     if len(aggregated_candles):

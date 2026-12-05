@@ -1,6 +1,7 @@
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from itertools import product
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -884,33 +885,54 @@ class TradeStorageConcurrencyTest(
                     self.assertEqual(finer.json_data["candle"]["volume"], Decimal(100))
 
     def test_partial_signed_summaries_require_matching_totals_before_cleanup(self):
-        for frequency in (Frequency.HOUR, Frequency.DAY):
-            for field in ("volume", "notional"):
-                with self.subTest(frequency=frequency, field=field):
-                    symbol = self.get_symbol(save_raw=False)
-                    start = self.timestamp_from
-                    end = start + pd.Timedelta(minutes=frequency)
-                    totals = {"ticks": 1, "volume": 100, "notional": 1, field: -30}
-                    finer = TradeData.objects.create(
+        for frequency, field, (values, conflict) in product(
+            (Frequency.HOUR, Frequency.DAY),
+            ("volume", "notional"),
+            (([-30], -10), ([-100, 200], 120)),
+        ):
+            with self.subTest(frequency=frequency, field=field, values=values):
+                symbol = self.get_symbol(save_raw=False)
+                start = self.timestamp_from
+                end = start + pd.Timedelta(minutes=frequency)
+                totals = {
+                    "ticks": len(values),
+                    "volume": 100 * len(values),
+                    "notional": len(values),
+                    field: sum(values),
+                }
+                finer = [
+                    TradeData.objects.create(
                         symbol=symbol,
-                        timestamp=start,
+                        timestamp=start + pd.Timedelta(minutes=i),
                         frequency=1,
                         ok=True,
-                        json_data={"candle": totals},
+                        json_data={
+                            "candle": {
+                                "ticks": 1,
+                                "volume": 100,
+                                "notional": 1,
+                                field: value,
+                            }
+                        },
                     )
-                    covering = TradeData.objects.create(
-                        symbol=symbol,
-                        timestamp=start,
-                        frequency=frequency,
-                        ok=True,
-                        json_data={"candle": totals | {field: -10}},
-                    )
-                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
-                    self.assertTrue(TradeData.objects.filter(pk=finer.pk).exists())
-                    covering.json_data = {"candle": totals}
-                    covering.save(update_fields=["json_data"])
-                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 1)
-                    self.assertFalse(TradeData.objects.filter(pk=finer.pk).exists())
+                    for i, value in enumerate(values)
+                ]
+                covering = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=frequency,
+                    ok=True,
+                    json_data={"candle": totals | {field: conflict}},
+                )
+                existing = TradeData.objects.filter(pk__in=[row.pk for row in finer])
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
+                self.assertEqual(existing.count(), len(values))
+                covering.json_data = {"candle": totals}
+                covering.save(update_fields=["json_data"])
+                self.assertEqual(
+                    clean_trade_data_overlaps(symbol, start, end), len(values)
+                )
+                self.assertFalse(existing.exists())
 
     def test_daily_cleanup_combines_disjoint_and_overlapping_summary_coverage(self):
         for overlap in (False, True):

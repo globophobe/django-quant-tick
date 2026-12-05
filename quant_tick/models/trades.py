@@ -575,7 +575,7 @@ class TradeData(AbstractDataStorage):
     ) -> bool | None:
         """Return minute-candle agreement for ``TradeData.ok``.
 
-        ``False`` reports a quantity mismatch, not proof of collector loss.
+        ``False`` reports a quantity or reported trade-count mismatch.
         For Binance futures' known aggregate-boundary limitation, see
         ``quant_tick.exchanges.binance_futures.base.BinanceFuturesMixin``.
         """

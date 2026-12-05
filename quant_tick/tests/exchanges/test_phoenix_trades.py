@@ -71,6 +71,54 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def test_missing_zero_quantity_fill_remains_retryable(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        with (
+            patch(
+                "quant_tick.controllers.rest.get_current_time",
+                return_value=start + timedelta(minutes=20),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal("0.1")], "trades": [2]}, index=[start]
+                ),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": [fill(start)], "hasMore": False},
+            ) as request,
+        ):
+            api(symbol, start, end)
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertFalse(saved.ok)
+            self.assertEqual(saved.json_data["candle"]["ticks"], 1)
+            request.return_value = {
+                "data": [
+                    fill(
+                        start + timedelta(seconds=1),
+                        base="0",
+                        quote="0",
+                        signature="zero-fill",
+                    ),
+                    fill(start),
+                ],
+                "hasMore": False,
+            }
+            api(symbol, start, end, retry=True)
+            self.assertEqual(request.call_count, 2)
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertTrue(saved.ok)
+            self.assertEqual(saved.json_data["candle"]["ticks"], 2)
+            self.assertEqual(len(saved.get_data_frame("raw_data")), 2)
+
     def test_recent_zero_quantity_fill_is_collected_when_trade_count_is_nonzero(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         end = start + timedelta(minutes=1)
