@@ -691,6 +691,68 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
 class TradeStorageConcurrencyTest(
     BaseRandomTradeTest, BaseSymbolTest, TransactionTestCase
 ):
+    def test_cleanup_preserves_original_trade_prices_until_the_file_matches(self):
+        for field in (FileData.RAW, FileData.AGGREGATED):
+            with self.subTest(field=field):
+                symbol = self.get_symbol(
+                    save_raw=field == FileData.RAW,
+                    save_aggregated=field == FileData.AGGREGATED,
+                )
+                start = self.timestamp_from
+                original = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=start + pd.Timedelta(seconds=i),
+                            price=Decimal(price),
+                            notional=Decimal(1),
+                            tick_rule=1,
+                        )
+                        for i, price in enumerate((90, 110))
+                    ]
+                )
+                extra = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=start + pd.Timedelta(minutes=2),
+                            price=Decimal(100),
+                            notional=Decimal(1),
+                            tick_rule=1,
+                        )
+                    ]
+                )
+                altered = original.assign(price=Decimal(100), volume=Decimal(100))
+                covering_frame = pd.concat([altered, extra], ignore_index=True)
+                finer = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=1,
+                    ok=True,
+                    json_data={"candle": aggregate_candle(original)},
+                    **{field: TradeData.prepare_data(original)},
+                )
+                covering = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=60,
+                    ok=True,
+                    json_data={"candle": aggregate_candle(covering_frame)},
+                    **{field: TradeData.prepare_data(covering_frame)},
+                )
+                end = start + pd.Timedelta(hours=1)
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
+                finer.refresh_from_db()
+                self.assertEqual(finer.get_data_frame(field).price.tolist(), [90, 110])
+                repaired = pd.concat([original, extra], ignore_index=True)
+                covering.json_data = {"candle": aggregate_candle(repaired)}
+                getattr(covering, field).save(
+                    "repaired.parquet", TradeData.prepare_data(repaired), save=True
+                )
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 1)
+                self.assertFalse(TradeData.objects.filter(pk=finer.pk).exists())
+                self.assertEqual(
+                    covering.get_data_frame(field).price.tolist(), [90, 110, 100]
+                )
+
     def test_overlap_cleanup_requires_validated_coverage_for_each_file_type(self):
         for covering, frequency, count in (
             (Frequency.HOUR, Frequency.MINUTE, 60),

@@ -570,8 +570,29 @@ def _complete_coverage(covering, rows):
     )
 
 
+def _matching_trade_observations(actual, expected):
+    """Preserve ordered observations, ignoring partition-local row identifiers."""
+    if len(actual) != len(expected):
+        return False
+    frames = [frame.reset_index(drop=True).copy() for frame in (actual, expected)]
+    for frame in frames:
+        if "totalTicks" not in frame:
+            frame["ticks"] = frame.ticks.fillna(1) if "ticks" in frame else 1
+    actual, expected = frames
+    columns = [key for key in expected.columns if key not in {"uid", "index", "symbol"}]
+    if not set(columns).issubset(actual.columns):
+        return False
+    actual, expected = actual[columns], expected[columns]
+    return (
+        (actual.eq(expected) | (actual.isna() & expected.isna()))
+        .fillna(False)
+        .all()
+        .all()
+    )
+
+
 def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) -> bool:
-    """Verify each finer interval, combining disjoint hours and minutes once."""
+    """Verify finer observations and summaries before discarding their copies."""
     totals = _coverage_totals((covering.json_data or {}).get("candle"))
     verified = sorted(
         (row for row in finer if row.ok is True),
@@ -607,6 +628,10 @@ def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) ->
                 if not _matching_totals(
                     _frame_coverage_totals(subset, row),
                     _coverage_totals((row.json_data or {}).get("candle")),
+                ):
+                    return False
+                if getattr(row, field).name and not _matching_trade_observations(
+                    subset, row.get_data_frame(field)
                 ):
                     return False
         file_coverage = True
@@ -729,10 +754,10 @@ def clean_trade_data_overlaps(
 ) -> int:
     """Delete finer rows only under validated coverage for every stored file type.
 
-    Recheck the covering row under lock. Every stored file type must survive, and
-    Files must match saved quantity, value and trade counts in every verified
-    finer interval. Disjoint hourly and minute summaries combine as one coverage;
-    overlapping summaries must agree before deleting either observation.
+    Recheck the covering row under lock. Covering files must preserve each finer
+    file's ordered observations as well as its saved quantity, value and counts.
+    Disjoint hourly and minute summaries combine as one coverage; overlapping
+    summaries must agree before deleting either observation.
     """
     logger.info(_("Checking overlapping trade data rows"))
 
