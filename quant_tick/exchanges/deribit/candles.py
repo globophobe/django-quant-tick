@@ -120,7 +120,10 @@ def fetch_deribit_candles(
             raise ValueError(f"Deribit candle arrays differ in length: {lengths}")
         if any(isinstance(value, bool) for value in columns["timestamp"]):
             raise TypeError("Deribit candle timestamp must be numeric, not Boolean")
-        if any(timestamp > chunk_end for timestamp in columns["timestamp"]):
+        if any(
+            timestamp > chunk_end or timestamp + interval_ms <= chunk_start
+            for timestamp in columns["timestamp"]
+        ):
             raise ValueError("Deribit candle response exceeds its requested window")
         # Deribit repeats the containing candle when a page starts mid-candle.
         rows.extend(

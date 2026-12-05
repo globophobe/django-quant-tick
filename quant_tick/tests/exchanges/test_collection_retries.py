@@ -556,6 +556,103 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                     )
                     self.assertFalse(self.market.calls)
 
+    def test_predecessor_does_not_hide_a_completed_hour_after_a_phase_change(self):
+        start = START + 10 * HOUR
+        for exchange in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(exchange=exchange):
+                self.market.set_candles(start - 59 * MINUTE, 1, HOUR)
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start - HOUR,
+                    start + MINUTE,
+                    resolution="1h",
+                )
+                self.market.candles[ms(start)] = ("100", "105", "95", "102")
+                self.market.calls.clear()
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start,
+                    start + HOUR,
+                    retry=False,
+                    resolution="1h",
+                )
+                self.assertTrue(self.market.calls)
+                self.assertTrue(self.candles(exchange).filter(timestamp=start).exists())
+
+    def test_complete_native_hours_across_a_minute_boundary_do_not_refetch(self):
+        start = START + 9 * HOUR + 29 * MINUTE
+        first = start + MINUTE - pd.Timedelta(seconds=1)
+        for exchange in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(exchange=exchange):
+                self.market.set_candles(first + pd.Timedelta(seconds=1), 3, HOUR)
+                self.market.candles[ms(first)] = self.market.candles.pop(
+                    ms(first + pd.Timedelta(seconds=1))
+                )
+                self.collect(
+                    "exchange_candles",
+                    exchange,
+                    start,
+                    start + 181 * MINUTE,
+                    resolution="1h",
+                )
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect(
+                        "exchange_candles",
+                        exchange,
+                        start,
+                        start + 181 * MINUTE,
+                        retry=False,
+                        resolution="1h",
+                    )
+                    self.assertFalse(self.market.calls)
+
+    def test_unrelated_candle_responses_preserve_saved_history(self):
+        for exchange in (
+            Exchange.DERIBIT,
+            Exchange.PHOENIX,
+            Exchange.HYPERLIQUID,
+            Exchange.BINANCE,
+            Exchange.BINANCE_FUTURES,
+        ):
+            with self.subTest(exchange=exchange):
+                self.market.set_candles(START, 2)
+                self.collect("exchange_candles", exchange, START, START + 2 * MINUTE)
+                before = list(self.candles(exchange).values())
+                original = self.market.choose
+
+                def outside(lo, hi, key, exchange=exchange, original=original):
+                    shift = -24 * HOUR if exchange == Exchange.DERIBIT else 24 * HOUR
+                    return [
+                        (ts + int(shift.total_seconds() * 1000), *values)
+                        for ts, *values in original(ms(START), ms(START + MINUTE), key)
+                    ]
+
+                with (
+                    patch.object(self.market, "choose", side_effect=outside),
+                    self.assertRaises(ValueError),
+                ):
+                    self.collect(
+                        "exchange_candles", exchange, START, START + 2 * MINUTE
+                    )
+                self.assertEqual(list(self.candles(exchange).values()), before)
+
+    def test_boolean_bybit_success_code_preserves_saved_candles(self):
+        exchange = Exchange.BYBIT_LINEAR
+        self.market.set_candles(START, 2)
+        self.collect("exchange_candles", exchange, START, START + 2 * MINUTE)
+        before = list(self.candles(exchange).values())
+        response = self.market.reply(
+            "GET",
+            "https://bybit.test/kline",
+            {"retCode": False, "result": {"list": []}},
+        )
+        with patch("httpx2.get", return_value=response), self.assertRaises(TypeError):
+            self.collect("exchange_candles", exchange, START, START + 2 * MINUTE)
+        self.assertEqual(list(self.candles(exchange).values()), before)
+
     def test_native_gap_planning_finds_an_interior_shifted_hour(self):
         start = START + 9 * HOUR + 30 * MINUTE
         for exchange in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):

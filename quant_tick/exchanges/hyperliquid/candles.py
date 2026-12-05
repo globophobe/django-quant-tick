@@ -178,6 +178,16 @@ def native_hyperliquid_candles(
                 raise ValueError("Hyperliquid candles returned an unexpected market")
             if item.get("i", interval) != interval:
                 raise ValueError("Hyperliquid candles returned an unexpected interval")
+            opening = int(item["t"])
+            closing = opening + interval_ms
+            if interval == "1M":
+                closing = to_millis(
+                    pd.Timestamp(opening, unit="ms", tz="UTC") + pd.DateOffset(months=1)
+                )
+            if opening > chunk_end or closing <= cursor:
+                raise ValueError(
+                    "Hyperliquid candle response exceeds its requested window"
+                )
         if not data:
             cursor = chunk_end
             continue

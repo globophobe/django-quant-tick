@@ -132,7 +132,11 @@ def check_exchange(symbol, start, totals, reference):
         and actual == expected == 0
         and "volume" in reference
         and pd.notna(reference.iloc[0]["volume"])
-        and not is_decimal_close(totals["volume"], reference.iloc[0]["volume"])
+        and (
+            not is_decimal_close(totals["volume"], reference.iloc[0]["volume"])
+            or saved.empty
+            and totals["volume"] != reference.iloc[0]["volume"]
+        )
     ):
         key = "volume"
         actual, expected = totals[key], reference.iloc[0][key]

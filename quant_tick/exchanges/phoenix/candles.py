@@ -62,6 +62,8 @@ def phoenix_candles(
             if isinstance(candle["time"], bool):
                 raise TypeError("Phoenix candle timestamp must be numeric, not Boolean")
             timestamp = datetime.fromtimestamp(candle["time"] / 1000, tz=UTC)
+            if timestamp >= end or timestamp + interval <= start:
+                raise ValueError("Phoenix candle response exceeds its requested window")
             if not start <= timestamp < end or timestamp + interval > timestamp_to:
                 continue
             if candle.get("externalSource"):

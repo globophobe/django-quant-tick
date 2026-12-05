@@ -127,6 +127,8 @@ def fetch_binance_format_candles(
         }
         for result in results
     ]
+    if any(candle["timestamp"] > ts_to for candle in candles):
+        raise ValueError("Binance candle response exceeds its requested window")
     filtered_candles = [
         candle for candle in candles if candle["timestamp"] >= timestamp_from
     ]

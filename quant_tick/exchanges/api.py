@@ -505,13 +505,24 @@ def exchange_candles(
         # interval or create a perpetual hole in an already collected series.
         gaps = []
         covered_until = timestamp_from
+        completed = False
         for timestamp in sorted(existing):
-            opening = timestamp.replace(second=0, microsecond=0)
+            opening = (timestamp + timedelta(seconds=30)).replace(
+                second=0, microsecond=0
+            )
+            if timestamp.replace(second=0, microsecond=0) <= covered_until < opening:
+                covered_until = opening
+            completed |= (
+                timestamp_from <= opening and opening + interval <= timestamp_to
+            )
             if opening > covered_until and covered_until + interval <= timestamp_to:
                 gaps.append((covered_until, min(opening + interval, timestamp_to)))
             covered_until = max(covered_until, opening + interval)
         if covered_until + interval <= timestamp_to:
             gaps.append((covered_until, timestamp_to))
+        # A predecessor alone cannot account for a completed candle in this range.
+        if not completed and timestamp_from + interval <= timestamp_to:
+            gaps = [(timestamp_from, timestamp_to)]
         windows = []
         for ts_from, ts_to in gaps:
             ts_from = max(timestamp_from, ts_from - interval)
