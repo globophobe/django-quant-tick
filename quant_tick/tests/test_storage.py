@@ -691,6 +691,115 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
 class TradeStorageConcurrencyTest(
     BaseRandomTradeTest, BaseSymbolTest, TransactionTestCase
 ):
+    def test_fileless_partial_coverage_keeps_side_totals_and_first_trade_constraints(
+        self,
+    ):
+        for conflict in ("sell_quantity", "empty_first_minute", "later_first_trade"):
+            with self.subTest(conflict=conflict):
+                symbol = self.get_symbol(save_raw=False)
+                start, end = (
+                    self.timestamp_from,
+                    self.timestamp_from + pd.Timedelta(hours=1),
+                )
+                minute_at = start + pd.Timedelta(minutes=30)
+                trades = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=minute_at + pd.Timedelta(seconds=i + 5),
+                            price=Decimal(100),
+                            notional=Decimal(1),
+                            tick_rule=-1,
+                        )
+                        for i in range(2)
+                    ]
+                )
+                extra = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=start + pd.Timedelta(minutes=40),
+                            price=Decimal(100),
+                            notional=Decimal(1),
+                            tick_rule=1,
+                        )
+                    ]
+                )
+                correct = aggregate_candle(
+                    pd.concat([trades, extra], ignore_index=True)
+                )
+                payload = aggregate_candle(trades)
+                altered = dict(correct)
+                if conflict == "sell_quantity":
+                    altered.update(volume=Decimal(500), notional=Decimal(5))
+                elif conflict == "empty_first_minute":
+                    payload = None
+                else:
+                    payload["timestamp"] = minute_at + pd.Timedelta(seconds=35)
+                finer = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=minute_at,
+                    frequency=1,
+                    ok=True,
+                    json_data={"candle": payload} if payload else None,
+                )
+                covering = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=60,
+                    ok=True,
+                    json_data={"candle": altered},
+                )
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
+                self.assertTrue(TradeData.objects.filter(pk=finer.pk).exists())
+                finer.json_data = {"candle": aggregate_candle(trades)}
+                finer.save(update_fields=["json_data"])
+                covering.json_data = {"candle": correct}
+                covering.save(update_fields=["json_data"])
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 1)
+
+    def test_fileless_partial_coverage_does_not_invent_positive_price_boundaries(self):
+        for prices in ((0, 100, 110), (90, 100, 0)):
+            with self.subTest(prices=prices):
+                symbol = self.get_symbol(save_raw=False)
+                start, end = (
+                    self.timestamp_from,
+                    self.timestamp_from + pd.Timedelta(hours=1),
+                )
+                frames = []
+                for i, price in enumerate(prices):
+                    at = start + pd.Timedelta(
+                        minutes=i + (57 if prices[-1] == 0 else 0)
+                    )
+                    frame = pd.DataFrame(
+                        [
+                            self.get_random_trade(
+                                timestamp=at,
+                                price=Decimal(100),
+                                notional=Decimal(1),
+                                tick_rule=1,
+                            )
+                        ]
+                    )
+                    frame["price"] = frame["volume"] = Decimal(price)
+                    frames.append(frame)
+                    if i != 1:
+                        TradeData.objects.create(
+                            symbol=symbol,
+                            timestamp=at,
+                            frequency=1,
+                            ok=True,
+                            json_data={"candle": aggregate_candle(frame)},
+                        )
+                TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=60,
+                    ok=True,
+                    json_data={
+                        "candle": aggregate_candle(pd.concat(frames, ignore_index=True))
+                    },
+                )
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 2)
+
     def test_fileless_cleanup_preserves_sell_counts_and_adjacent_variance(self):
         for conflict in ("sells", "variance"):
             with self.subTest(conflict=conflict):

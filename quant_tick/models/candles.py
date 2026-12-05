@@ -1,8 +1,11 @@
 import logging
+import pickle
 import re
 from collections.abc import Callable, Generator, Iterator
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
+from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
@@ -20,6 +23,7 @@ from quant_tick.lib import (
     merge_cache,
     parse_datetime,
 )
+from quant_tick.lib.candles import variance_prices
 from quant_tick.lib.volume_brackets import parse_volume_brackets
 
 from .base import AbstractCodeName, BigDecimalField, JSONField
@@ -170,8 +174,53 @@ class Candle(AbstractCodeName, PolymorphicModel):
         Callbacks allow gaps up to max_gap; larger gaps stop iteration. Error
         logs report both cases to Sentry. Cache endpoints record processed
         partitions, not continuous coverage. Management commands remain strict.
+        Retries prepare replacements in a temporary spool before one atomic
+        write, keeping source reads outside database locks. An old partial cache
+        with unknown variance endpoints is rebuilt from saved trades before resuming.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
+        cached = self.get_candle_cache(timestamp_from, timestamp_to, retry)
+        pending = (cached.json_data or {}).get("next") if cached else None
+        if pending and "open" in pending:
+            try:
+                variance_prices(pending)
+            except ValueError:
+                first = (
+                    TradeData.objects.filter(symbol=self.symbol)
+                    .only("timestamp")
+                    .first()
+                )
+                if first is None or first.timestamp > parse_datetime(
+                    pending["timestamp"]
+                ):
+                    raise ValueError(
+                        "Saved trades are unavailable to rebuild the partial candle"
+                    ) from None
+                timestamp_from, retry = first.timestamp, True
+        with (
+            SpooledTemporaryFile(max_size=1024 * 1024)
+            if retry
+            else nullcontext() as prepared
+        ):
+            self._collect_candles(
+                timestamp_from,
+                timestamp_to,
+                retry,
+                assert_lease_owned,
+                max_gap=max_gap,
+                prepared=prepared,
+            )
+
+    def _collect_candles(
+        self,
+        timestamp_from,
+        timestamp_to,
+        retry,
+        assert_lease_owned,
+        *,
+        max_gap,
+        prepared,
+    ):
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from, timestamp_to, retry
         )
@@ -179,14 +228,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
             timestamp_delete_from = self.get_retry_timestamp_delete_from(
                 min_ts_from, cache_data
             )
-            with transaction.atomic():
-                if assert_lease_owned is not None:
-                    assert_lease_owned()
-                self.on_retry(
-                    min_ts_from,
-                    max_ts_to,
-                    timestamp_delete_from=timestamp_delete_from,
-                )
+        processed_until = min_ts_from
+        prepared_count = 0
         for ts_from, ts_to, trade_data in self.iter_all(
             min_ts_from, max_ts_to, max_gap=max_gap
         ):
@@ -207,13 +250,36 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 cache_data,
                 trade_candle=trade_candle,
             )
+            if prepared is not None:
+                pickle.dump(
+                    (ts_from, ts_to, cache_data, boundary_data + data), prepared
+                )
+                prepared_count += 1
+            else:
+                with transaction.atomic():
+                    if assert_lease_owned is not None:
+                        assert_lease_owned()
+                    self.write_cache(ts_from, ts_to, cache_data)
+                    self.write_data(ts_from, ts_to, boundary_data + data)
+            ts = ts_to.replace(tzinfo=None)
+            logger.info(f"Candle {self}: {ts}")
+            processed_until = ts_to
+        if retry and processed_until < max_ts_to:
+            raise ValueError(
+                "Candle retry stopped before all requested trade partitions were read"
+            )
+        if prepared is not None:
+            prepared.seek(0)
             with transaction.atomic():
                 if assert_lease_owned is not None:
                     assert_lease_owned()
-                self.write_cache(ts_from, ts_to, cache_data)
-                self.write_data(ts_from, ts_to, boundary_data + data)
-            ts = ts_to.replace(tzinfo=None)
-            logger.info(f"Candle {self}: {ts}")
+                self.on_retry(
+                    min_ts_from, max_ts_to, timestamp_delete_from=timestamp_delete_from
+                )
+                for _ in range(prepared_count):
+                    ts_from, ts_to, cache_data, data = pickle.load(prepared)
+                    self.write_cache(ts_from, ts_to, cache_data)
+                    self.write_data(ts_from, ts_to, data)
 
     def get_retry_timestamp_delete_from(
         self, timestamp_from: datetime, cache_data: dict | None
@@ -239,7 +305,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
         timestamp_delete_from: datetime | None = None,
     ) -> None:
-        """Delete cached and persisted candle rows before retrying."""
+        """Delete prior rows inside the prepared retry's replacement transaction."""
         timestamp_delete_from = timestamp_delete_from or timestamp_from
         with transaction.atomic():
             self.delete_overlapping_cache(timestamp_from, timestamp_to)

@@ -563,7 +563,14 @@ def _frame_candle(frame, partition):
 
 
 def _matching_candle_metrics(
-    actual, expected, *, complete=True, match_open=False, match_close=False
+    actual,
+    expected,
+    *,
+    complete=True,
+    match_open=False,
+    match_close=False,
+    match_variance_open=False,
+    match_variance_close=False,
 ):
     """Compare observations and both sides of each recorded buy/total metric."""
     actual, expected = dict(actual), dict(expected)
@@ -595,7 +602,11 @@ def _matching_candle_metrics(
         if actual[key] == expected[key]:
             continue
         if actual[key] is None or expected[key] is None:
-            if key not in {"varianceOpen", "varianceClose"} or complete:
+            if (
+                key not in {"varianceOpen", "varianceClose"}
+                or complete
+                or actual[key] is None
+            ):
                 return False
             continue
         value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
@@ -611,11 +622,30 @@ def _matching_candle_metrics(
             continue
         if (
             complete
-            or key in {"open", "varianceOpen"}
+            or key == "open"
             and match_open
-            or key in {"close", "varianceClose"}
+            or key == "close"
             and match_close
+            or key == "varianceOpen"
+            and match_variance_open
+            or key == "varianceClose"
+            and match_variance_close
         ):
+            return False
+        count = (
+            "sell_ticks"
+            if key.startswith("sell_")
+            else "buyTicks"
+            if key.startswith("buy") or "Buy" in key
+            else None
+        )
+        if (
+            count in expected
+            and count in actual
+            and Decimal(str(actual[count])) == Decimal(str(expected[count]))
+        ):
+            # All trades on this side are present; extra opposite-side trades
+            # cannot explain a different side quantity.
             return False
         if key == "high" and value < observed or key == "low" and value > observed:
             return False
@@ -633,6 +663,17 @@ def _matching_summary_coverage(covering, rows):
     reported = _coverage_totals(candle or None)
     complete = _complete_coverage(covering, rows)
     for row in rows:
+        if "timestamp" in candle and row.timestamp <= pd.Timestamp(
+            candle["timestamp"]
+        ) < row.timestamp + pd.Timedelta(minutes=row.frequency):
+            observed = (row.json_data or {}).get("candle")
+            if (
+                not observed
+                or "timestamp" in observed
+                and pd.Timestamp(observed["timestamp"])
+                != pd.Timestamp(candle["timestamp"])
+            ):
+                return False
         for key, value in _coverage_totals((row.json_data or {}).get("candle")).items():
             totals[key] += value
             # Keep signed inputs visible even when their combined total is positive.
@@ -644,6 +685,7 @@ def _matching_summary_coverage(covering, rows):
     populated = [row for row in rows if (row.json_data or {}).get("candle") is not None]
     candles = [row.json_data["candle"] for row in populated]
     metrics = {}
+    positive_rows = []
     if candles:
         if "timestamp" in candles[0]:
             metrics["timestamp"] = candles[0]["timestamp"]
@@ -681,6 +723,8 @@ def _matching_summary_coverage(covering, rows):
                 if payload is None:
                     continue
                 first, last = variance_prices(payload)
+                if first is not None:
+                    positive_rows.append(row)
                 variance += Decimal(str(payload["realizedVariance"]))
                 variance += _calc_cross_segment_variance(previous_positive, first)
                 first_positive = first_positive or first
@@ -704,6 +748,19 @@ def _matching_summary_coverage(covering, rows):
         match_close=bool(populated)
         and has_timestamps(
             populated[-1].timestamp,
+            covering.timestamp + pd.Timedelta(minutes=covering.frequency),
+            existing,
+        ),
+        match_variance_open=bool(positive_rows)
+        and has_timestamps(
+            covering.timestamp,
+            positive_rows[0].timestamp
+            + pd.Timedelta(minutes=positive_rows[0].frequency),
+            existing,
+        ),
+        match_variance_close=bool(positive_rows)
+        and has_timestamps(
+            positive_rows[-1].timestamp,
             covering.timestamp + pd.Timedelta(minutes=covering.frequency),
             existing,
         ),

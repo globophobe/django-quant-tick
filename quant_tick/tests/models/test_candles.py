@@ -55,6 +55,114 @@ class CandleDataFrameTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(all(data_frame.columns == df.columns))
         self.assertTrue(all(data_frame == df))
 
+    def test_legacy_variance_summaries_rebuild_and_resume_from_trades(self):
+        start = self.timestamp_from
+        end = start + pd.Timedelta(days=1)
+        for hour, prices in enumerate(((0, 90), (110,))):
+            frame = pd.DataFrame(
+                [
+                    self.get_random_trade(
+                        timestamp=start + pd.Timedelta(hours=hour, seconds=i),
+                        price=Decimal(100),
+                        notional=Decimal(1),
+                        tick_rule=1,
+                    )
+                    for i in range(len(prices))
+                ]
+            )
+            frame["price"] = frame["volume"] = [Decimal(price) for price in prices]
+            rows = TradeData.write(
+                self.symbol,
+                start + pd.Timedelta(hours=hour),
+                start + pd.Timedelta(hours=hour + 1),
+                pd.DataFrame([]),
+                raw_trades=frame,
+            )
+            row = rows[0]
+            row.json_data = {
+                "candle": aggregate_candle(
+                    frame, min_volume_exponent=1, min_notional_exponent=1
+                )
+            }
+            row.save(update_fields=["json_data"])
+        TradeData.objects.bulk_create(
+            [
+                TradeData(
+                    symbol=self.symbol,
+                    timestamp=start + pd.Timedelta(hours=i),
+                    frequency=60,
+                    ok=True,
+                )
+                for i in range(2, 24)
+            ]
+        )
+        for kind, mode in product(
+            (TimeBasedCandle, ConstantCandle),
+            ("retry", "resume", "failed_retry", "failed_spool"),
+        ):
+            with (
+                self.subTest(kind=kind, mode=mode),
+                time_machine.travel(end + pd.Timedelta(days=1), tick=False),
+            ):
+                candle = kind.objects.create(
+                    symbol=self.symbol,
+                    json_data={
+                        "window": "1d",
+                        "source_data": FileData.RAW,
+                        "min_volume_exponent": 1,
+                        "min_notional_exponent": 1,
+                        "sample_type": "ticks",
+                        "target_value": 3,
+                    },
+                )
+                candle.candles(
+                    start, start + pd.Timedelta(hours=1) if mode == "resume" else end
+                )
+                for row in TradeData.objects.filter(
+                    symbol=self.symbol, json_data__isnull=False
+                ):
+                    row.json_data["candle"].pop("varianceOpen", None)
+                    row.json_data["candle"].pop("varianceClose", None)
+                    row.save(update_fields=["json_data"])
+                if mode == "resume":
+                    cache = CandleCache.objects.get(candle=candle)
+                    cache.json_data["next"].pop("varianceOpen", None)
+                    cache.save(update_fields=["json_data"])
+                    candle.candles(start + pd.Timedelta(hours=1), end)
+                elif mode.startswith("failed"):
+                    before = list(CandleData.objects.filter(candle=candle).values())
+                    caches = list(CandleCache.objects.filter(candle=candle).values())
+                    failure = (
+                        patch.object(
+                            kind,
+                            "get_data_frame",
+                            side_effect=ValueError("unreadable raw trades"),
+                        )
+                        if mode == "failed_retry"
+                        else patch(
+                            "quant_tick.models.candles.pickle.load",
+                            side_effect=EOFError("truncated prepared candle"),
+                        )
+                    )
+                    with (
+                        failure,
+                        self.assertRaises((ValueError, EOFError)),
+                    ):
+                        candle.candles(start, end, retry=True)
+                    self.assertEqual(
+                        list(CandleData.objects.filter(candle=candle).values()), before
+                    )
+                    self.assertEqual(
+                        list(CandleCache.objects.filter(candle=candle).values()), caches
+                    )
+                else:
+                    candle.candles(start, end, retry=True)
+                result = CandleData.objects.get(candle=candle)
+                self.assertEqual((result.open, result.close), (0, 110))
+                self.assertAlmostEqual(
+                    float(result.realized_variance), 0.040268728, places=8
+                )
+
 
 class CandleVolumeBracketsTest(BaseWriteTradeDataTest, TestCase):
     def test_inverse_contract_brackets_survive_trade_storage(self):
