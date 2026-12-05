@@ -657,6 +657,42 @@ class FundingIntervalRefreshTest(BaseSymbolTest, TestCase):
         symbol.refresh_from_db()
         self.assertEqual(symbol.funding_interval, timedelta(hours=8))
 
+    def test_refresh_rechecks_the_saved_interval_for_a_stale_collector(self):
+        for cached in (None, timedelta(hours=8)):
+            with self.subTest(cached=cached):
+                symbol = self.get_symbol(
+                    exchange=Exchange.BINANCE_FUTURES,
+                    api_symbol="BTCUSDT",
+                    symbol_type=SymbolType.PERPETUAL,
+                )
+                symbol.funding_interval = cached
+                symbol.save(update_fields=["funding_interval"])
+
+                def metadata(_symbol, symbol=symbol):
+                    type(symbol).objects.filter(pk=symbol.pk).update(
+                        funding_interval=timedelta(hours=1)
+                    )
+                    return timedelta(hours=8)
+
+                with (
+                    patch(
+                        "quant_tick.exchanges.api.get_binance_futures_funding_interval",
+                        side_effect=metadata,
+                    ),
+                    self.assertRaisesRegex(
+                        ValueError, "Automatic schedule transitions"
+                    ),
+                ):
+                    refresh_funding_interval(symbol)
+                current = type(symbol).objects.get(pk=symbol.pk)
+                self.assertEqual(current.funding_interval, timedelta(hours=1))
+                with patch(
+                    "quant_tick.exchanges.api.get_binance_futures_funding_interval",
+                    return_value=timedelta(hours=1),
+                ):
+                    refresh_funding_interval(symbol)
+                self.assertEqual(symbol.funding_interval, timedelta(hours=1))
+
     def test_funding_aborts_before_window_scan_when_interval_changes(self):
         symbol = self.get_symbol(
             exchange=Exchange.BYBIT_LINEAR,

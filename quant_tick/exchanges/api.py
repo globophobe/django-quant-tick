@@ -342,20 +342,26 @@ def refresh_funding_interval(
             raise ValueError(f"Funding interval is unavailable for {symbol}.")
         interval = adapter_interval.to_pytimedelta()
 
-    previous = symbol.funding_interval
-    if previous == interval:
-        return interval
-    if previous is not None:
-        raise ValueError(
-            f"Funding interval changed for {symbol}: "
-            f"stored={previous}, venue={interval}. "
-            "Automatic schedule transitions are not supported."
-        )
     with transaction.atomic():
         if assert_lease_owned is not None:
             assert_lease_owned()
+        # Metadata may arrive after another collector established the schedule.
+        saved = (
+            Symbol.objects.select_for_update()
+            .only("funding_interval")
+            .get(pk=symbol.pk)
+        )
+        previous = saved.funding_interval
+        if previous is not None and previous != interval:
+            raise ValueError(
+                f"Funding interval changed for {symbol}: "
+                f"stored={previous}, venue={interval}. "
+                "Automatic schedule transitions are not supported."
+            )
+        if previous is None:
+            saved.funding_interval = interval
+            saved.save(update_fields=["funding_interval"])
         symbol.funding_interval = interval
-        symbol.save(update_fields=["funding_interval"])
     return interval
 
 
