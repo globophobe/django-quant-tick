@@ -5,7 +5,7 @@ import pandas as pd
 from pandas import DataFrame
 
 from quant_tick.exchanges.binance.api import get_binance_api_response
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
 
 from .constants import API_URL
 
@@ -63,7 +63,9 @@ def get_binance_futures_funding_interval(api_symbol: str) -> timedelta:
         return BINANCE_DEFAULT_FUNDING_INTERVAL
 
     try:
-        hours = int(matching[0]["fundingIntervalHours"])
+        hours = funding_integer(
+            matching[0]["fundingIntervalHours"], field="Funding interval"
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Binance funding interval is invalid for {symbol}.") from exc
     if hours <= 0:
@@ -107,7 +109,7 @@ def binance_futures_funding(
         if not data:
             break
         rows.extend(data)
-        last_time = max(int(item["fundingTime"]) for item in data)
+        last_time = max(funding_integer(item["fundingTime"]) for item in data)
         next_cursor = pd.to_datetime(last_time + 1, unit="ms", utc=True).to_pydatetime()
         if next_cursor <= cursor:
             break
@@ -121,7 +123,7 @@ def binance_futures_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["fundingTime"]) for item in rows],
+                [funding_integer(item["fundingTime"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

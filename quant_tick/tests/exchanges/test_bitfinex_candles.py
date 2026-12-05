@@ -22,46 +22,64 @@ from ..base import BaseSymbolTest
 
 
 class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
-    def test_gap_repair_waits_for_unusual_native_open_to_close(self):
-        symbol = self.get_symbol(exchange=Exchange.BITFINEX, api_symbol="tBTCUSD")
+    def test_gap_repairs_preserve_neighbors_and_find_shifted_native_opens(self):
         start = pd.Timestamp("2026-01-05T09:00Z")
         end = start + pd.Timedelta(minutes=6)
-        times = [start + pd.Timedelta(minutes=i) for i in (0, 1, 3, 4, 5)]
-        rows = [
-            [int(t.timestamp() * 1000), "100", "101", "102", "99", "1"]
-            for t in reversed(times)
-        ]
-
-        def response(get_url, url, *, timestamp_from, pagination_id):
-            limit = int(parse_qs(urlparse(url).query)["limit"][0])
-            return [row for row in rows if row[0] <= pagination_id][:limit]
-
-        with (
-            patch(
-                "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
-                side_effect=response,
-            ),
-            patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
-            patch("quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0),
-        ):
-            exchange_candles(symbol, start, end, resolution=1)
-            self.assertEqual(
-                ExchangeCandleData.objects.filter(symbol=symbol).count(), 5
-            )
-            shifted = start + pd.Timedelta(minutes=2, seconds=30)
-            rows.insert(
-                3, [int(shifted.timestamp() * 1000), "100", "101", "102", "99", "1"]
-            )
-            for _ in range(2):
-                exchange_candles(symbol, start, end, resolution=1)
-                self.assertEqual(
-                    ExchangeCandleData.objects.filter(symbol=symbol).count(), 6
+        for seconds in (-1, 30):
+            with self.subTest(seconds=seconds):
+                symbol = self.get_symbol(
+                    exchange=Exchange.BITFINEX, api_symbol="tBTCUSD"
                 )
-                self.assertTrue(
-                    ExchangeCandleData.objects.filter(
-                        symbol=symbol, timestamp=shifted
-                    ).exists()
-                )
+                times = [start + pd.Timedelta(minutes=i) for i in (0, 1, 3, 4, 5)]
+                rows = [
+                    [int(t.timestamp() * 1000), "100", "101", "102", "99", "1"]
+                    for t in reversed(times)
+                ]
+
+                def response(get_url, url, *, timestamp_from, pagination_id, rows=rows):
+                    limit = int(parse_qs(urlparse(url).query)["limit"][0])
+                    return [row for row in rows if row[0] <= pagination_id][:limit]
+
+                with (
+                    patch(
+                        "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
+                        side_effect=response,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.bitfinex.candles.throttle_api_requests"
+                    ),
+                    patch(
+                        "quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST",
+                        0,
+                    ),
+                ):
+                    exchange_candles(symbol, start, end, resolution=1)
+                    saved = ExchangeCandleData.objects.filter(symbol=symbol)
+                    self.assertEqual(saved.count(), 5)
+                    neighbor = saved.get(timestamp=start + pd.Timedelta(minutes=3))
+                    shifted = start + pd.Timedelta(minutes=2, seconds=seconds)
+                    # The next response omits the neighbor and includes the new open.
+                    rows[:] = [
+                        row
+                        for row in rows
+                        if row[0] != int(neighbor.timestamp.timestamp() * 1000)
+                    ]
+                    rows.insert(
+                        2,
+                        [
+                            int(shifted.timestamp() * 1000),
+                            "100",
+                            "101",
+                            "102",
+                            "99",
+                            "1",
+                        ],
+                    )
+                    for _ in range(2):
+                        exchange_candles(symbol, start, end, resolution=1)
+                        self.assertEqual(saved.count(), 6)
+                        self.assertTrue(saved.filter(timestamp=shifted).exists())
+                        self.assertTrue(saved.filter(pk=neighbor.pk).exists())
 
     def test_retry_preserves_reported_values_and_rejects_undecodable_numbers(self):
         symbol = self.get_symbol(

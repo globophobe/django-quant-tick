@@ -381,6 +381,179 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                     )
                 self.assertEqual(list(self.candles(exchange).values()), before)
 
+    def test_coinbase_gap_repairs_preserve_neighbors_and_shifted_opens(self):
+        exchange = Exchange.COINBASE
+        for seconds in (-1, 30):
+            with self.subTest(seconds=seconds):
+                self.candles(exchange).delete()
+                self.market.set_candles(START, 6)
+                missing = self.market.candles.pop(ms(START + 2 * MINUTE))
+                self.collect(
+                    "exchange_candles", exchange, START, START + 6 * MINUTE, retry=False
+                )
+                self.assertEqual(self.candles(exchange).count(), 5)
+                neighbor = self.candles(exchange).get(timestamp=START + 3 * MINUTE)
+                del self.market.candles[ms(neighbor.timestamp)]
+                shifted = START + 2 * MINUTE + pd.Timedelta(seconds=seconds)
+                self.market.candles[ms(shifted)] = missing
+                for _ in range(2):
+                    self.collect(
+                        "exchange_candles",
+                        exchange,
+                        START,
+                        START + 6 * MINUTE,
+                        retry=False,
+                    )
+                    self.assertEqual(self.candles(exchange).count(), 6)
+                    self.assertTrue(
+                        self.candles(exchange).filter(timestamp=shifted).exists()
+                    )
+                    self.assertTrue(
+                        self.candles(exchange).filter(pk=neighbor.pk).exists()
+                    )
+
+    def test_coinbase_gap_planning_includes_completed_shifted_hour(self):
+        exchange = Exchange.COINBASE
+        start = START + 9 * HOUR + 30 * MINUTE
+        self.market.set_candles(start, 1, HOUR)
+        for retry, requests in ((False, 1), (False, 1), (True, 2)):
+            self.collect(
+                "exchange_candles",
+                exchange,
+                start,
+                start + HOUR,
+                retry=retry,
+                resolution="1h",
+            )
+            self.assertEqual(len(self.market.calls), requests)
+            self.assertEqual(self.candles(exchange).get().timestamp, start)
+
+    def test_coinbase_stale_continuation_cannot_replace_saved_window(self):
+        exchange = Exchange.COINBASE
+        self.market.set_candles(START, 300)
+        self.market.candles[ms(START + 150 * MINUTE + MINUTE / 2)] = (
+            "100",
+            "105",
+            "95",
+            "102",
+        )
+        self.collect("exchange_candles", exchange, START, START + 5 * HOUR)
+        before = list(self.candles(exchange).values())
+        self.assertEqual(len(before), 301)
+        full = [
+            [ts / 1000, 95, 105, 100, 102, 3]
+            for ts in sorted(self.market.candles, reverse=True)
+            if ts > ms(START)
+        ]
+        with (
+            patch(
+                "quant_tick.exchanges.coinbase.candles.get_coinbase_api_response",
+                side_effect=[
+                    full,
+                    [[int((START + 2 * MINUTE).timestamp()), 95, 105, 100, 102, 3]],
+                ],
+            ) as request,
+            self.assertRaisesRegex(ValueError, "did not move backward"),
+        ):
+            self.collect("exchange_candles", exchange, START, START + 5 * HOUR)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(list(self.candles(exchange).values()), before)
+
+    def test_boolean_funding_timestamps_preserve_saved_rates(self):
+        boundary = START + 8 * HOUR
+        for exchange, module, helper, field, row in (
+            (
+                Exchange.BINANCE_FUTURES,
+                "binance_futures",
+                "get_binance_funding_response",
+                "fundingTime",
+                {"symbol": "BTCUSDT", "fundingRate": "0.002"},
+            ),
+            (
+                Exchange.BYBIT_LINEAR,
+                "bybit",
+                "get_bybit_funding_response",
+                "fundingRateTimestamp",
+                {"symbol": "BTCUSDT", "fundingRate": "0.002"},
+            ),
+            (
+                Exchange.BYBIT_INVERSE,
+                "bybit",
+                "get_bybit_funding_response",
+                "fundingRateTimestamp",
+                {"symbol": "BTCUSD", "fundingRate": "0.002"},
+            ),
+            (
+                Exchange.DERIBIT,
+                "deribit",
+                "get_deribit_funding_response",
+                "timestamp",
+                {"interest_1h": "0.002", "interest_8h": "0.016", "index_price": "100"},
+            ),
+            (
+                Exchange.HYPERLIQUID,
+                "hyperliquid",
+                "get_hyperliquid_funding_response",
+                "time",
+                {"coin": "BTC", "fundingRate": "0.002", "premium": "0"},
+            ),
+        ):
+            self.market.settlements = [ms(boundary)]
+            self.collect("funding", exchange, boundary, boundary + HOUR)
+            before = list(self.rates(exchange).values())
+            for value in (False, True):
+                with self.subTest(exchange=exchange, value=value):
+                    rows = [row | {field: value}]
+                    payload = {"list": rows} if module == "bybit" else rows
+                    with (
+                        patch(
+                            "quant_tick.exchanges.api.get_binance_futures_funding_interval",
+                            return_value=8 * HOUR,
+                        ),
+                        patch(
+                            f"quant_tick.exchanges.{module}.funding.{helper}",
+                            return_value=payload,
+                        ),
+                        self.assertRaisesRegex(TypeError, "timestamp"),
+                    ):
+                        self.collect("funding", exchange, boundary, boundary + HOUR)
+                    self.assertEqual(list(self.rates(exchange).values()), before)
+
+    def test_boolean_funding_intervals_do_not_poison_later_collection(self):
+        boundary = START + 8 * HOUR
+        for exchange in (
+            Exchange.BINANCE_FUTURES,
+            Exchange.BYBIT_LINEAR,
+            Exchange.BYBIT_INVERSE,
+        ):
+            symbol = self.symbols[exchange]
+            for value in (False, True):
+                with self.subTest(exchange=exchange, value=value):
+                    if exchange == Exchange.BINANCE_FUTURES:
+                        target = "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response"
+                        payload = [
+                            {"symbol": symbol.api_symbol, "fundingIntervalHours": value}
+                        ]
+                    else:
+                        target = "quant_tick.exchanges.bybit.funding.get_bybit_result"
+                        payload = {
+                            "list": [
+                                {"symbol": symbol.api_symbol, "fundingInterval": value}
+                            ]
+                        }
+                    with (
+                        patch(target, return_value=payload),
+                        self.assertRaisesRegex(ValueError, "interval"),
+                    ):
+                        self.collect("funding", exchange, boundary, boundary + HOUR)
+                    symbol.refresh_from_db()
+                    self.assertIsNone(symbol.funding_interval)
+            self.market.settlements = [ms(boundary)]
+            self.collect("funding", exchange, boundary, boundary + HOUR)
+            symbol.refresh_from_db()
+            self.assertEqual(symbol.funding_interval, 8 * HOUR)
+            self.assertEqual(self.rates(exchange).count(), 1)
+
     def test_malformed_funding_response_preserves_saved_rate(self):
         boundary = START + 8 * HOUR
         for exchange, path, payloads in (

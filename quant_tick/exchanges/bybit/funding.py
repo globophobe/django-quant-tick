@@ -4,7 +4,7 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
 
 from .api import get_bybit_result, to_millis
 from .constants import (
@@ -37,7 +37,9 @@ def get_bybit_funding_interval(api_symbol: str, *, category: str) -> timedelta:
     if len(matching) != 1:
         raise ValueError(f"Bybit funding interval is unavailable for {symbol}.")
     try:
-        minutes = int(matching[0]["fundingInterval"])
+        minutes = funding_integer(
+            matching[0]["fundingInterval"], field="Funding interval"
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Bybit funding interval is invalid for {symbol}.") from exc
     if minutes <= 0:
@@ -96,7 +98,7 @@ def _fetch_funding_rows(
         if not page:
             break
         rows.extend(page)
-        oldest_ms = min(int(item["fundingRateTimestamp"]) for item in page)
+        oldest_ms = min(funding_integer(item["fundingRateTimestamp"]) for item in page)
         if len(page) < FUNDING_MAX_RESULTS or oldest_ms <= start_ms:
             break
         next_end_ms = oldest_ms - 1
@@ -267,7 +269,7 @@ def bybit_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["fundingRateTimestamp"]) for item in rows],
+                [funding_integer(item["fundingRateTimestamp"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

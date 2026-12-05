@@ -68,6 +68,7 @@ class ExchangeCandleData(models.Model):
         timestamp_to: datetime,
         data_frame: DataFrame,
         *,
+        replace_window: bool = True,
         offset_minutes: int | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> None:
@@ -79,6 +80,8 @@ class ExchangeCandleData(models.Model):
         An explicit grid replaces entire completed buckets, including old malformed
         opens. Otherwise preserve each observation whose own closing boundary is
         outside the window; native venue candles need not use the epoch grid.
+        Gap repairs set replace_window=False to update only returned observations;
+        extra fetch context cannot authorize deletion of omitted neighbors.
         """
         coverage_start = max(
             timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
@@ -129,19 +132,30 @@ class ExchangeCandleData(models.Model):
         with transaction.atomic():
             if assert_lease_owned is not None:
                 assert_lease_owned()
-            cls.objects.in_range(
-                symbol,
-                frequency,
-                timestamp_from,
-                timestamp_to,
-            ).filter(completed).filter(
-                Q(timestamp__gte=coverage_start)
-                | Q(
-                    timestamp__in=[
-                        row.timestamp for row in rows if row.timestamp < coverage_start
-                    ]
+            existing = (
+                cls.objects.in_range(
+                    symbol,
+                    frequency,
+                    timestamp_from,
+                    timestamp_to,
                 )
-            ).delete()
+                .filter(completed)
+                .filter(
+                    Q(timestamp__gte=coverage_start)
+                    | Q(
+                        timestamp__in=[
+                            row.timestamp
+                            for row in rows
+                            if row.timestamp < coverage_start
+                        ]
+                    )
+                )
+            )
+            if not replace_window:
+                existing = existing.filter(
+                    timestamp__in=[row.timestamp for row in rows]
+                )
+            existing.delete()
             cls.objects.bulk_create(rows)
 
     def coverage_end(self) -> datetime:

@@ -428,7 +428,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
 
         mocked.assert_called_once_with(
             symbol,
-            timestamp_from + pd.Timedelta("1h"),
+            timestamp_from,
             timestamp_to,
             resolution="1h",
         )
@@ -475,7 +475,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
 
         mocked.assert_called_once_with(
             symbol,
-            timestamp_from + pd.Timedelta("1h"),
+            timestamp_from,
             timestamp_to,
             resolution="1h",
         )

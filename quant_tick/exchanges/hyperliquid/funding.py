@@ -4,7 +4,7 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
 
 from .api import normalize_coin, post_hyperliquid_info, to_millis
 from .constants import FUNDING_INTERVAL_MS, FUNDING_MAX_RESULTS
@@ -55,7 +55,7 @@ def hyperliquid_funding(
         if not data:
             break
         rows.extend(data)
-        last_time = max(int(item["time"]) for item in data)
+        last_time = max(funding_integer(item["time"]) for item in data)
         next_cursor = max(cursor + 1, last_time + 1)
         if next_cursor <= cursor:
             cursor = min(end_ms, cursor + FUNDING_INTERVAL_MS)
@@ -70,7 +70,7 @@ def hyperliquid_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["time"]) for item in rows],
+                [funding_integer(item["time"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

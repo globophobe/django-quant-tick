@@ -101,6 +101,8 @@ def fetch_coinbase_candles(
             if not isinstance(page, list):
                 raise TypeError("Coinbase candles must be a list")
             timestamps = [get_coinbase_candle_timestamp(candle) for candle in page]
+            if timestamps and min(timestamps) >= cursor:
+                raise ValueError("Coinbase candle pagination did not move backward")
             # Coinbase can include candles preceding the requested start.
             results.extend(
                 candle
@@ -115,8 +117,6 @@ def fetch_coinbase_candles(
             if len(page) < CANDLE_MAX_RESULTS or min(timestamps) <= start:
                 break
             oldest = min(timestamps)
-            if oldest >= cursor:
-                raise ValueError("Coinbase candle pagination did not move backward")
             cursor = oldest
     candles = [
         {

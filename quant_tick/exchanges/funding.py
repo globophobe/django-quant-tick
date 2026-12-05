@@ -6,6 +6,13 @@ from pandas import DataFrame
 from quant_tick.lib import filter_by_timestamp, iter_missing
 
 
+def funding_integer(value: object, *, field: str = "Funding timestamp") -> int:
+    """Decode an integer wire field without treating a JSON Boolean as 0 or 1."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field} must be numeric, not Boolean")
+    return int(value)
+
+
 class ExchangeFunding:
     interval: pd.Timedelta | None = None
     anchor_offset = pd.Timedelta(0)

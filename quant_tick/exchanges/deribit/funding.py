@@ -4,7 +4,7 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
 from quant_tick.lib import to_decimal_or_none
 
 from .api import get_deribit_result, to_millis
@@ -84,7 +84,7 @@ def deribit_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["timestamp"]) for item in rows],
+                [funding_integer(item["timestamp"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

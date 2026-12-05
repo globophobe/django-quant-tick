@@ -469,10 +469,10 @@ def exchange_candles(
 ) -> None:
     """Fetch missing or requested candles and replace only completed observations.
 
-    Gap planning uses the venue's normal candle anchor. Native observations keep
-    their own closing boundaries; only DQT-resampled candles replace whole grid
-    buckets. Gap reads extend one interval beyond the missing grid slots, within
-    the requested range, so shifted native opens can finish before replacement.
+    Gap planning uses the venue's normal candle anchor, with one interval of
+    context on either side to include shifted native opens and their closes.
+    Gap reads only update returned observations. Explicit retries replace their
+    covered window, respecting each native candle's own closing boundary.
     """
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:
@@ -482,6 +482,7 @@ def exchange_candles(
     if timestamp_range is None:
         return
     timestamp_from, timestamp_to = timestamp_range
+    interval = timedelta(minutes=frequency)
     offset_minutes = 0
     if symbol.exchange == Exchange.BITFINEX:
         offset_minutes = BITFINEX_CANDLE_OFFSETS.get(frequency, 0)
@@ -516,20 +517,26 @@ def exchange_candles(
             freq=f"{frequency}min",
             inclusive="left",
         ).to_pydatetime()
-        windows = list(
-            iter_missing(
-                timestamp_from,
-                timestamp_to,
-                existing,
-                reverse=True,
-                value=f"{frequency}min",
-                timestamps=timestamps,
-            )
-        )
+        timestamps = [ts for ts in timestamps if ts >= timestamp_from]
+        if not timestamps and timestamp_from + interval <= timestamp_to:
+            timestamps = [timestamp_from]
+        windows = []
+        for ts_from, ts_to in iter_missing(
+            timestamp_from,
+            timestamp_to,
+            existing,
+            value=f"{frequency}min",
+            timestamps=timestamps,
+        ):
+            ts_from = max(timestamp_from, ts_from - interval)
+            ts_to = min(timestamp_to, ts_to + interval)
+            if windows and ts_from <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], ts_to))
+            else:
+                windows.append((ts_from, ts_to))
+        windows.reverse()
 
     for ts_from, ts_to in windows:
-        if not retry:
-            ts_to = min(timestamp_to, ts_to + timedelta(minutes=frequency))
         data_frame = exchange_candles_api(
             symbol,
             ts_from,
@@ -542,6 +549,7 @@ def exchange_candles(
             ts_from,
             ts_to,
             data_frame,
+            replace_window=retry,
             offset_minutes=(
                 0
                 if symbol.exchange == Exchange.BITFINEX
