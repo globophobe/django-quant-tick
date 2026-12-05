@@ -691,6 +691,217 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
 class TradeStorageConcurrencyTest(
     BaseRandomTradeTest, BaseSymbolTest, TransactionTestCase
 ):
+    def test_fileless_cleanup_preserves_sell_counts_and_adjacent_variance(self):
+        for conflict in ("sells", "variance"):
+            with self.subTest(conflict=conflict):
+                symbol = self.get_symbol(save_raw=False)
+                start, end = (
+                    self.timestamp_from,
+                    self.timestamp_from + pd.Timedelta(hours=1),
+                )
+                frames = [
+                    pd.DataFrame(
+                        [
+                            self.get_random_trade(
+                                timestamp=start + pd.Timedelta(minutes=i),
+                                price=Decimal(price),
+                                notional=Decimal(1),
+                                tick_rule=-1 if conflict == "sells" else 1,
+                            )
+                        ]
+                    )
+                    for i, price in enumerate((90, 110))
+                ]
+                for i, frame in enumerate(frames):
+                    TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start + pd.Timedelta(minutes=i),
+                        frequency=1,
+                        ok=True,
+                        json_data={"candle": aggregate_candle(frame)},
+                    )
+                full = pd.concat(
+                    [
+                        *frames,
+                        pd.DataFrame(
+                            [
+                                self.get_random_trade(
+                                    timestamp=start + pd.Timedelta(minutes=30),
+                                    price=Decimal(100),
+                                    notional=Decimal(1),
+                                    tick_rule=1,
+                                )
+                            ]
+                        ),
+                    ],
+                    ignore_index=True,
+                )
+                expected = aggregate_candle(full)
+                altered = dict(expected)
+                if conflict == "sells":
+                    altered.update(
+                        buyTicks=3,
+                        buyVolume=altered["volume"],
+                        buyNotional=altered["notional"],
+                    )
+                else:
+                    altered["realizedVariance"] = Decimal("0.02018")
+                covering = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=60,
+                    ok=True,
+                    json_data={"candle": altered},
+                )
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
+                covering.json_data = {"candle": expected}
+                covering.save(update_fields=["json_data"])
+                self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 2)
+
+    def test_cleanup_and_compaction_preserve_first_trade_time(self):
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                symbol = self.get_symbol(save_raw=compact)
+                start, end = (
+                    self.timestamp_from,
+                    self.timestamp_from + pd.Timedelta(hours=1),
+                )
+                original = pd.DataFrame(
+                    [
+                        self.get_random_trade(
+                            timestamp=start + pd.Timedelta(seconds=5),
+                            price=Decimal(100),
+                            notional=Decimal(1),
+                            tick_rule=1,
+                        )
+                    ]
+                )
+                shifted = original.assign(timestamp=start + pd.Timedelta(seconds=35))
+                minute = TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=start,
+                    frequency=1,
+                    ok=True,
+                    json_data={"candle": aggregate_candle(original)},
+                    **(
+                        {"raw_data": TradeData.prepare_data(shifted)} if compact else {}
+                    ),
+                )
+                if compact:
+                    TradeData.objects.bulk_create(
+                        [
+                            TradeData(
+                                symbol=symbol,
+                                timestamp=start + pd.Timedelta(minutes=i),
+                                frequency=1,
+                                ok=True,
+                            )
+                            for i in range(1, 60)
+                        ]
+                    )
+                    convert_trade_data(
+                        symbol, TradeData.objects.filter(symbol=symbol), start, end
+                    )
+                    self.assertEqual(
+                        TradeData.objects.filter(symbol=symbol).count(), 60
+                    )
+                    minute.raw_data.save(
+                        "repaired-time.parquet", TradeData.prepare_data(original)
+                    )
+                    convert_trade_data(
+                        symbol, TradeData.objects.filter(symbol=symbol), start, end
+                    )
+                    self.assertEqual(TradeData.objects.filter(symbol=symbol).count(), 1)
+                else:
+                    covering = TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start,
+                        frequency=60,
+                        ok=True,
+                        json_data={"candle": aggregate_candle(shifted)},
+                    )
+                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 0)
+                    covering.json_data = minute.json_data
+                    covering.save(update_fields=["json_data"])
+                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 1)
+                self.assertEqual(
+                    TradeData.objects.get(symbol=symbol).json_data["candle"][
+                        "timestamp"
+                    ],
+                    start + pd.Timedelta(seconds=5),
+                )
+
+    def test_fileless_compaction_and_cleanup_keep_variance_across_zero_prices(self):
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                symbol = self.get_symbol(save_raw=False)
+                start, end = (
+                    self.timestamp_from,
+                    self.timestamp_from + pd.Timedelta(hours=1),
+                )
+                frames = [
+                    pd.DataFrame(
+                        [
+                            self.get_random_trade(
+                                timestamp=start + pd.Timedelta(minutes=i),
+                                price=Decimal(price),
+                                notional=Decimal(1),
+                                tick_rule=1,
+                            )
+                        ]
+                    )
+                    for i, price in enumerate((90, 0, 110))
+                ]
+                frames[1] = frames[1].assign(price=Decimal(0), volume=Decimal(0))
+                for i, frame in enumerate(frames):
+                    summary = aggregate_candle(frame)
+                    # These summaries were already saved before boundary metadata existed.
+                    summary = {
+                        key: value
+                        for key, value in summary.items()
+                        if not key.startswith("variance")
+                    }
+                    TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start + pd.Timedelta(minutes=i),
+                        frequency=1,
+                        ok=True,
+                        json_data={"candle": summary},
+                    )
+                expected = aggregate_candle(pd.concat(frames, ignore_index=True))
+                self.assertGreater(expected["realizedVariance"], Decimal("0.04"))
+                if compact:
+                    TradeData.objects.bulk_create(
+                        [
+                            TradeData(
+                                symbol=symbol,
+                                timestamp=start + pd.Timedelta(minutes=i),
+                                frequency=1,
+                                ok=True,
+                            )
+                            for i in range(3, 60)
+                        ]
+                    )
+                    convert_trade_data(
+                        symbol, TradeData.objects.filter(symbol=symbol), start, end
+                    )
+                else:
+                    TradeData.objects.create(
+                        symbol=symbol,
+                        timestamp=start,
+                        frequency=60,
+                        ok=True,
+                        json_data={"candle": expected},
+                    )
+                    self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 3)
+                summary = TradeData.objects.get(symbol=symbol).json_data["candle"]
+                self.assertEqual(summary["low"], 0)
+                self.assertAlmostEqual(
+                    float(summary["realizedVariance"]),
+                    float(expected["realizedVariance"]),
+                    places=14,
+                )
+
     def test_cleanup_and_compaction_compare_each_stored_representation(self):
         for compact in (False, True):
             with self.subTest(compact=compact):

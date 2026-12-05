@@ -110,11 +110,31 @@ class CandleTest(SimpleTestCase):
 
         self.assertGreater(result["realizedVariance"], Decimal(0))
 
-    def test_realized_variance_ignores_non_positive_prices(self):
-        df = self.get_data_frame(prices=[100, 0, 110])
-        result = aggregate_candle(df)
-
-        self.assertGreater(result["realizedVariance"], Decimal(0))
+    def test_realized_variance_ignores_non_positive_prices_across_cache_segments(self):
+        for prices in (
+            [90, 0, 110],
+            [0, 90, 0, 110, 0],
+            [-5, 90, 0, 110, -10],
+            [0, -1, 0],
+        ):
+            df = self.get_data_frame(prices=prices)
+            expected = aggregate_candle(df)
+            for split in range(1, len(df)):
+                with self.subTest(prices=prices, split=split):
+                    cache = get_next_cache(df.iloc[:split], {})
+                    cache = json.loads(
+                        json.dumps(cache, cls=QuantTickEncoder), cls=QuantTickDecoder
+                    )
+                    result = get_next_cache(df.iloc[split:], cache)["next"]
+                    self.assertAlmostEqual(
+                        float(result["realizedVariance"]),
+                        float(expected["realizedVariance"]),
+                        places=14,
+                    )
+                    self.assertEqual(
+                        {k: v for k, v in result.items() if k != "realizedVariance"},
+                        {k: v for k, v in expected.items() if k != "realizedVariance"},
+                    )
 
     def test_round_volume_filtering(self):
         df = self.get_data_frame(

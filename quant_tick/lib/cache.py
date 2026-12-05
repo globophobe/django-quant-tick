@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from pandas import DataFrame
 
-from .candles import aggregate_candle
+from .candles import aggregate_candle, set_variance_prices, variance_prices
 from .volume_brackets import merge_volume_brackets
 
 
@@ -33,13 +33,14 @@ def get_next_cache(
 
 
 def merge_cache(previous: dict, current: dict) -> dict:
-    """Merge cache."""
+    """Compose summaries using the same positive-price path as direct aggregation."""
+    previous_first, previous_last = variance_prices(previous)
+    current_first, current_last = variance_prices(current)
     if "volumeBrackets" in previous or "volumeBrackets" in current:
         current["volumeBrackets"] = merge_volume_brackets(
             previous.get("volumeBrackets"), current.get("volumeBrackets")
         )
     current["timestamp"] = previous["timestamp"]
-    curr_open = current.get("open")
     current["open"] = previous["open"]
     current["high"] = max(current["high"], previous["high"])
     current["low"] = min(current["low"], previous["low"])
@@ -63,8 +64,11 @@ def merge_cache(previous: dict, current: dict) -> dict:
         if key in previous or key in current:
             current[key] = current.get(key, Decimal(0)) + previous.get(key, Decimal(0))
 
-    cross_var = _calc_cross_segment_variance(previous.get("close"), curr_open)
+    cross_var = _calc_cross_segment_variance(previous_last, current_first)
     current["realizedVariance"] += previous["realizedVariance"] + cross_var
+    set_variance_prices(
+        current, previous_first or current_first, current_last or previous_last
+    )
 
     return current
 

@@ -4,7 +4,6 @@ import warnings
 from collections.abc import Callable
 from decimal import Decimal
 from functools import partial
-from itertools import pairwise
 from pathlib import Path
 
 import pandas as pd
@@ -25,6 +24,7 @@ from quant_tick.lib import (
     merge_cache,
 )
 from quant_tick.lib.cache import _calc_cross_segment_variance
+from quant_tick.lib.candles import set_variance_prices, variance_prices
 from quant_tick.models import Candle, CandleCache, Symbol, TradeData
 from quant_tick.models.trades import (
     upload_aggregated_data_to,
@@ -305,9 +305,13 @@ def convert_trade_data(
                 symbol,
             )
             return
-        candle = trade_candles[0]
-        for payload in trade_candles[1:]:
-            candle = merge_cache(candle, dict(payload))
+        try:
+            candle = trade_candles[0]
+            for payload in trade_candles[1:]:
+                candle = merge_cache(candle, dict(payload))
+        except ValueError:
+            logger.warning("Preserving %s summaries without variance endpoints", symbol)
+            return
         json_data = {"candle": candle}
 
     validation_states = {obj.ok for obj in objs}
@@ -561,12 +565,39 @@ def _frame_candle(frame, partition):
 def _matching_candle_metrics(
     actual, expected, *, complete=True, match_open=False, match_close=False
 ):
-    """Compare recorded metrics; price observations retain their exact precision."""
+    """Compare observations and both sides of each recorded buy/total metric."""
+    actual, expected = dict(actual), dict(expected)
+    for metrics in (actual, expected):
+        for key in list(metrics):
+            if key.startswith("buy"):
+                total_key = key[3].lower() + key[4:]
+            elif "Buy" in key:
+                total_key = key.replace("Buy", "")
+            else:
+                continue
+            if total_key in metrics:
+                metrics["sell_" + total_key] = Decimal(
+                    str(metrics[total_key])
+                ) - Decimal(str(metrics[key]))
     for key in expected:
-        if key == "timestamp":
-            continue
         if key not in actual:
-            return False
+            if key not in {"varianceOpen", "varianceClose"}:
+                return False
+            first, last = variance_prices(actual)
+            actual[key] = first if key == "varianceOpen" else last
+        if key == "timestamp":
+            value, observed = pd.Timestamp(actual[key]), pd.Timestamp(expected[key])
+            if pd.isna(value) or pd.isna(observed):
+                return False
+            if value != observed and (complete or match_open or value > observed):
+                return False
+            continue
+        if actual[key] == expected[key]:
+            continue
+        if actual[key] is None or expected[key] is None:
+            if key not in {"varianceOpen", "varianceClose"} or complete:
+                return False
+            continue
         value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
         if value == observed:
             continue
@@ -578,11 +609,20 @@ def _matching_candle_metrics(
         ):
             # Variance is derived through floating-point logs and segment sums.
             continue
-        if complete or key == "open" and match_open or key == "close" and match_close:
+        if (
+            complete
+            or key in {"open", "varianceOpen"}
+            and match_open
+            or key in {"close", "varianceClose"}
+            and match_close
+        ):
             return False
         if key == "high" and value < observed or key == "low" and value > observed:
             return False
-        if key not in {"open", "high", "low", "close"} and not 0 <= observed <= value:
+        if (
+            key not in {"open", "high", "low", "close", "varianceOpen", "varianceClose"}
+            and not 0 <= observed <= value
+        ):
             return False
     return True
 
@@ -605,6 +645,8 @@ def _matching_summary_coverage(covering, rows):
     candles = [row.json_data["candle"] for row in populated]
     metrics = {}
     if candles:
+        if "timestamp" in candles[0]:
+            metrics["timestamp"] = candles[0]["timestamp"]
         for key, item in (("open", candles[0]), ("close", candles[-1])):
             if key in item:
                 metrics[key] = item[key]
@@ -618,21 +660,34 @@ def _matching_summary_coverage(covering, rows):
             "high",
             "low",
             "close",
+            "varianceOpen",
+            "varianceClose",
+            "realizedVariance",
         }:
             values = [Decimal(str(item[key])) for item in candles if key in item]
             if len(values) != len(candles):
                 return False
             metrics[key] = sum(values, Decimal(0))
-        if complete and "realizedVariance" in metrics:
-            metrics["realizedVariance"] += sum(
-                (
-                    _calc_cross_segment_variance(
-                        previous.get("close"), current.get("open")
-                    )
-                    for previous, current in pairwise(candles)
-                ),
-                Decimal(0),
-            )
+        if any("realizedVariance" in item for item in candles):
+            if any("realizedVariance" not in item for item in candles):
+                return False
+            variance = Decimal(0)
+            first_positive = last_positive = previous_positive = previous_end = None
+            for row in rows:
+                if not complete and previous_end != row.timestamp:
+                    previous_positive = None
+                previous_end = row.timestamp + pd.Timedelta(minutes=row.frequency)
+                payload = (row.json_data or {}).get("candle")
+                if payload is None:
+                    continue
+                first, last = variance_prices(payload)
+                variance += Decimal(str(payload["realizedVariance"]))
+                variance += _calc_cross_segment_variance(previous_positive, first)
+                first_positive = first_positive or first
+                last_positive = last or last_positive
+                previous_positive = last or previous_positive
+            metrics["realizedVariance"] = variance
+            set_variance_prices(metrics, first_positive, last_positive)
     existing = get_existing(
         {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
     )
