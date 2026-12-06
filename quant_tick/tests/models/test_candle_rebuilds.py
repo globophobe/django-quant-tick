@@ -511,3 +511,149 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
         )
         collect_derived(candle, DAY, end)
         self.assertEqual(close(), 110)
+
+    def test_inserted_before_clipped_start(self):
+        sym = self.get_symbol(save_raw=True)
+        c = TimeBasedCandle.objects.create(
+            symbol=sym, json_data={"source_data": FileData.RAW, "window": "1min"}
+        )
+        write(sym, DAY + MINUTE, MINUTE, ticks([110], start=DAY + MINUTE))
+        old = TimeBasedCandle.iter_all
+        fired = []
+
+        def delayed(self, *args, **kwargs):
+            yield from old(self, *args, **kwargs)
+            if not fired:
+                fired.append(True)
+                write(sym, DAY, MINUTE, ticks([350], start=DAY))
+
+        with (
+            patch.object(TimeBasedCandle, "iter_all", new=delayed),
+            self.assertRaisesRegex(RuntimeError, "Trade source changed"),
+        ):
+            collect_derived(c, DAY, DAY + 2 * MINUTE, retry=True)
+        self.assertTrue(fired)
+        self.assertFalse(CandleData.objects.filter(candle=c).exists())
+        collect_derived(c, DAY, DAY + 2 * MINUTE)
+        self.assertEqual(
+            list(CandleData.objects.filter(candle=c).values_list("close", flat=True)),
+            [350, 110],
+        )
+
+
+@override_settings(
+    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+)
+class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
+    def model(self, cls, **fields):
+        sym = self.get_symbol(save_raw=True)
+        return (
+            sym,
+            cls.objects.create(
+                symbol=sym, json_data=dict(source_data=FileData.RAW, **fields)
+            ),
+        )
+
+    def state(self, c):
+        return list(
+            CandleData.objects.filter(candle=c)
+            .order_by("timestamp")
+            .values_list("timestamp", "ticks", "open", "high", "close")
+        )
+
+    def test_pending_threshold_source_prefix(self):
+        sym, c = self.model(ConstantCandle, sample_type="notional", target_value=3)
+        write(sym, DAY, MINUTE, ticks([10, 20, 30, 40], offsets=[1, 2, 3, 40]))
+        collect_derived(c, DAY, DAY + MINUTE)
+        write(sym, DAY, MINUTE, ticks([10, 20, 30, 35, 40], offsets=[1, 2, 3, 35, 40]))
+        write(sym, DAY + MINUTE, MINUTE, ticks([50], start=DAY + MINUTE))
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            collect_derived(c, DAY + MINUTE, DAY + 2 * MINUTE)
+        self.assertEqual(len(self.state(c)), 1)
+        collect_derived(c, DAY, DAY + 2 * MINUTE, retry=True)
+        self.assertEqual(len(self.state(c)), 2)
+
+    def test_cross_day_target_change(self):
+        sym, c = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=1,
+        )
+        day = 24 * HOUR
+        write(sym, DAY - day, day, ticks([50, 60], start=DAY - day))
+        write(sym, DAY, day, ticks([100], start=DAY))
+        write(sym, DAY + day, MINUTE, ticks([110], start=DAY + day))
+        collect_derived(c, DAY, DAY + day)
+        self.assertEqual(self.state(c), [])
+        write(sym, DAY - day, day, ticks([50], start=DAY - day))
+        with self.assertRaisesRegex(ValueError, "threshold history changed"):
+            collect_derived(c, DAY + day, DAY + day + MINUTE)
+        self.assertEqual(self.state(c), [])
+        collect_derived(c, DAY, DAY + day + MINUTE, retry=True)
+        self.assertEqual(len(self.state(c)), 2)
+
+    def test_cold_adaptive_retry(self):
+        sym, c = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=1,
+        )
+        day = 24 * HOUR
+        for i in (0, 1):
+            start = DAY + i * day
+            write(sym, start, day, ticks([10, 20], start=start))
+        collect_derived(c, DAY, DAY + day * 2, retry=True)
+        actual = self.state(c)
+        self.assertEqual(len(actual), 1)
+        collect_derived(c, DAY, DAY + day * 2)
+        self.assertEqual(actual, self.state(c))
+
+    def test_fixed_retry_gap(self):
+        sym, c = self.model(TimeBasedCandle, window="3min")
+        write(sym, DAY, MINUTE, ticks([100], start=DAY))
+        collect_derived(c, DAY, DAY + MINUTE)
+        for i, p in ((1, 350), (2, 110)):
+            write(sym, DAY + i * MINUTE, MINUTE, ticks([p], start=DAY + i * MINUTE))
+        collect_derived(c, DAY + 2 * MINUTE, DAY + 3 * MINUTE, retry=True)
+        actual = self.state(c)
+        self.assertEqual((actual[0][1], actual[0][3]), (3, 350))
+        collect_derived(c, DAY, DAY + 3 * MINUTE, retry=True)
+        self.assertEqual(actual, self.state(c))
+
+    def test_fixed_daily_summary_resume_reads(self):
+        sym, c = self.model(
+            TimeBasedCandle, window="1d", min_volume_exponent=1, min_notional_exponent=1
+        )
+        for i in range(24):
+            write(sym, DAY + i * HOUR, HOUR, ticks([100 + i], start=DAY + i * HOUR))
+        orig = TradeData.get_data_frame
+        calls = []
+
+        def record(self, *args, **kw):
+            calls.append(self.pk)
+            return orig(self, *args, **kw)
+
+        with patch.object(TradeData, "get_data_frame", new=record):
+            for i in range(24):
+                collect_derived(c, DAY + i * HOUR, DAY + (i + 1) * HOUR)
+        self.assertEqual(self.state(c)[0][1], 24)
+        self.assertLessEqual(len(calls), 24)
+
+    def test_unchanged_inputs_can_resume_after_trade_compaction(self):
+        sym, c = self.model(TimeBasedCandle, window="2h")
+        for i in range(60):
+            at = DAY + i * MINUTE
+            write(sym, at, MINUTE, ticks([100 + i], start=at))
+        collect_derived(c, DAY, DAY + HOUR)
+        storage.convert_trade_data(
+            sym, TradeData.objects.filter(symbol=sym), DAY, DAY + HOUR
+        )
+        self.assertEqual(TradeData.objects.filter(symbol=sym).count(), 1)
+        write(sym, DAY + HOUR, HOUR, ticks([200], start=DAY + HOUR))
+        collect_derived(c, DAY + HOUR, DAY + 2 * HOUR)
+        actual = self.state(c)
+        self.assertEqual((actual[0][1], actual[0][-1]), (61, 200))
+        collect_derived(c, DAY, DAY + 2 * HOUR, retry=True)
+        self.assertEqual(actual, self.state(c))

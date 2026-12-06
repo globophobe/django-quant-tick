@@ -2201,6 +2201,26 @@ class CandleCacheStorageTest(BaseSymbolTest, TestCase):
             symbol=self.get_symbol(), json_data={"sample_type": SampleType.NOTIONAL}
         )
 
+    def test_incomplete_day_does_not_scan_compacted_history(self):
+        start = get_min_time(get_current_time(), "1d") - pd.Timedelta("91d")
+        CandleCache.objects.create(
+            candle=self.candle, timestamp=start, frequency=60, json_data={}
+        )
+        CandleCache.objects.bulk_create(
+            [
+                CandleCache(
+                    candle=self.candle,
+                    timestamp=start + pd.Timedelta(days=i),
+                    frequency=1440,
+                    json_data={},
+                )
+                for i in range(1, 91)
+            ]
+        )
+        for _ in range(2):
+            with self.assertNumQueries(1):
+                convert_candle_cache_to_daily(self.candle)
+
     def test_convert_candle_cache_to_daily(self):
         timestamp_to = get_min_time(get_current_time(), value="1d")
         timestamp_from = get_previous_time(timestamp_to, value="1d")

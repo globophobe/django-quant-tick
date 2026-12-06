@@ -19,6 +19,8 @@ class AdaptiveCandle(ConstantCandle):
     `target_candles_per_day`, so the threshold adapts with market activity.
     Example: if a 7-day average volume is 240,000 and the target is 24
     candles per day, each candle closes at 10,000 volume.
+    Pending candles retain each day's applied target so a later-day resume can
+    revalidate the earlier warmup if its source partitions change.
     """
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
@@ -31,12 +33,16 @@ class AdaptiveCandle(ConstantCandle):
         )
 
     def validate_cached_inputs(self, timestamp: datetime, data: dict) -> None:
-        if (
-            data.get("date") == timestamp.date()
-            and data.get("target_value") is not None
-            and self.get_moving_average_value(timestamp) != data["target_value"]
-        ):
-            raise ValueError("Adaptive threshold history changed; retry collection")
+        earliest = data.get("next", {}).get("timestamp", data.get("date"))
+        targets = data.get("targets", {str(data.get("date")): data.get("target_value")})
+        for day, value in targets.items():
+            if value is None or str(day) < str(earliest)[:10]:
+                continue
+            if (
+                self.get_moving_average_value(pd.Timestamp(day, tz=timestamp.tzinfo))
+                != value
+            ):
+                raise ValueError("Adaptive threshold history changed; retry collection")
 
     def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
         """Refresh cache target for the current day."""
@@ -47,6 +53,13 @@ class AdaptiveCandle(ConstantCandle):
         if not is_same_day or not has_target_value:
             data["date"] = timestamp.date()
             data["target_value"] = self.get_moving_average_value(timestamp)
+        earliest = data.get("next", {}).get("timestamp", timestamp).date()
+        data["targets"] = {
+            day: value
+            for day, value in data.get("targets", {}).items()
+            if day >= earliest.isoformat()
+        }
+        data["targets"][date.isoformat()] = data["target_value"]
         return data
 
     def get_trade_data_for_moving_average(self, timestamp: datetime) -> QuerySet:

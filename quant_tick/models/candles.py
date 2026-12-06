@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from tempfile import SpooledTemporaryFile
 
 import pandas as pd
@@ -113,11 +114,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 else:
                     ts_from = cache_end
             data = candle_cache.json_data
+            if retry and data.get("next"):
+                ts_from = min(ts_from, cache_end)
             if ts_from < ts_to:
-                self._restore_partial_variance(
-                    data, cache_end, max_gap=max_gap, source_ids=source_ids
-                )
-                self.validate_cached_inputs(ts_from, data)
+                self._restore_cached_inputs(data, cache_end, max_gap, source_ids)
         else:
             data = self.get_initial_cache(ts_from)
         return ts_from, ts_to, data
@@ -197,9 +197,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         write, keeping source reads outside database locks. Concurrent writes
         invalidate prepared state. The symbol lock also fences replacement of
         the immutable source partitions and absent intervals used by each write,
-        including pending candles and adaptive threshold history. Cached partial
-        metrics are checked against their trades, recovering legacy endpoints;
-        changed source metrics require an explicit retry instead of a hybrid cache.
+        including pending candles and adaptive threshold history. Checkpoints
+        retain immutable source IDs and fingerprints of consumed slices, including
+        the prefix preceding a pending threshold candle. Unchanged sources avoid
+        rereads; replacement partitions must reproduce those slices before reuse.
+        Legacy endpoints are recovered from trades. Changed inputs require retry.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
         with (
@@ -218,6 +220,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 )
             finally:
                 self.__dict__.pop("_source_ids", None)
+                self.__dict__.pop("_source_segments", None)
 
     def _cache_revision(self):
         return (
@@ -234,23 +237,120 @@ class Candle(AbstractCodeName, PolymorphicModel):
             raise RuntimeError(
                 "Candle state changed during aggregation; retry collection"
             )
+        if self._source_changed(source_ids, source_from, source_to, watermark):
+            raise RuntimeError(
+                "Trade source changed during aggregation; retry collection"
+            )
+
+    def _source_changed(self, source_ids, source_from, source_to, watermark):
         ids = list(source_ids)
         for start in range(0, len(ids), 1000):
             chunk = ids[start : start + 1000]
             if TradeData.objects.filter(pk__in=chunk).count() != len(chunk):
-                raise RuntimeError(
-                    "Trade source changed during aggregation; retry collection"
-                )
-        if (
+                return True
+        return (
             TradeData.objects.overlapping(
                 self.symbol, source_from, source_to, (1, 60, 1440)
             )
             .filter(pk__gt=watermark)
             .exists()
-        ):
-            raise RuntimeError(
-                "Trade source changed during aggregation; retry collection"
+        )
+
+    def _source_fingerprint(self, frame, summary=None):
+        if summary is not None:
+            return {"summary": dict(summary)}
+        if frame.empty:
+            return {"digest": "empty"}
+        frame = frame.copy()
+        frame["ticks"] = frame.get("ticks", pd.Series(1, index=frame.index)).fillna(1)
+
+        def numeric_text(value):
+            text = format(value, "f")
+            return text.rstrip("0").rstrip(".") if "." in text else text
+
+        for column in frame:
+            frame[column] = frame[column].map(
+                lambda value: (
+                    numeric_text(value) if isinstance(value, Decimal) else value
+                )
             )
+        frame["ticks"] = frame.ticks.map(
+            lambda value: numeric_text(Decimal(str(value)))
+        )
+        values = pd.util.hash_pandas_object(
+            frame.reindex(columns=sorted(frame.columns)), index=False
+        ).values.tobytes()
+        return {"digest": "sha256:" + sha256(values).hexdigest()}
+
+    def _restore_cached_inputs(self, data, cache_end, max_gap, source_ids):
+        """Reuse unchanged immutable inputs; revalidate changed partitions once.
+
+        Segment fingerprints include consumed prefixes, not just the tail of
+        the pending candle. Compaction can change row IDs without changing that
+        evidence. Checkpoint restoration needs no Parquet reads when IDs match.
+        """
+        sources = data.get("sources")
+        if not hasattr(self, "_source_segments"):
+            self._source_segments = []
+        if source_ids is None:
+            source_ids = {}
+        if sources:
+            ids = {
+                int(key): parse_datetime(end) for key, end in sources["rows"].items()
+            }
+            self._source_segments = list(sources["segments"])
+            changed = self._source_changed(
+                ids, sources["from"], cache_end, sources["watermark"]
+            )
+            if changed:
+                self.validate_cached_inputs(cache_end, data)
+                for segment in self._source_segments:
+                    frames = []
+                    for lower, upper, row in self.iter_all(
+                        segment["from"],
+                        segment["to"],
+                        max_gap=max_gap,
+                        require_all=True,
+                    ):
+                        source_ids[row.pk] = row.timestamp + timedelta(
+                            minutes=row.frequency
+                        )
+                        frames.append(self.get_data_frame(lower, upper, row))
+                    frame = (
+                        pd.concat(frames, ignore_index=True)
+                        if frames
+                        else pd.DataFrame()
+                    )
+                    summary = (
+                        self._aggregate_candle(frame)
+                        if "summary" in segment and not frame.empty
+                        else None
+                    )
+                    actual = self._source_fingerprint(frame, summary)
+                    expected = {
+                        key: segment[key]
+                        for key in ("summary", "digest")
+                        if key in segment
+                    }
+                    if actual != expected:
+                        raise ValueError(
+                            "Saved trades do not match the cached inputs; retry collection"
+                        )
+            else:
+                source_ids.update(ids)
+            pending = data.get("next", {})
+            if "open" not in pending:
+                return
+            try:
+                variance_prices(pending)
+            except ValueError:
+                pass
+            else:
+                return
+        self._restore_partial_variance(
+            data, cache_end, max_gap=max_gap, source_ids=source_ids
+        )
+        self.validate_cached_inputs(cache_end, data)
 
     def _restore_partial_variance(self, cache_data, cache_end, *, max_gap, source_ids):
         pending = (cache_data or {}).get("next")
@@ -267,6 +367,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     minutes=trade_data.frequency
                 )
             frames.append(self.get_data_frame(lower, upper, trade_data))
+            if not cache_data.get("sources"):
+                self._source_segments.append(
+                    {
+                        "from": lower,
+                        "to": upper,
+                        **self._source_fingerprint(frames[-1]),
+                    }
+                )
             processed_until = upper
         frames = [frame for frame in frames if not frame.empty]
         if processed_until < cache_end or not frames:
@@ -317,6 +425,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 or 0
             )
         source_ids = self._source_ids = {}
+        self._source_segments = []
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,
             timestamp_to,
@@ -326,7 +435,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if min_ts_from >= max_ts_to:
             return
-        source_from = self.get_source_timestamp_from(min_ts_from, cache_data)
+        source_from = min(
+            timestamp_from,
+            self.get_source_timestamp_from(min_ts_from, cache_data),
+            cache_data.get("sources", {}).get("from", min_ts_from),
+        )
         if retry:
             timestamp_delete_from = self.get_retry_timestamp_delete_from(
                 min_ts_from, cache_data
@@ -345,6 +458,22 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 if trade_candle is not None
                 else self.get_data_frame(ts_from, ts_to, trade_data)
             )
+            if (
+                ts_from > processed_until
+                and not TradeData.objects.overlapping(
+                    self.symbol, processed_until, ts_from, (1, 60, 1440)
+                ).exists()
+            ):
+                self._source_segments.append(
+                    {"from": processed_until, "to": ts_from, "digest": "empty"}
+                )
+            self._source_segments.append(
+                {
+                    "from": ts_from,
+                    "to": ts_to,
+                    **self._source_fingerprint(df, trade_candle),
+                }
+            )
             boundary_data, cache_data = self.get_incomplete_candle(
                 ts_from, [], cache_data
             )
@@ -356,6 +485,26 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 cache_data,
                 trade_candle=trade_candle,
             )
+            retained_from = self.get_source_timestamp_from(ts_to, cache_data)
+            self._source_segments = [
+                segment
+                for segment in self._source_segments
+                if segment["to"] > retained_from
+            ]
+            if self._source_segments:
+                retained_from = min(retained_from, self._source_segments[0]["from"])
+            retained_rows = {
+                str(key): end for key, end in source_ids.items() if end > retained_from
+            }
+            if retained_rows or self._source_segments:
+                cache_data["sources"] = {
+                    "from": retained_from,
+                    "watermark": watermark,
+                    "rows": retained_rows,
+                    "segments": list(self._source_segments),
+                }
+            else:
+                cache_data.pop("sources", None)
             if prepared is not None:
                 pickle.dump(
                     (ts_from, ts_to, cache_data, boundary_data + data), prepared
@@ -369,7 +518,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     self.write_cache(ts_from, ts_to, cache_data)
                     self.write_data(ts_from, ts_to, boundary_data + data)
                     revision = self._cache_revision()
-                    source_from = self.get_source_timestamp_from(ts_to, cache_data)
+                    source_from = retained_from
                     for key in [
                         key for key, end in source_ids.items() if end <= source_from
                     ]:
@@ -546,7 +695,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 if td_from < td_to:
                     if self.can_aggregate(td_from, td_to, max_gap=max_gap):
                         yield td_from, td_to, obj
-                    elif require_all:
+                    elif require_all and (
+                        CandleData.objects.filter(
+                            candle=self, timestamp__gte=td_from, timestamp__lt=td_to
+                        ).exists()
+                        or self.get_overlapping_cache_ids(td_from, td_to)
+                    ):
                         raise ValueError(
                             "Candle retry cannot aggregate a partition with unavailable warmup"
                         )

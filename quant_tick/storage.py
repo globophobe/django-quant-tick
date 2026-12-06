@@ -4,6 +4,7 @@ import warnings
 from collections.abc import Callable
 from decimal import Decimal
 from functools import partial
+from itertools import groupby
 from pathlib import Path
 
 import pandas as pd
@@ -17,7 +18,6 @@ from quant_tick.lib import (
     aggregate_candle,
     get_existing,
     get_min_time,
-    get_next_time,
     has_timestamps,
     is_decimal_close,
     iter_timeframe,
@@ -47,70 +47,49 @@ def convert_candle_cache_to_daily(
 ) -> None:
     """Convert candle cache, by minute or hour, to daily.
 
-    Convert from past to present. Recheck full-day coverage under the same
-    candle lock as collection before replacing the current cache rows.
+    Visit only days containing subdaily rows, including old rebuilt days.
+    Recheck full-day coverage under the same candle lock as collection before
+    replacing the current cache rows.
     """
-    candle_cache = CandleCache.objects.filter(candle=candle)
-    last_daily_cache = (
-        candle_cache.filter(frequency=Frequency.DAY)
-        .only("timestamp")
-        .order_by("-timestamp")
-        .first()
+    candidates = (
+        CandleCache.objects.filter(candle=candle, frequency__lt=Frequency.DAY)
+        .order_by("timestamp")
+        .values("timestamp", "frequency")
     )
-    if last_daily_cache:
-        hourly_or_minute_cache = candle_cache.filter(
-            timestamp__lt=last_daily_cache.timestamp, frequency__lt=Frequency.DAY
-        )
-        earlier = hourly_or_minute_cache.only("timestamp").first()
-        timestamp_from = earlier.timestamp if earlier else last_daily_cache.timestamp
-    else:
-        any_cache = candle_cache.only("timestamp").first()
-        if any_cache:
-            timestamp_from = any_cache.timestamp
-        else:
-            timestamp_from = None
-    if timestamp_from:
-        timestamp_to = candle_cache.only("timestamp").last().timestamp
-        for daily_ts_from, daily_ts_to in iter_timeframe(
-            get_min_time(timestamp_from, value="1d"),
-            get_next_time(timestamp_to, value="1d"),
-            value="1d",
-        ):
-            delta = daily_ts_to - daily_ts_from
-            total_minutes = delta.total_seconds() / Frequency.HOUR
-            if total_minutes == Frequency.DAY:
-                target_cache = CandleCache.objects.filter(
-                    candle=candle,
-                    timestamp__gte=daily_ts_from,
-                    timestamp__lt=daily_ts_to,
-                    frequency__lt=Frequency.DAY,
-                )
-                existing = get_existing(target_cache.values("timestamp", "frequency"))
-                if has_timestamps(daily_ts_from, daily_ts_to, existing):
-                    with transaction.atomic():
-                        if assert_lease_owned is not None:
-                            assert_lease_owned()
-                        Candle.objects.non_polymorphic().select_for_update().only(
-                            "pk"
-                        ).get(pk=candle.pk)
-                        current = list(target_cache.order_by("timestamp"))
-                        existing = get_existing(
-                            {"timestamp": row.timestamp, "frequency": row.frequency}
-                            for row in current
-                        )
-                        if not has_timestamps(daily_ts_from, daily_ts_to, existing):
-                            continue
-                        daily_cache, _created = CandleCache.objects.get_or_create(
-                            candle=candle,
-                            timestamp=daily_ts_from,
-                            frequency=Frequency.DAY,
-                        )
-                        daily_cache.json_data = current[-1].json_data
-                        daily_cache.save()
-                        target_cache.delete()
-                    logger.info(
-                        _("Converted {date} to daily").format(date=daily_ts_from.date())
-                    )
+    for daily_ts_from, rows in groupby(
+        candidates.iterator(), key=lambda row: get_min_time(row["timestamp"], "1d")
+    ):
+        daily_ts_to = daily_ts_from + pd.Timedelta("1d")
+        if not has_timestamps(daily_ts_from, daily_ts_to, get_existing(rows)):
+            continue
+        with transaction.atomic():
+            if assert_lease_owned is not None:
+                assert_lease_owned()
+            Candle.objects.non_polymorphic().select_for_update().only("pk").get(
+                pk=candle.pk
+            )
+            target_cache = CandleCache.objects.filter(
+                candle=candle,
+                timestamp__gte=daily_ts_from,
+                timestamp__lt=daily_ts_to,
+                frequency__lt=Frequency.DAY,
+            )
+            current = list(target_cache.order_by("timestamp"))
+            existing = get_existing(
+                {"timestamp": row.timestamp, "frequency": row.frequency}
+                for row in current
+            )
+            if not has_timestamps(daily_ts_from, daily_ts_to, existing):
+                continue
+            daily_cache, _created = CandleCache.objects.get_or_create(
+                candle=candle,
+                timestamp=daily_ts_from,
+                frequency=Frequency.DAY,
+            )
+            daily_cache.json_data = current[-1].json_data
+            daily_cache.save()
+            target_cache.delete()
+        logger.info(_("Converted {date} to daily").format(date=daily_ts_from.date()))
 
 
 def convert_trade_data_to_daily(
