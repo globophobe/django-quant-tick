@@ -25,6 +25,7 @@ from quant_tick.lib import (
     is_decimal_close,
     merge_cache,
     parse_datetime,
+    to_utc_datetime,
 )
 from quant_tick.lib.candles import set_variance_prices, variance_prices
 from quant_tick.lib.volume_brackets import parse_volume_brackets
@@ -238,6 +239,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 self.__dict__.pop("_source_ids", None)
                 self.__dict__.pop("_source_segments", None)
                 self.__dict__.pop("_completed_window_end", None)
+                self.__dict__.pop("_collection_from", None)
 
     def _cache_revision(self):
         return (
@@ -399,7 +401,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         start = pending_start
         completed = []
         if "window" in self.json_data and not cache_data.get("sources"):
-            start = pd.Timestamp(pending_start).floor(self.json_data["window"])
+            start = self.get_window_start(
+                min(pending_start, getattr(self, "_collection_from", pending_start))
+            )
         elif "window" not in self.json_data:
             previous = (
                 CandleData.objects.filter(
@@ -409,11 +413,22 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 .first()
             )
             if previous is not None:
-                start = previous.timestamp
-                completed = list(
-                    CandleData.objects.filter(candle=self, timestamp=start).order_by(
-                        "pk"
+                # The containing checkpoint also covers trades before this
+                # candle's first fill. Recheck that prefix for late arrivals.
+                cache = (
+                    CandleCache.objects.filter(
+                        candle=self, timestamp__lte=previous.timestamp
                     )
+                    .order_by("-timestamp")
+                    .first()
+                )
+                start = cache.timestamp if cache else previous.timestamp
+                completed = list(
+                    CandleData.objects.filter(
+                        candle=self,
+                        timestamp__gte=start,
+                        timestamp__lte=previous.timestamp,
+                    ).order_by("timestamp", "pk")
                 )
             elif not cache_data.get("sources"):
                 first_cache = (
@@ -479,6 +494,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     expected = previous.extra_data[key]
                 else:
                     continue
+                if key == "timestamp":
+                    # PostgreSQL stores candle opens at microsecond precision;
+                    # the source trades retain their original nanoseconds.
+                    value, expected = to_utc_datetime(value), to_utc_datetime(expected)
                 if key == "realizedVariance" and is_decimal_close(
                     value,
                     expected,
@@ -533,6 +552,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
         )
+        self._collection_from = timestamp_from
         source_ids = self._source_ids = {}
         self._source_segments = []
         min_ts_from, max_ts_to, cache_data = self.initialize(
@@ -614,6 +634,18 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     for segment in self._source_segments
                     if segment["to"] > pending_from
                 ]
+                if (
+                    "window" in self.json_data
+                    and trade_candle is None
+                    and ts_from < pending_from < ts_to
+                ):
+                    retained[-1] = {
+                        "from": pending_from,
+                        "to": ts_to,
+                        **self._source_fingerprint(
+                            filter_by_timestamp(df, pending_from, ts_to)
+                        ),
+                    }
                 if not retained and "window" not in self.json_data:
                     retained = self._source_segments[-1:]
                 self._source_segments = retained
@@ -1020,7 +1052,7 @@ class CandleDataManager(models.Manager):
         remaining = dict(data)
         kwargs = {
             "candle": candle,
-            "timestamp": remaining.pop("timestamp"),
+            "timestamp": to_utc_datetime(remaining.pop("timestamp")),
             "extra_data": {},
         }
         for key in list(remaining):
