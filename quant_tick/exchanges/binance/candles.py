@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from functools import partial
+from itertools import pairwise
 
 from pandas import DataFrame, isna
 
@@ -121,8 +122,11 @@ def fetch_binance_format_candles(
         ):
             raise ValueError("Malformed Binance candle page")
         cutoff = parse_datetime(pagination_id, unit="ms")
-        if any(get_binance_candle_timestamp(row) > cutoff for row in page):
+        timestamps = [get_binance_candle_timestamp(row) for row in page]
+        if any(at > cutoff for at in timestamps):
             raise ValueError("Binance candle page exceeds its requested cutoff")
+        if any(later >= earlier for earlier, later in pairwise(timestamps)):
+            raise ValueError("Binance candle page is not ordered newest first")
         return page
 
     results, _, _ = iter_api(
@@ -146,13 +150,11 @@ def fetch_binance_format_candles(
             "notional": Decimal(str(result[5])),
         }
         for result in results
+        if get_binance_candle_timestamp(result) >= timestamp_from
     ]
     if any(candle["timestamp"] > ts_to for candle in candles):
         raise ValueError("Binance candle response exceeds its requested window")
-    filtered_candles = [
-        candle for candle in candles if candle["timestamp"] >= timestamp_from
-    ]
-    return candles_to_data_frame(timestamp_from, timestamp_to, filtered_candles)
+    return candles_to_data_frame(timestamp_from, timestamp_to, candles)
 
 
 def binance_candles(

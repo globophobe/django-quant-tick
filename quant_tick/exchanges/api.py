@@ -546,7 +546,12 @@ def exchange_candles(
                 )
             covered_until = max(covered_until, opening + interval)
         if timestamp_from <= latest_opening and (
-            last_opening is None or last_opening < latest_opening
+            last_opening is None
+            or last_opening < get_complete_interval_end(latest_opening, frequency)
+            or (
+                last_opening < latest_opening
+                and last_opening != get_complete_interval_end(last_opening, frequency)
+            )
         ):
             # The last stored interval can overlap a differently phased completed
             # candle. Its close is not proof that this last possible open was read.

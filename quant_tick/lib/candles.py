@@ -18,7 +18,7 @@ ZERO = Decimal(0)
 def candles_to_data_frame(
     timestamp_from: datetime,
     timestamp_to: datetime,
-    candles: list[dict],
+    candles: list[dict] | DataFrame,
     reverse: bool = True,
 ) -> DataFrame:
     """Get candle data_frame."""
@@ -68,6 +68,8 @@ def resample_candles(
     remain absent. Other sources require every constituent candle. Observed
     timestamps must be unique and aligned to the source grid in either mode.
     Malformed timestamps raise instead of looking like absent provider data.
+    Missing values remain unknown: endpoints use their own rows, and totals or
+    extrema require that field on every observed constituent.
     """
     if data_frame.empty:
         return data_frame
@@ -96,15 +98,22 @@ def resample_candles(
     if frame.empty:
         return data_frame.iloc[0:0].copy()
     aggregations = {
-        "open": "first",
+        "open": lambda values: values.iloc[0],
         "high": "max",
         "low": "min",
-        "close": "last",
+        "close": lambda values: values.iloc[-1],
     }
     for column in ("volume", "notional"):
         if column in frame.columns:
             aggregations[column] = "sum"
-    grouped = frame.groupby(level=0, sort=True).agg(aggregations).reset_index()
+    groups = frame.groupby(level=0, sort=True)
+    grouped = groups.agg(aggregations)
+    for column in ("high", "low", "volume", "notional"):
+        if column in grouped:
+            grouped[column] = grouped[column].where(
+                groups[column].count() == groups.size()
+            )
+    grouped = grouped.reset_index()
     return candles_to_data_frame(
         timestamp_from,
         timestamp_to,

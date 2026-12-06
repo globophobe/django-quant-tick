@@ -37,6 +37,7 @@ def get_bybit_fetch_resolution(
         minutes
         for minutes in CANDLE_RESOLUTIONS_BY_MINUTES
         if target_minutes % minutes == 0
+        and (minutes != 10080 or target_minutes == minutes)
     ]
     if not candidates:
         raise ValueError(f"Unsupported Bybit candle resolution: {resolution}")

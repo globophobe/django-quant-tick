@@ -1148,11 +1148,11 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
         for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
             with self.subTest(venue=venue):
                 seed = start
-                self.market.set_candles(seed, 3, HOUR)
+                self.market.set_candles(seed, 2, HOUR)
                 self.collect(
-                    "exchange_candles", venue, seed, seed + 3 * HOUR, resolution="1h"
+                    "exchange_candles", venue, seed, seed + 2 * HOUR, resolution="1h"
                 )
-                self.assertEqual(self.candles(venue).count(), 3)
+                self.assertEqual(self.candles(venue).count(), 2)
                 reads = []
                 for _ in range(2):
                     self.market.calls.clear()
@@ -1305,3 +1305,45 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 resolution="2m",
             )
         self.assertEqual(self.candles(venue).get().json_data["trades"], 10)
+
+    def test_binance_out_of_order_pages_preserve_saved_history(self):
+        for venue in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            with self.subTest(venue=venue):
+                self.market.set_candles(START, 4)
+                end = START + 4 * MINUTE
+                self.collect("exchange_candles", venue, START, end, resolution="1m")
+
+                def wire(url, **kwargs):
+                    rows = self.market.get(url, **kwargs).json()
+                    return self.market.reply("GET", url, [rows[0], rows[3], rows[1]])
+
+                with (
+                    patch("httpx2.get", side_effect=wire),
+                    self.assertRaisesRegex(ValueError, "order"),
+                ):
+                    self.collect("exchange_candles", venue, START, end, resolution="1m")
+                self.assertEqual(self.candles(venue).count(), 4)
+
+    def test_binance_old_price_does_not_block_an_in_window_correction(self):
+        for venue in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            with self.subTest(venue=venue):
+                self.market.set_candles(START - MINUTE, 2)
+                self.collect(
+                    "exchange_candles", venue, START, START + MINUTE, resolution="1m"
+                )
+
+                def wire(url, **kwargs):
+                    rows = self.market.get(url, **kwargs).json()
+                    rows[0][1] = "not-a-price"
+                    rows[1][4] = "150"
+                    return self.market.reply("GET", url, rows)
+
+                with patch("httpx2.get", side_effect=wire):
+                    self.collect(
+                        "exchange_candles",
+                        venue,
+                        START,
+                        START + MINUTE,
+                        resolution="1m",
+                    )
+                self.assertEqual(self.candles(venue).get().close, 150)

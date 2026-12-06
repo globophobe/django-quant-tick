@@ -95,7 +95,9 @@ def phoenix_candles(
         return DataFrame(columns=["timestamp", *fields, "trades"]).set_index(
             "timestamp"
         )
-    frame = candles_to_data_frame(timestamp_from, timestamp_to, rows, reverse=False)
+    frame = DataFrame(rows)
+    frame["trades"] = pd.Series([row["trades"] for row in rows], dtype=object)
+    frame = candles_to_data_frame(timestamp_from, timestamp_to, frame, reverse=False)
     if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
         raise ValueError("Phoenix candle timestamps are not strictly increasing")
     if source == target:

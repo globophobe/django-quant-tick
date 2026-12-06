@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+import pandas as pd
 from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import Exchange, SymbolType
@@ -62,6 +63,45 @@ class PhoenixCandleTest(SimpleTestCase):
             self.assertEqual(row.notional, Decimal("0.2"))
             self.assertEqual(row.volume, Decimal("20.2"))
             self.assertEqual(row.trades, 4)
+
+    def test_resampling_preserves_unknown_metrics_and_endpoint_prices(self):
+        rows = [candle(self.start + timedelta(minutes=i), i) for i in range(2)]
+        for row in rows:
+            row.pop("volumeQuote")
+        rows[0].pop("volume")
+        rows[0].pop("markOpen")
+        rows[0].pop("markHigh")
+        rows[1].pop("markClose")
+        with patch(
+            "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+            return_value=rows,
+        ):
+            result = phoenix_candles(
+                "BTC", self.start, self.start + timedelta(minutes=2), "2m"
+            )
+        for field in ("volume", "notional", "mark_open", "mark_high", "mark_close"):
+            self.assertTrue(pd.isna(result.iloc[0][field]), (field, result))
+        self.assertEqual(result.iloc[0].mark_low, 199)
+        self.assertEqual(result.iloc[0].open, 100)
+
+    def test_large_text_count_remains_exact_next_to_missing_count(self):
+        rows = [candle(self.start + timedelta(minutes=i)) for i in range(2)]
+        count = 9007199254740993
+        rows[0]["tradeCount"] = str(count)
+        rows[1].pop("tradeCount")
+        with patch(
+            "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+            return_value=rows,
+        ):
+            native = phoenix_candles(
+                "BTC", self.start, self.start + timedelta(minutes=2)
+            )
+            aggregated = phoenix_candles(
+                "BTC", self.start, self.start + timedelta(minutes=2), "2m"
+            )
+        self.assertEqual(int(native.iloc[0].trades), count)
+        self.assertTrue(pd.isna(native.iloc[1].trades))
+        self.assertTrue(pd.isna(aggregated.iloc[0].trades))
 
     def test_chunks_respect_inclusive_api_end_and_discard_unfinished_tail(self):
         end = self.start + timedelta(minutes=3, seconds=30)
