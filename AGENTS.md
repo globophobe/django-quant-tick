@@ -38,6 +38,13 @@
 - Validate DQT-derived data and reconstructed state against the authoritative venue inputs. Resampling, compaction, cleanup, and retries must preserve the observations and coverage they claim to replace.
 - A synthetic implausible exchange value alone is not evidence of a DQT defect. Demonstrate what DQT gets wrong when interpreting, transforming, or persisting the data; do not introduce speculative upstream-data policing as a fix.
 
+## Symbol and Candle Configuration
+
+- User-configured `Symbol` and `Candle` data settings are fixed after creation in the supported workflow. This includes symbol identity, `date_from`, storage modes and filters, and candle source, date bounds, window, threshold and adaptive parameters.
+- In-place changes to those settings are outside the supported workflow unless the user explicitly requests support for them. Assess findings against this assumption; do not add configuration-refresh, migration or rebuild machinery solely to accommodate such changes, including collectors holding objects loaded before a configuration change.
+- Operational controls such as `is_active`, exchange-discovered metadata, and collector-maintained state such as checkpoints and rebuild requests are separate from these user-configured data settings.
+- Historical backfills, retries and source corrections remain supported. Changing a command's requested dates is not a `Symbol` or `Candle` configuration change. Apply the trade-repair policy below when those writes affect existing candle history.
+
 ## Trade Repair and Candle Rebuilding
 
 - Trade collection owns invalidation. Historical inserts and replacements affecting processed candle history must record the earliest pending rebuild in the same transaction as the trade write. This includes filling missing partitions and repairing `ok=None` or `ok=False` partitions. All supported trade writers must use this handoff.
