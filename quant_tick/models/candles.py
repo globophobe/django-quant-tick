@@ -9,7 +9,7 @@ from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import F, Max, Min, OuterRef, Q, Subquery
+from django.db.models import F, Max, OuterRef, Q, Subquery
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
@@ -190,6 +190,30 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def get_collection_range(self, timestamp_from, timestamp_to, retry):
         return timestamp_from, timestamp_to
 
+    def get_history_from(self, timestamp_from, retry):
+        """Retain the requested start, including initially unavailable trades."""
+        first = (
+            CandleCache.objects.filter(candle=self)
+            .order_by("timestamp")
+            .values("timestamp", "json_data__history_from")
+            .first()
+        )
+        if first is not None:
+            saved = first["json_data__history_from"]
+            if saved is None:
+                timestamp_from = min(timestamp_from, first["timestamp"])
+            else:
+                saved = parse_datetime(saved)
+                timestamp_from = min(timestamp_from, saved) if retry else saved
+        return max(
+            [timestamp_from]
+            + [
+                parse_datetime(date)
+                for date in (self.date_from, self.symbol.date_from)
+                if date is not None
+            ]
+        )
+
     def get_incomplete_candle(
         self, timestamp: datetime, data: list, cache_data: dict
     ) -> tuple[list, dict]:
@@ -213,6 +237,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
         history before attempting a later append. Failed or interrupted rebuilds
         retain both the request and the saved candle data. Callbacks may skip
         short missing partitions; later inserts mark those periods for rebuilding.
+        Checkpoints retain the requested history start separately from candle
+        labels and the first available partition. Adaptive warmup precedes it.
         Content-preserving trade compaction does not invalidate running totals.
         Reads stay outside the symbol lock; source IDs and the pending repair
         marker are rechecked under it before committing each prepared write.
@@ -221,6 +247,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         with TradeData.storage_transaction(self.symbol, assert_lease_owned):
             state = Candle.objects.non_polymorphic().select_for_update().get(pk=self.pk)
             self.rebuild_from = state.rebuild_from
+            history_from = self.get_history_from(timestamp_from, retry)
             revision = self._cache_revision()
             watermark = (
                 TradeData.objects.order_by("-pk").values_list("pk", flat=True).first()
@@ -242,22 +269,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
                             output_field=models.DurationField(),
                         )
                     )
-                    .aggregate(first=Min("timestamp"), last=Max("covered_until"))
+                    .aggregate(last=Max("covered_until"))
                 )
-                start = self.rebuild_from
-                if coverage["first"] is not None:
-                    configured = [
-                        parse_datetime(date)
-                        for date in (self.date_from, self.symbol.date_from)
-                        if date is not None
-                    ]
-                    first = max(configured) if configured else coverage["first"]
-                    if "window" in self.json_data:
-                        boundary = self.get_window_start(first)
-                        if configured and boundary < first:
-                            boundary += pd.Timedelta(self.json_data["window"])
-                        first = boundary
-                    start = max(start, first)
+                start = max(self.rebuild_from, history_from)
                 timestamp_from = min(timestamp_from, start) if retry else start
                 # A repaired threshold can move every later candle boundary.
                 repair_until = coverage["last"] or timestamp_to
@@ -285,6 +299,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     watermark=watermark,
                     repair_until=repair_until,
                     repair_only=repair_only,
+                    history_from=history_from,
                 )
             finally:
                 self.__dict__.pop("_source_ids", None)
@@ -304,8 +319,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
         New append-only data has no preceding checkpoint to invalidate. Every
         historical insert/replacement is conservatively treated as changed,
         regardless of the old partition's existence or validation status.
-        Fixed windows ignore partitions ending before their configured start;
-        adaptive candles may depend on earlier trades for their warmup.
+        Ignore partitions before the requested/configured start and, for adaptive
+        candles, the finite warmup needed at that start.
         """
         latest = (
             CandleCache.objects.filter(candle_id=OuterRef("pk"))
@@ -319,15 +334,35 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
             .values("covered_until")[:1]
         )
-        last_date = (timestamp_to - timedelta(microseconds=1)).date()
-        cls.objects.non_polymorphic().alias(processed_until=Subquery(latest)).filter(
-            symbol=symbol, processed_until__gt=timestamp
-        ).exclude(
-            Q(json_data__has_key="window")
-            & (Q(date_from__gt=last_date) | Q(symbol__date_from__gt=last_date))
-        ).filter(Q(rebuild_from__isnull=True) | Q(rebuild_from__gt=timestamp)).update(
-            rebuild_from=timestamp
+        first = CandleCache.objects.filter(candle_id=OuterRef("pk")).order_by(
+            "timestamp"
         )
+        candidates = (
+            cls.objects.non_polymorphic()
+            .alias(processed_until=Subquery(latest))
+            .filter(symbol=symbol, processed_until__gt=timestamp)
+            .filter(Q(rebuild_from__isnull=True) | Q(rebuild_from__gt=timestamp))
+            .annotate(
+                history_from=Subquery(first.values("json_data__history_from")[:1])
+            )
+            .values_list("pk", "date_from", "json_data", "history_from")
+        )
+        ids = []
+        for pk, date_from, config, history_from in candidates:
+            bounds = [
+                parse_datetime(value)
+                for value in (date_from, symbol.date_from, history_from)
+                if value is not None
+            ]
+            if bounds:
+                start = max(bounds)
+                days = config.get("moving_average_number_of_days", 0)
+                if days:
+                    start = get_min_time(start, "1d") - timedelta(days=days)
+                if timestamp_to <= start:
+                    continue
+            ids.append(pk)
+        cls.objects.non_polymorphic().filter(pk__in=ids).update(rebuild_from=timestamp)
 
     def _cache_revision(self):
         return (
@@ -429,6 +464,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         watermark,
         repair_until,
         repair_only,
+        history_from,
     ):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
@@ -478,6 +514,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 cache_data,
                 trade_candle=trade_candle,
             )
+            cache_data["history_from"] = history_from
             if prepared is not None:
                 pickle.dump(
                     (ts_from, ts_to, cache_data, boundary_data + data), prepared

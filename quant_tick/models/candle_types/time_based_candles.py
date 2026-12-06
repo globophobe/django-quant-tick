@@ -256,6 +256,9 @@ class TimeBasedCandle(Candle):
         for cache in overlapping:
             end = cache.timestamp + pd.Timedelta(minutes=cache.frequency)
             if cache.timestamp < timestamp_from:
+                data = self.get_initial_cache(timestamp_from)
+                if "history_from" in cache.json_data:
+                    data["history_from"] = cache.json_data["history_from"]
                 retained.append(
                     CandleCache(
                         candle=self,
@@ -263,7 +266,7 @@ class TimeBasedCandle(Candle):
                         frequency=int(
                             (timestamp_from - cache.timestamp).total_seconds() / 60
                         ),
-                        json_data=self.get_initial_cache(timestamp_from),
+                        json_data=data,
                     )
                 )
             if end > timestamp_to:
@@ -281,7 +284,9 @@ class TimeBasedCandle(Candle):
         overlapping.delete()
         CandleCache.objects.bulk_create(retained)
         CandleData.objects.filter(
-            candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
+            candle=self,
+            timestamp__gte=self.get_window_start(timestamp_from),
+            timestamp__lt=timestamp_to,
         ).delete()
 
     def write_data(
