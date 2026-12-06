@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
+from django.apps import apps
 from django.db import models, transaction
 from django.db.models import Q, QuerySet
 from django.utils.translation import gettext_lazy as _
@@ -215,7 +216,12 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
-        """Write trades and validate them against exchange candles."""
+        """Write trades, validate them, and mark affected candle series for rebuilding.
+
+        Historical inserts and replacements invalidate processed candle history
+        in the same transaction, regardless of the previous validation status.
+        Content-preserving storage compaction uses its separate writer.
+        """
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raise ValueError(
                 "Either raw_trades, aggregated_trades, or filtered_trades is required."
@@ -372,13 +378,17 @@ class TradeData(AbstractDataStorage):
                     timestamp_to,
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
-                return cls._save_trade_data(
+                saved = cls._save_trade_data(
                     obj,
                     filter_by_timestamp(candles, timestamp_from, timestamp_to),
                     raw_trades=raw_trades,
                     aggregated_trades=aggregated_trades,
                     filtered_trades=filtered_trades,
                 )
+                apps.get_model("quant_tick", "Candle").invalidate_from(
+                    symbol, timestamp_from
+                )
+                return saved
         except Exception:
             for file_data in FileData:
                 field = getattr(obj, file_data)

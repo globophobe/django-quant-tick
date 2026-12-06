@@ -65,20 +65,6 @@ class ConstantCandle(Candle):
             data = self.get_initial_cache(timestamp)
         return data
 
-    def get_replay_timestamp_from(self, timestamp, data):
-        reset = self.json_data.get("cache_reset")
-        cache_date = self.get_cache_date(data.get("date"))
-        if cache_date is None or reset is None:
-            return timestamp
-        period = self.get_cache_reset_period(cache_date, reset)
-        if period is None:
-            return timestamp
-        boundary = pd.Timestamp(cache_date, tz=timestamp.tzinfo)
-        day = pd.Timedelta(days=1)
-        while self.get_cache_reset_period((boundary - day).date(), reset) == period:
-            boundary -= day
-        return max(timestamp, boundary)
-
     def should_reset_cache(self, timestamp: datetime, data: dict) -> bool:
         """Whether cache_reset requires a new running total."""
         cache_reset = self.json_data.get("cache_reset")

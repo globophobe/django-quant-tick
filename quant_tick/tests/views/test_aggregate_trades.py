@@ -1,14 +1,22 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 from unittest.mock import patch
 
 import httpx2
+import pandas as pd
 from django.db import OperationalError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from quant_tick.constants import RETRY_INDETERMINATE, Exchange, Frequency, TaskType
+from quant_tick.constants import (
+    RETRY_INDETERMINATE,
+    Exchange,
+    FileData,
+    Frequency,
+    TaskType,
+)
 from quant_tick.lib.download import ArchiveDownloadError
-from quant_tick.models import Symbol, TaskState, TradeData
+from quant_tick.models import CandleData, Symbol, TaskState, TimeBasedCandle, TradeData
 
 
 @patch("quant_tick.views.aggregate_trades.api")
@@ -136,41 +144,82 @@ class AggregateTradeViewTest(TestCase):
         self.assertFalse(retry)
         self.assertTrue(response.json()["ok"])
 
-    def test_get_returns_candle_retry_request_for_recent_bad_trade_data(self, mock_api):
+    @override_settings(
+        STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+    )
+    def test_committed_trade_repair_survives_a_failed_workflow(self, mock_api):
         now = datetime(2026, 5, 2, 0, 10, 42, tzinfo=UTC)
-        self.create_trade_data(
-            timestamp=datetime(2026, 5, 1, 23, 42, tzinfo=UTC),
-            ok=False,
-        )
-        self.create_trade_data(
-            timestamp=datetime(2026, 5, 1, 23, 55, tzinfo=UTC),
-            ok=False,
+        start = pd.Timestamp("2026-05-01T23:55Z")
+        end = start + pd.Timedelta(minutes=1)
+        symbol = self.symbols["test-1"]
+        symbol.save_raw = True
+        symbol.save(update_fields=["save_raw"])
+        candle = TimeBasedCandle.objects.create(
+            symbol=symbol, json_data={"source_data": FileData.RAW, "window": "1min"}
         )
 
+        def save(price):
+            frame = pd.DataFrame(
+                [
+                    {
+                        "timestamp": start,
+                        "uid": "1",
+                        "nanoseconds": 0,
+                        "price": Decimal(price),
+                        "volume": Decimal(price),
+                        "notional": Decimal(1),
+                        "tickRule": 1,
+                    }
+                ]
+            )
+            reference = frame.set_index("timestamp")[["volume", "notional"]]
+            return TradeData.write(symbol, start, end, reference, raw_trades=frame)[0]
+
+        row = save(100)
+        candle.candles(start, end)
+        TradeData.objects.filter(pk=row.pk).update(ok=None)
+        calls = 0
+
+        def collect(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                save(125)
+            else:
+                raise httpx2.RemoteProtocolError("interrupted after repair")
+
+        mock_api.side_effect = collect
         with (
             patch(
                 "quant_tick.views.aggregate_trades.get_current_time", return_value=now
             ),
             patch(
-                "quant_tick.views.aggregate_trades.aggregate_candle_data",
-                return_value={"ok": True, "processed": 0},
-            ) as mock_aggregate_candles,
+                "quant_tick.services.aggregate_candles.get_current_time",
+                return_value=now,
+            ),
         ):
+            with (
+                self.assertLogs("django.request", level="ERROR"),
+                self.assertRaises(httpx2.RemoteProtocolError),
+            ):
+                self.client.get(
+                    self.get_url(), {"time_ago": "7d", "api_symbol": "test-1"}
+                )
+            candle.refresh_from_db()
+            self.assertEqual(candle.rebuild_from, start)
+            self.assertEqual(CandleData.objects.get(candle=candle).close, 100)
+            self.assertTrue(TradeData.objects.get(symbol=symbol).ok)
+            # No failed row remains and no new trade write is needed on retry.
+            mock_api.side_effect = None
             response = self.client.get(
                 self.get_url(),
                 {"time_ago": "7d", "api_symbol": "test-1"},
             )
 
         self.assertEqual(response.status_code, 200)
-        mock_aggregate_candles.assert_called_once_with(
-            [
-                {
-                    "exchange": Exchange.COINBASE,
-                    "api_symbol": "test-1",
-                    "timestamp_from": datetime(2026, 5, 1, 23, 0, tzinfo=UTC),
-                }
-            ]
-        )
+        candle.refresh_from_db()
+        self.assertIsNone(candle.rebuild_from)
+        self.assertEqual(CandleData.objects.get(candle=candle).close, 125)
 
     def test_get_skips_when_task_is_backed_off(self, mock_api):
         TaskState.objects.create(

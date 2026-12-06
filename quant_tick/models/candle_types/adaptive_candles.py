@@ -19,10 +19,8 @@ class AdaptiveCandle(ConstantCandle):
     `target_candles_per_day`, so the threshold adapts with market activity.
     Example: if a 7-day average volume is 240,000 and the target is 24
     candles per day, each candle closes at 10,000 volume.
-    Pending candles retain each day's applied target so a later-day resume can
-    revalidate the earlier warmup if its source partitions change. Its coverage
-    must still satisfy the callback's gap tolerance even if lost quiet partitions
-    leave the numerical target unchanged.
+    Historical trade repairs rewind the series so the daily targets are computed
+    again from repaired inputs. Ordinary resumes reuse the saved current target.
     """
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
@@ -34,30 +32,6 @@ class AdaptiveCandle(ConstantCandle):
             days=self.json_data["moving_average_number_of_days"]
         )
 
-    def get_retained_source_ids(self, timestamp, data, source_ids, raw_from):
-        warmup_end = get_min_time(pd.Timestamp(data["date"], tz=timestamp.tzinfo), "1d")
-        warmup_start = self.get_source_timestamp_from(raw_from, data)
-        return {
-            key: end
-            for key, end in source_ids.items()
-            if end > raw_from or warmup_start < end <= warmup_end
-        }
-
-    def validate_cached_inputs(
-        self, timestamp: datetime, data: dict, *, max_gap: timedelta = timedelta(0)
-    ) -> None:
-        earliest = data.get("next", {}).get("timestamp", data.get("date"))
-        targets = data.get("targets", {str(data.get("date")): data.get("target_value")})
-        for day, value in targets.items():
-            if value is None or str(day) < str(earliest)[:10]:
-                continue
-            boundary = pd.Timestamp(day, tz=timestamp.tzinfo)
-            if (
-                not self.has_moving_average_history(boundary, max_gap=max_gap)
-                or self.get_moving_average_value(boundary) != value
-            ):
-                raise ValueError("Adaptive threshold history changed; retry collection")
-
     def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
         """Refresh cache target for the current day."""
         data = super().get_cache_data(timestamp, data)
@@ -67,13 +41,6 @@ class AdaptiveCandle(ConstantCandle):
         if not is_same_day or not has_target_value:
             data["date"] = timestamp.date()
             data["target_value"] = self.get_moving_average_value(timestamp)
-        earliest = data.get("next", {}).get("timestamp", timestamp).date()
-        data["targets"] = {
-            day: value
-            for day, value in data.get("targets", {}).items()
-            if day >= earliest.isoformat()
-        }
-        data["targets"][date.isoformat()] = data["target_value"]
         return data
 
     def get_trade_data_for_moving_average(self, timestamp: datetime) -> QuerySet:

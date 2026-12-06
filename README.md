@@ -25,6 +25,15 @@ A database, preferably PostgreSQL, is required. Data is saved to the database af
 
 Candles are aggregated at 1 minute intervals, and validated with the exchange's historical candle API.
 
+Trade collection and retries record a pending rebuild on each candle series that
+has already processed the affected period, including previously missing or
+unverified partitions. The next candle command or scheduled callback rebuilds
+from that point through the saved checkpoint. Existing candles remain until the
+replacement succeeds; failures leave the rebuild pending. Normal appends and
+trade-file compaction reuse the saved running totals without replaying old trades.
+Use the trade collector for repairs so this handoff is recorded; editing stored
+files or database rows directly does not request a rebuild.
+
 [Notes](https://github.com/globophobe/django-quant-tick/blob/main/NOTES.md).
 
 Supported exchanges

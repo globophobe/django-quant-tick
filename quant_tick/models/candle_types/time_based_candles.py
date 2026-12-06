@@ -21,7 +21,7 @@ class TimeBasedCandle(Candle):
     If the available source cannot rebuild a saved window in full,
     its candles and checkpoints remain unchanged. Coarser checkpoints retain
     coverage outside the repair, with their terminal state on the surviving tail.
-    Retained partial windows validate their own trades after a prefix repair.
+    Trade repairs rebuild through the saved checkpoint, including partial windows.
     """
 
     def get_trade_candle(
@@ -135,7 +135,8 @@ class TimeBasedCandle(Candle):
                 candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
             )
             if affected.filter(
-                Q(timestamp__lt=start) | Q(timestamp__gt=end - step)
+                Q(timestamp__lt=self.get_window_start(start))
+                | Q(timestamp__gt=end - step)
             ).exists():
                 raise ValueError("Candle retry cannot rebuild a complete saved window")
             for cache in CandleCache.objects.filter(
@@ -238,7 +239,6 @@ class TimeBasedCandle(Candle):
         else:
             cache_data["next_timestamp"] = ts_to
 
-        self._completed_window_end = ts_to
         return data, cache_data
 
     @transaction.atomic
@@ -268,24 +268,8 @@ class TimeBasedCandle(Candle):
                 )
             if end > timestamp_to:
                 data = dict(cache.json_data)
-                if any(
-                    segment["from"] < timestamp_to
-                    for segment in data.get("sources", {}).get("segments", [])
-                ):
-                    # Older checkpoints hashed the completed prefix and pending
-                    # window together. Recheck only the retained window against
-                    # its saved metrics on resume after repairing that prefix.
-                    data.pop("sources", None)
-                    quiet_from = data.get("next_timestamp")
-                    if quiet_from is not None:
-                        data["sources"] = {
-                            "from": quiet_from,
-                            "rows": {},
-                            "watermark": 0,
-                            "segments": [
-                                {"from": quiet_from, "to": end, "digest": "empty"}
-                            ],
-                        }
+                data.pop("sources", None)
+                data.pop("targets", None)
                 retained.append(
                     CandleCache(
                         candle=self,

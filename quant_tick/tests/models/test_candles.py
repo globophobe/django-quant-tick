@@ -507,12 +507,9 @@ class CandleTransactionTest(BaseHourIteratorTest, BaseTradeDataCandleTest, TestC
             self.two_hours_from_now,
             second,
         )
-        assertion_count = 0
 
         def assert_lease_owned():
-            nonlocal assertion_count
-            assertion_count += 1
-            if assertion_count == 2:
+            if CandleCache.objects.exists():
                 raise TaskLeaseLost("lease ownership lost")
 
         with self.assertRaisesRegex(TaskLeaseLost, "ownership lost"):

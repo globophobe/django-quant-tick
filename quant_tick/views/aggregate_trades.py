@@ -18,7 +18,7 @@ from quant_tick.forms import (
 from quant_tick.lib import get_current_time, get_min_time
 from quant_tick.lib.download import ArchiveDownloadError
 from quant_tick.lib.task_errors import is_transient_task_error
-from quant_tick.models import Symbol, TaskState, TradeData
+from quant_tick.models import Symbol, TaskState
 from quant_tick.services.aggregate_candles import aggregate_candle_data
 from quant_tick.services.task_lease import (
     TaskLeaseHeartbeat,
@@ -57,10 +57,6 @@ def get_request_params(request: HttpRequest) -> tuple[pd.Timestamp, pd.Timestamp
     if not form.is_valid():
         raise ValueError(format_form_errors(form))
     return get_timestamp_range(form.cleaned_data["time_ago"])
-
-
-def get_candle_retry_min_timestamp_from(timestamp: datetime) -> datetime:
-    return get_min_time(timestamp, "1h")
 
 
 class AggregateTradeDataView(View):
@@ -132,38 +128,6 @@ class AggregateTradeDataView(View):
             return None
         return retry_from, timestamp_to
 
-    def get_candle_retry_timestamp_from(
-        self,
-        symbol: Symbol,
-        timestamp_from,
-        timestamp_to,
-    ) -> datetime | None:
-        trade_data = (
-            TradeData.objects.filter(
-                symbol=symbol,
-                timestamp__gte=timestamp_from,
-                timestamp__lt=timestamp_to,
-                ok=False,
-            )
-            .order_by("timestamp")
-            .only("timestamp")
-            .first()
-        )
-        return trade_data.timestamp if trade_data else None
-
-    def get_aggregate_candle_params(
-        self,
-        symbol: Symbol,
-        retry_from=None,
-    ) -> dict:
-        data = {
-            "exchange": symbol.exchange,
-            "api_symbol": symbol.api_symbol,
-        }
-        if retry_from is not None:
-            data["timestamp_from"] = get_candle_retry_min_timestamp_from(retry_from)
-        return data
-
     def get(self, request: HttpRequest, *args, **kwargs) -> JsonResponse:
         try:
             params = self.get_params(request)
@@ -181,16 +145,11 @@ class AggregateTradeDataView(View):
                 try:
                     lease_heartbeat.start()
                     logger.info(f"{symbol!s}: starting...")
-                    candle_retry_from = None
                     retry_window = self.get_recent_retry_window(
                         timestamp_from,
                         timestamp_to,
                     )
                     if retry_window is not None:
-                        candle_retry_from = self.get_candle_retry_timestamp_from(
-                            symbol,
-                            *retry_window,
-                        )
                         api(
                             symbol,
                             *retry_window,
@@ -207,7 +166,7 @@ class AggregateTradeDataView(View):
                     )
                     lease_heartbeat.assert_owned()
                     aggregate_candle_params.append(
-                        self.get_aggregate_candle_params(symbol, candle_retry_from)
+                        {"exchange": symbol.exchange, "api_symbol": symbol.api_symbol}
                     )
                 except TaskLeaseLost:
                     raise
