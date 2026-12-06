@@ -20,7 +20,9 @@ class AdaptiveCandle(ConstantCandle):
     Example: if a 7-day average volume is 240,000 and the target is 24
     candles per day, each candle closes at 10,000 volume.
     Pending candles retain each day's applied target so a later-day resume can
-    revalidate the earlier warmup if its source partitions change.
+    revalidate the earlier warmup if its source partitions change. Its coverage
+    must still satisfy the callback's gap tolerance even if lost quiet partitions
+    leave the numerical target unchanged.
     """
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
@@ -41,15 +43,18 @@ class AdaptiveCandle(ConstantCandle):
             if end > raw_from or warmup_start < end <= warmup_end
         }
 
-    def validate_cached_inputs(self, timestamp: datetime, data: dict) -> None:
+    def validate_cached_inputs(
+        self, timestamp: datetime, data: dict, *, max_gap: timedelta = timedelta(0)
+    ) -> None:
         earliest = data.get("next", {}).get("timestamp", data.get("date"))
         targets = data.get("targets", {str(data.get("date")): data.get("target_value")})
         for day, value in targets.items():
             if value is None or str(day) < str(earliest)[:10]:
                 continue
+            boundary = pd.Timestamp(day, tz=timestamp.tzinfo)
             if (
-                self.get_moving_average_value(pd.Timestamp(day, tz=timestamp.tzinfo))
-                != value
+                not self.has_moving_average_history(boundary, max_gap=max_gap)
+                or self.get_moving_average_value(boundary) != value
             ):
                 raise ValueError("Adaptive threshold history changed; retry collection")
 

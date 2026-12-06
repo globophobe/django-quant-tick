@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from io import StringIO
 from unittest.mock import patch
@@ -17,6 +18,7 @@ from quant_tick.models import (
     TimeBasedCandle,
     TradeData,
 )
+from quant_tick.models.base import QuantTickEncoder
 from quant_tick.services.aggregate_candles import MAX_CALLBACK_CANDLE_GAP
 from quant_tick.tests.base import BaseSymbolTest
 
@@ -80,6 +82,7 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
 
     def legacy(self, candle, at):
         row = CandleCache.objects.get(candle=candle, timestamp=at)
+        row.json_data.pop("sources", None)
         state = row.json_data["next"]
         self.assertIn("varianceOpen", state)
         state.pop("varianceOpen", None)
@@ -593,6 +596,140 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
             CandleData.objects.filter(candle=c)
             .order_by("timestamp")
             .values_list("timestamp", "ticks", "open", "high", "close")
+        )
+
+    def test_clipped_retry_retains_daily_checkpoint_and_next_day_progress(self):
+        sym, c = self.model(TimeBasedCandle, window="1h")
+        write(
+            sym,
+            DAY,
+            24 * HOUR,
+            ticks(range(100, 124), offsets=[3600 * i + 300 for i in range(24)]),
+        )
+        collect_derived(c, DAY, DAY + 24 * HOUR)
+        original = self.state(c)
+        self.assertEqual(len(original), 24)
+        collect_derived(c, DAY + 30 * MINUTE, DAY + 90 * MINUTE, retry=True)
+        self.assertEqual(self.state(c), original)
+        latest = CandleCache.objects.filter(candle=c).latest("timestamp")
+        self.assertEqual(latest.timestamp + latest.frequency * MINUTE, DAY + 24 * HOUR)
+        write(sym, DAY + 24 * HOUR, HOUR, ticks([800], start=DAY + 24 * HOUR))
+        collect_derived(c, DAY + 24 * HOUR, DAY + 25 * HOUR)
+        result = self.state(c)
+        self.assertEqual(len(result), 25)
+        collect_derived(c, DAY, DAY + 25 * HOUR, retry=True)
+        self.assertEqual(self.state(c), result)
+
+    def test_shortened_retry_preserves_pending_checkpoint(self):
+        sym, c = self.model(TimeBasedCandle, window="2h")
+        prior = write(sym, DAY, HOUR, ticks([100, 500], offsets=[180, 2580]))
+        collect_derived(c, DAY, DAY + HOUR)
+        saved = list(CandleCache.objects.filter(candle=c).values())
+        self.assertEqual(saved[0]["json_data"]["next"]["high"], 500)
+        prior.delete()
+        for minute in range(30):
+            at = DAY + minute * MINUTE
+            frame = ticks([100], start=at)
+            write(sym, at, MINUTE, frame if minute == 3 else frame.iloc[:0])
+        with self.assertRaisesRegex(ValueError, "complete saved checkpoint"):
+            collect_derived(c, DAY, DAY + HOUR, retry=True)
+        self.assertEqual(list(CandleCache.objects.filter(candle=c).values()), saved)
+
+    def test_clipped_four_hour_retry_keeps_the_empty_windows_opening(self):
+        for late_trade in (False, True):
+            with self.subTest(late_trade=late_trade):
+                sym, c = self.model(TimeBasedCandle, window="4h")
+                prices = [900] if late_trade else [500, 900]
+                offsets = (
+                    [8 * 3600 + 600] if late_trade else [4 * 3600 + 600, 8 * 3600 + 600]
+                )
+                write(sym, DAY, 24 * HOUR, ticks(prices, offsets=offsets))
+                collect_derived(c, DAY, DAY + 24 * HOUR)
+                if late_trade:
+                    write(
+                        sym,
+                        DAY,
+                        24 * HOUR,
+                        ticks([300, 900], offsets=[2 * 3600 + 600, 8 * 3600 + 600]),
+                    )
+                collect_derived(c, DAY + 90 * MINUTE, DAY + 210 * MINUTE, retry=True)
+                result = self.state(c)
+                self.assertEqual(result[0][0], DAY if late_trade else DAY + 4 * HOUR)
+                collect_derived(c, DAY, DAY + 24 * HOUR, retry=True)
+                self.assertEqual(self.state(c), result)
+
+    def test_legacy_fixed_checkpoint_rechecks_before_its_first_pending_trade(self):
+        sym, c = self.model(TimeBasedCandle, window="1h")
+        write(sym, DAY + MINUTE, MINUTE, ticks([100], start=DAY + MINUTE))
+        collect_derived(c, DAY, DAY + 2 * MINUTE)
+        cache = CandleCache.objects.get(candle=c)
+        cache.json_data.pop("sources")
+        cache.json_data["next"].pop("varianceOpen", None)
+        cache.json_data["next"].pop("varianceClose", None)
+        cache.save(update_fields=["json_data"])
+        saved = list(CandleCache.objects.filter(candle=c).values())
+        for minute in [0, *range(2, 60)]:
+            at = DAY + minute * MINUTE
+            write(sym, at, MINUTE, ticks([500 if minute == 0 else 200], start=at))
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            collect_derived(c, DAY, DAY + HOUR)
+        self.assertEqual(list(CandleCache.objects.filter(candle=c).values()), saved)
+        collect_derived(c, DAY, DAY + HOUR, retry=True)
+        self.assertEqual(self.state(c)[0][:2], (DAY, 60))
+
+    def test_legacy_threshold_checkpoint_without_pending_rechecks_consumed_tail(self):
+        sym, c = self.model(ConstantCandle, sample_type="notional", target_value=3)
+        write(sym, DAY, MINUTE, ticks([10, 20, 30], offsets=[1, 2, 3]))
+        collect_derived(c, DAY, DAY + MINUTE)
+        cache = CandleCache.objects.get(candle=c)
+        cache.json_data = {"sample_value": 0}
+        cache.save(update_fields=["json_data"])
+        write(sym, DAY, MINUTE, ticks([10, 20, 30, 40], offsets=[1, 2, 3, 20]))
+        write(sym, DAY + MINUTE, MINUTE, ticks([50, 60], start=DAY + MINUTE))
+        saved = self.state(c)
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            collect_derived(c, DAY + MINUTE, DAY + 2 * MINUTE)
+        self.assertEqual(self.state(c), saved)
+        collect_derived(c, DAY, DAY + 2 * MINUTE, retry=True)
+        self.assertEqual(len(self.state(c)), 2)
+
+    def test_adaptive_checkpoint_rechecks_quiet_warmup_coverage(self):
+        sym, c = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=1,
+        )
+        for hour in range(24):
+            at = DAY - 24 * HOUR + hour * HOUR
+            frame = ticks([100], start=at)
+            row = write(sym, at, HOUR, frame if hour else frame.iloc[:0])
+            if hour == 0:
+                quiet = row
+        write(sym, DAY, 24 * HOUR, ticks([150]))
+        collect_derived(c, DAY, DAY + 24 * HOUR)
+        target = c.get_moving_average_value(DAY)
+        saved = list(CandleCache.objects.filter(candle=c).values())
+        quiet.delete()
+        self.assertEqual(c.get_moving_average_value(DAY), target)
+        write(sym, DAY + 24 * HOUR, MINUTE, ticks([500], start=DAY + 24 * HOUR))
+        with self.assertRaisesRegex(ValueError, "threshold history changed"):
+            collect_derived(c, DAY + 24 * HOUR, DAY + 24 * HOUR + MINUTE)
+        self.assertEqual(list(CandleCache.objects.filter(candle=c).values()), saved)
+        self.assertFalse(self.state(c))
+
+    def test_quiet_completed_windows_do_not_accumulate_source_history(self):
+        sym, c = self.model(TimeBasedCandle, window="1min")
+        for minute in range(60):
+            at = DAY + minute * MINUTE
+            write(sym, at, MINUTE, ticks([100], start=at).iloc[:0])
+        collect_derived(c, DAY, DAY + HOUR)
+        caches = list(CandleCache.objects.filter(candle=c))
+        self.assertEqual(len(caches), 60)
+        self.assertFalse(self.state(c))
+        self.assertLessEqual(
+            sum(len(json.dumps(row.json_data, cls=QuantTickEncoder)) for row in caches),
+            1000,
         )
 
     def test_pending_threshold_source_prefix(self):

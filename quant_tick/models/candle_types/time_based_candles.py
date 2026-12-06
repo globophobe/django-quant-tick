@@ -10,7 +10,7 @@ from quant_tick.constants import Frequency
 from quant_tick.lib import filter_by_timestamp, get_min_time, iter_window
 from quant_tick.lib.candles import variance_prices
 
-from ..candles import Candle, CandleData
+from ..candles import Candle, CandleCache, CandleData
 
 
 class TimeBasedCandle(Candle):
@@ -18,7 +18,8 @@ class TimeBasedCandle(Candle):
 
     Retries include complete affected windows, using the saved opening boundary
     when present. If the available source cannot rebuild a saved window in full,
-    its candles and checkpoints remain unchanged.
+    its candles and checkpoints remain unchanged. Coarser checkpoints retain
+    coverage outside the repair, with their terminal state on the surviving tail.
     """
 
     def get_trade_candle(
@@ -80,7 +81,11 @@ class TimeBasedCandle(Candle):
             .order_by("-timestamp")
             .first()
         )
-        start = previous.timestamp if previous else get_min_time(timestamp_from, window)
+        start = (
+            previous.timestamp
+            if previous
+            else pd.Timestamp(timestamp_from).floor(window)
+        )
         if previous is None:
             cache = self.get_candle_cache(timestamp_from, timestamp_to, retry=True)
             pending = cache.json_data.get("next", {}) if cache else {}
@@ -106,6 +111,17 @@ class TimeBasedCandle(Candle):
                 Q(timestamp__lt=start) | Q(timestamp__gt=end - step)
             ).exists():
                 raise ValueError("Candle retry cannot rebuild a complete saved window")
+            for cache in CandleCache.objects.filter(
+                pk__in=self.get_overlapping_cache_ids(timestamp_from, timestamp_to)
+            ).only("timestamp", "frequency"):
+                cache_end = cache.timestamp + pd.Timedelta(minutes=cache.frequency)
+                if (
+                    max(cache.timestamp, timestamp_from) < start
+                    or min(cache_end, timestamp_to) > end
+                ):
+                    raise ValueError(
+                        "Candle retry cannot rebuild a complete saved checkpoint"
+                    )
         return start, end, data
 
     def get_retry_timestamp_from(
@@ -192,6 +208,7 @@ class TimeBasedCandle(Candle):
                         cache_df, cache_data, timestamp=cache_ts_from
                     )
 
+        self._completed_window_end = ts_to
         return data, cache_data
 
     @transaction.atomic
@@ -202,7 +219,34 @@ class TimeBasedCandle(Candle):
         timestamp_delete_from: datetime | None = None,
     ) -> None:
         """Delete cache and candle data for the retry window."""
-        self.delete_overlapping_cache(timestamp_from, timestamp_to)
+        overlapping = CandleCache.objects.filter(
+            pk__in=self.get_overlapping_cache_ids(timestamp_from, timestamp_to)
+        )
+        retained = []
+        for cache in overlapping:
+            end = cache.timestamp + pd.Timedelta(minutes=cache.frequency)
+            if cache.timestamp < timestamp_from:
+                retained.append(
+                    CandleCache(
+                        candle=self,
+                        timestamp=cache.timestamp,
+                        frequency=int(
+                            (timestamp_from - cache.timestamp).total_seconds() / 60
+                        ),
+                        json_data=self.get_initial_cache(timestamp_from),
+                    )
+                )
+            if end > timestamp_to:
+                retained.append(
+                    CandleCache(
+                        candle=self,
+                        timestamp=timestamp_to,
+                        frequency=int((end - timestamp_to).total_seconds() / 60),
+                        json_data=cache.json_data,
+                    )
+                )
+        overlapping.delete()
+        CandleCache.objects.bulk_create(retained)
         CandleData.objects.filter(
             candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
         ).delete()

@@ -212,9 +212,8 @@ class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, Te
             frequency=Frequency.HOUR,
             json_data={"cache": "future"},
         )
-        retry_from = self.one_hour_from_now + pd.Timedelta("42min")
-
-        self.candle.on_retry(retry_from, self.three_hours_from_now)
+        # Collection expands clipped retries to complete fixed windows first.
+        self.candle.on_retry(self.one_hour_from_now, self.three_hours_from_now)
 
         self.assertEqual(list(CandleCache.objects.all()), [cache_before])
 
