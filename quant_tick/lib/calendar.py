@@ -9,8 +9,8 @@ from pandas import Timestamp
 
 
 def parse_datetime(value: str, unit: str = "ns") -> datetime:
-    """Parse datetime with pandas for nanosecond accuracy."""
-    return pd.to_datetime(value, unit=unit).replace(tzinfo=UTC)
+    """Parse as UTC, preserving the instant and nanosecond precision."""
+    return pd.to_datetime(value, unit=unit, utc=True)
 
 
 def to_pydatetime(timestamp: Timestamp) -> datetime:

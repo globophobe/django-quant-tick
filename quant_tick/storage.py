@@ -22,6 +22,7 @@ from quant_tick.lib import (
     is_decimal_close,
     iter_timeframe,
     merge_cache,
+    parse_datetime,
 )
 from quant_tick.lib.cache import _calc_cross_segment_variance
 from quant_tick.lib.candles import set_variance_prices, variance_prices
@@ -49,7 +50,8 @@ def convert_candle_cache_to_daily(
 
     Visit only days containing subdaily rows, including old rebuilt days.
     Recheck full-day coverage under the same candle lock as collection before
-    replacing the current cache rows.
+    replacing the current cache rows. Preserve the earliest history start even
+    when a clipped retry extended it without rewriting the terminal checkpoint.
     """
     candidates = (
         CandleCache.objects.filter(candle=candle, frequency__lt=Frequency.DAY)
@@ -86,7 +88,11 @@ def convert_candle_cache_to_daily(
                 timestamp=daily_ts_from,
                 frequency=Frequency.DAY,
             )
-            daily_cache.json_data = current[-1].json_data
+            daily_cache.json_data = dict(current[-1].json_data)
+            daily_cache.json_data["history_from"] = min(
+                parse_datetime(row.json_data.get("history_from", row.timestamp))
+                for row in current
+            )
             daily_cache.save()
             target_cache.delete()
         logger.info(_("Converted {date} to daily").format(date=daily_ts_from.date()))

@@ -13,8 +13,24 @@ from quant_tick.lib import (
     iter_missing,
     iter_timeframe,
     iter_window,
+    parse_datetime,
     parse_period_from_to,
 )
+
+
+class ParseDatetimeTest(SimpleTestCase):
+    def test_preserves_the_instant_and_nanoseconds(self):
+        expected = pd.Timestamp("2026-01-05T00:01:00.000000123Z")
+        for value in (
+            expected.value,
+            "2026-01-05T00:01:00.000000123",
+            "2026-01-05T09:01:00.000000123+09:00",
+            expected.tz_convert("America/New_York"),
+        ):
+            with self.subTest(value=value):
+                result = parse_datetime(value)
+                self.assertEqual(result, expected)
+                self.assertEqual(str(result.tzinfo), "UTC")
 
 
 class GetMinTimeTest(SimpleTestCase):
