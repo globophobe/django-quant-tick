@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from hashlib import sha256
 from tempfile import SpooledTemporaryFile
 
@@ -173,6 +174,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
         pending = (data or {}).get("next", {})
         return min(timestamp, parse_datetime(pending.get("timestamp", timestamp)))
 
+    def get_retained_source_ids(self, timestamp, data, source_ids, raw_from):
+        return {key: end for key, end in source_ids.items() if end > raw_from}
+
+    def get_collection_range(self, timestamp_from, timestamp_to, retry):
+        return timestamp_from, timestamp_to
+
     def get_incomplete_candle(
         self, timestamp: datetime, data: list, cache_data: dict
     ) -> tuple[list, dict]:
@@ -199,9 +206,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
         the immutable source partitions and absent intervals used by each write,
         including pending candles and adaptive threshold history. Checkpoints
         retain immutable source IDs and fingerprints of consumed slices, including
-        the prefix preceding a pending threshold candle. Unchanged sources avoid
-        rereads; replacement partitions must reproduce those slices before reuse.
-        Legacy endpoints are recovered from trades. Changed inputs require retry.
+        absent prefixes and gaps preceding a pending candle. Until the next candle
+        completes, the preceding consumed tail remains a dependency too. Unchanged
+        sources avoid rereads; replacement partitions must reproduce every slice
+        independent of today's gap tolerance. Validation reads each compacted file
+        once and compares timestamp instants independently of Parquet precision.
+        Legacy state is recovered after checking its completed prefix against trades.
+        Changed inputs require retry. Retry writes recheck the requested range even
+        when missing source partitions shortened the prepared range.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
         with (
@@ -262,6 +274,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
         if frame.empty:
             return {"digest": "empty"}
         frame = frame.copy()
+        # Parquet compaction may change datetime units without changing an instant.
+        frame["timestamp"] = pd.to_datetime(frame.timestamp, utc=True).astype(
+            "datetime64[ns, UTC]"
+        )
         frame["ticks"] = frame.get("ticks", pd.Series(1, index=frame.index)).fillna(1)
 
         def numeric_text(value):
@@ -304,18 +320,34 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
             if changed:
                 self.validate_cached_inputs(cache_end, data)
+
+                @lru_cache(maxsize=1)
+                def read_partition(row):
+                    return row.get_data_frame(self.json_data["source_data"])
+
                 for segment in self._source_segments:
                     frames = []
-                    for lower, upper, row in self.iter_all(
-                        segment["from"],
-                        segment["to"],
-                        max_gap=max_gap,
-                        require_all=True,
-                    ):
+                    covered_until = segment["from"]
+                    # A tolerated gap is evidence too. Scan its entire range even
+                    # when today's strict iterator would stop at its first hole.
+                    rows = TradeData.objects.overlapping(
+                        self.symbol, segment["from"], segment["to"], (1, 60, 1440)
+                    ).order_by("timestamp")
+                    for row in rows:
+                        upper = min(
+                            segment["to"],
+                            row.timestamp + timedelta(minutes=row.frequency),
+                        )
+                        if upper <= covered_until:
+                            continue
+                        lower = max(covered_until, row.timestamp)
                         source_ids[row.pk] = row.timestamp + timedelta(
                             minutes=row.frequency
                         )
-                        frames.append(self.get_data_frame(lower, upper, row))
+                        frame = read_partition(row)
+                        if frame is not None and not frame.empty:
+                            frames.append(filter_by_timestamp(frame, lower, upper))
+                        covered_until = upper
                     frame = (
                         pd.concat(frames, ignore_index=True)
                         if frames
@@ -356,7 +388,30 @@ class Candle(AbstractCodeName, PolymorphicModel):
         pending = (cache_data or {}).get("next")
         if not pending or "open" not in pending:
             return
-        start = parse_datetime(pending["timestamp"])
+        pending_start = parse_datetime(pending["timestamp"])
+        start = pending_start
+        completed = []
+        if "window" not in self.json_data:
+            previous = (
+                CandleData.objects.filter(candle=self, timestamp__lte=pending_start)
+                .order_by("-timestamp", "-pk")
+                .first()
+            )
+            if previous is not None:
+                start = previous.timestamp
+                completed = list(
+                    CandleData.objects.filter(candle=self, timestamp=start).order_by(
+                        "pk"
+                    )
+                )
+            elif not cache_data.get("sources"):
+                first_cache = (
+                    CandleCache.objects.filter(candle=self, timestamp__lt=cache_end)
+                    .order_by("timestamp")
+                    .first()
+                )
+                if first_cache is not None:
+                    start = first_cache.timestamp
         frames = []
         processed_until = start
         for lower, upper, trade_data in self.iter_all(
@@ -382,16 +437,37 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 "Saved trades are unavailable to rebuild the partial candle"
             )
         df = pd.concat(frames, ignore_index=True)
-        if "window" not in self.json_data:
-            # Threshold candles can share a timestamp with completed predecessors.
-            # Fixed windows instead own every trade in their interval.
+        # Reconstruct the completed prefix, then use every remaining trade.
+        # Selecting just the saved tail count hides late arrivals before that tail.
+        for previous in completed:
             counts = df.get(
                 "totalTicks", df.get("ticks", pd.Series(1, index=df.index))
             ).fillna(1)
-            df = df.loc[counts.iloc[::-1].cumsum().iloc[::-1] <= pending["ticks"]]
+            selected = counts.cumsum() <= previous.ticks
+            if counts.loc[selected].sum() != previous.ticks:
+                raise ValueError("Saved trades do not match the completed prefix")
+            rebuilt = self._aggregate_candle(df.loc[selected])
+            for key, value in rebuilt.items():
+                field = camel_to_snake(key)
+                if field in CandleData.DATA_FIELDS or key == "timestamp":
+                    expected = getattr(previous, field)
+                elif key in previous.extra_data:
+                    expected = previous.extra_data[key]
+                else:
+                    continue
+                if key == "realizedVariance" and is_decimal_close(
+                    value,
+                    expected,
+                    epsilon=max(abs(value), abs(expected)) * Decimal("1e-12")
+                    + Decimal("1e-24"),
+                ):
+                    continue
+                if value != expected:
+                    raise ValueError("Saved trades do not match the completed prefix")
+            df = df.loc[~selected]
         if df.empty:
             raise ValueError("Saved trades do not match the partial candle")
-        rebuilt = self._aggregate_candle(df, timestamp=start)
+        rebuilt = self._aggregate_candle(df, timestamp=pending_start)
         for key, value in pending.items():
             if key == "realizedVariance" and is_decimal_close(
                 rebuilt[key],
@@ -424,6 +500,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 TradeData.objects.order_by("-pk").values_list("pk", flat=True).first()
                 or 0
             )
+        timestamp_from, timestamp_to = self.get_collection_range(
+            timestamp_from, timestamp_to, retry
+        )
         source_ids = self._source_ids = {}
         self._source_segments = []
         min_ts_from, max_ts_to, cache_data = self.initialize(
@@ -445,6 +524,16 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 min_ts_from, cache_data
             )
         processed_until = min_ts_from
+        if (
+            not self._source_segments
+            and source_from < min_ts_from
+            and not TradeData.objects.overlapping(
+                self.symbol, source_from, min_ts_from, (1, 60, 1440)
+            ).exists()
+        ):
+            self._source_segments.append(
+                {"from": source_from, "to": min_ts_from, "digest": "empty"}
+            )
         prepared_count = 0
         for ts_from, ts_to, trade_data in self.iter_all(
             min_ts_from, max_ts_to, max_gap=max_gap, require_all=retry
@@ -485,16 +574,32 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 cache_data,
                 trade_candle=trade_candle,
             )
-            retained_from = self.get_source_timestamp_from(ts_to, cache_data)
-            self._source_segments = [
-                segment
-                for segment in self._source_segments
-                if segment["to"] > retained_from
-            ]
-            if self._source_segments:
-                retained_from = min(retained_from, self._source_segments[0]["from"])
+            if boundary_data or data:
+                pending_from = cache_data.get("next", {}).get("timestamp", ts_to)
+                if "window" in self.json_data:
+                    completed_end = data[-1]["timestamp"] + pd.Timedelta(
+                        self.json_data["window"]
+                    )
+                    pending_from = min(pending_from, completed_end)
+                retained = [
+                    segment
+                    for segment in self._source_segments
+                    if segment["to"] > pending_from
+                ]
+                if not retained and "window" not in self.json_data:
+                    retained = self._source_segments[-1:]
+                self._source_segments = retained
+            # Keep the consumed prefix until another candle completes. A new
+            # trade there can change the next threshold crossing or fixed open.
+            raw_from = (
+                self._source_segments[0]["from"] if self._source_segments else ts_to
+            )
+            retained_from = self.get_source_timestamp_from(raw_from, cache_data)
             retained_rows = {
-                str(key): end for key, end in source_ids.items() if end > retained_from
+                str(key): end
+                for key, end in self.get_retained_source_ids(
+                    ts_to, cache_data, source_ids, raw_from
+                ).items()
             }
             if retained_rows or self._source_segments:
                 cache_data["sources"] = {
@@ -519,10 +624,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     self.write_data(ts_from, ts_to, boundary_data + data)
                     revision = self._cache_revision()
                     source_from = retained_from
-                    for key in [
-                        key for key, end in source_ids.items() if end <= source_from
-                    ]:
-                        del source_ids[key]
+                    for key in list(source_ids):
+                        if str(key) not in retained_rows:
+                            del source_ids[key]
             ts = ts_to.replace(tzinfo=None)
             logger.info(f"Candle {self}: {ts}")
             processed_until = ts_to
@@ -534,7 +638,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             prepared.seek(0)
             with TradeData.storage_transaction(self.symbol, assert_lease_owned):
                 self._lock_write(
-                    revision, source_ids, source_from, max_ts_to, watermark
+                    revision, source_ids, source_from, timestamp_to, watermark
                 )
                 self.on_retry(
                     min_ts_from, max_ts_to, timestamp_delete_from=timestamp_delete_from

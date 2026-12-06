@@ -32,6 +32,15 @@ class AdaptiveCandle(ConstantCandle):
             days=self.json_data["moving_average_number_of_days"]
         )
 
+    def get_retained_source_ids(self, timestamp, data, source_ids, raw_from):
+        warmup_end = get_min_time(pd.Timestamp(data["date"], tz=timestamp.tzinfo), "1d")
+        warmup_start = self.get_source_timestamp_from(raw_from, data)
+        return {
+            key: end
+            for key, end in source_ids.items()
+            if end > raw_from or warmup_start < end <= warmup_end
+        }
+
     def validate_cached_inputs(self, timestamp: datetime, data: dict) -> None:
         earliest = data.get("next", {}).get("timestamp", data.get("date"))
         targets = data.get("targets", {str(data.get("date")): data.get("target_value")})

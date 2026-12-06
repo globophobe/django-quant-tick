@@ -14,7 +14,12 @@ from ..candles import Candle, CandleData
 
 
 class TimeBasedCandle(Candle):
-    """Fixed-window candles."""
+    """Fixed-window candles.
+
+    Retries include complete affected windows, using the saved opening boundary
+    when present. If the available source cannot rebuild a saved window in full,
+    its candles and checkpoints remain unchanged.
+    """
 
     def get_trade_candle(
         self,
@@ -60,6 +65,48 @@ class TimeBasedCandle(Candle):
         if timestamp_from != obj_from or timestamp_to != obj_to:
             return None
         return dict(payload)
+
+    def get_collection_range(self, timestamp_from, timestamp_to, retry):
+        if not retry:
+            return timestamp_from, timestamp_to
+        window = self.json_data["window"]
+        step = pd.Timedelta(window)
+        previous = (
+            CandleData.objects.filter(
+                candle=self,
+                timestamp__gt=timestamp_from - step,
+                timestamp__lte=timestamp_from,
+            )
+            .order_by("-timestamp")
+            .first()
+        )
+        start = previous.timestamp if previous else get_min_time(timestamp_from, window)
+        if previous is None:
+            cache = self.get_candle_cache(timestamp_from, timestamp_to, retry=True)
+            pending = cache.json_data.get("next", {}) if cache else {}
+            if (
+                pending.get("timestamp")
+                and pending["timestamp"] + step > timestamp_from
+            ):
+                start = pending["timestamp"]
+        windows, remainder = divmod(timestamp_to - start, step)
+        end = start + (windows + bool(remainder)) * step
+        return start, end
+
+    def initialize(self, timestamp_from, timestamp_to, retry=False, **kwargs):
+        start, end, data = super().initialize(
+            timestamp_from, timestamp_to, retry, **kwargs
+        )
+        if retry:
+            step = pd.Timedelta(self.json_data["window"])
+            affected = CandleData.objects.filter(
+                candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
+            )
+            if affected.filter(
+                Q(timestamp__lt=start) | Q(timestamp__gt=end - step)
+            ).exists():
+                raise ValueError("Candle retry cannot rebuild a complete saved window")
+        return start, end, data
 
     def get_retry_timestamp_from(
         self, timestamp_from: datetime, cache_end: datetime
