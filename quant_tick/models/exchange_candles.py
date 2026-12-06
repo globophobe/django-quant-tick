@@ -83,9 +83,10 @@ class ExchangeCandleData(models.Model):
         outside the window; native venue candles need not use the epoch grid.
         Gap repairs set replace_window=False to update only returned observations;
         extra fetch context cannot authorize deletion of omitted neighbors. The
-        last returned row records the successful read range for tail planning.
-        Replaced rows' inspected ranges overlap this read at those rows' openings;
-        their union survives on the new last row, including an extended prefix.
+        returned rows retain prior read markers and the latest eligible row records
+        the new range. Merge only completed-opening coverage that overlaps; a
+        pre-retention observation cannot bridge two separately inspected ranges.
+        Markers remain readable when a subsequent query ends before the last row.
         Gap reads leave absent observations retryable; the marker does not certify
         holes between stored candles.
         """
@@ -163,15 +164,35 @@ class ExchangeCandleData(models.Model):
                 )
             if rows and (fetched_until := data_frame.attrs.get("fetched_until")):
                 fetched_from = max(coverage_start, data_frame.attrs["fetched_from"])
-                for lower, upper in existing.values_list(
-                    "json_data___fetched_from", "json_data___fetched_until"
+                ranges = [(fetched_from, fetched_until - interval)]
+                marked = set()
+                for timestamp, lower, upper in existing.values_list(
+                    "timestamp", "json_data___fetched_from", "json_data___fetched_until"
                 ):
                     if lower and upper:
-                        fetched_from = min(fetched_from, parse_datetime(lower))
-                        fetched_until = max(fetched_until, parse_datetime(upper))
-                latest = max(rows, key=lambda row: row.timestamp)
-                latest.json_data["_fetched_from"] = fetched_from.isoformat()
-                latest.json_data["_fetched_until"] = fetched_until.isoformat()
+                        marked.add(timestamp)
+                        ranges.append(
+                            (parse_datetime(lower), parse_datetime(upper) - interval)
+                        )
+                merged = []
+                for lower, upper in sorted(ranges):
+                    if upper < lower:
+                        continue
+                    if merged and lower <= merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], upper))
+                    else:
+                        merged.append((lower, upper))
+                for lower, upper in merged:
+                    eligible = [row for row in rows if lower <= row.timestamp <= upper]
+                    if not eligible:
+                        continue
+                    latest = max(eligible, key=lambda row: row.timestamp)
+                    for row in eligible:
+                        if row is latest or row.timestamp in marked:
+                            row.json_data["_fetched_from"] = lower.isoformat()
+                            row.json_data["_fetched_until"] = (
+                                upper + interval
+                            ).isoformat()
             existing.delete()
             cls.objects.bulk_create(rows)
 

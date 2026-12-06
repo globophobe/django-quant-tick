@@ -1430,6 +1430,67 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                     calls.append(len(self.market.calls))
                 self.assertEqual(calls, [0, 0])
 
+    def test_short_fetch_markers_survive_extending_the_end(self):
+        start = START + 9 * HOUR + 58 * MINUTE
+        short, long = START + 10 * HOUR + 59 * MINUTE, START + 12 * HOUR + 59 * MINUTE
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                self.market.candles = {
+                    ms(at): ("100", "105", "95", "102")
+                    for at in (start, short, short + HOUR)
+                }
+                self.collect_candle_window(venue, start, short)
+                for end in (short, long, short, long, short):
+                    self.market.calls.clear()
+                    self.collect_candle_window(venue, start, end)
+                    if end == short:
+                        self.assertEqual(self.market.calls, [])
+
+    def test_retention_overlap_cannot_bridge_uninspected_native_openings(self):
+        venue = Exchange.HYPERLIQUID
+        start = START + 9 * HOUR + 4 * MINUTE
+        early, missing, late = (
+            start + HOUR,
+            START + 10 * HOUR + 58 * MINUTE,
+            START + 11 * HOUR + 58 * MINUTE,
+        )
+        cutoff = START + 11 * HOUR
+        self.market.candles = {
+            ms(at): ("100", "105", "95", "102") for at in (start, early, missing, late)
+        }
+        choose = self.market.choose
+
+        def observed(lo, hi, key):
+            if lo == ms(cutoff):
+                self.market.calls.append((key, lo, hi))
+                available = (early, late) if hi > ms(START + 12 * HOUR) else (missing,)
+                return [(ms(at), *self.market.candles[ms(at)]) for at in available]
+            return choose(lo, hi, key)
+
+        with (
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.available", return_value=False
+            ),
+            patch.object(self.market, "choose", side_effect=observed),
+        ):
+            with patch(
+                "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                return_value=START + 100 * HOUR,
+            ):
+                self.collect_candle_window(venue, start, START + 11 * HOUR + 4 * MINUTE)
+            with patch(
+                "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                return_value=cutoff + 5000 * HOUR,
+            ):
+                self.collect_candle_window(venue, start, START + 13 * HOUR, retry=True)
+                self.assertFalse(self.candles(venue).filter(timestamp=missing).exists())
+                self.market.calls.clear()
+                self.collect_candle_window(
+                    venue, start, START + 11 * HOUR + 59 * MINUTE
+                )
+                self.assertTrue(self.market.calls)
+                self.assertTrue(self.candles(venue).filter(timestamp=missing).exists())
+
     def test_shifted_final_open_after_aligned_history(self):
         start = START + 9 * HOUR
         for v in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
