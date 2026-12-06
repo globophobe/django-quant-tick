@@ -386,7 +386,7 @@ class TradeData(AbstractDataStorage):
                     filtered_trades=filtered_trades,
                 )
                 apps.get_model("quant_tick", "Candle").invalidate_from(
-                    symbol, timestamp_from
+                    symbol, timestamp_from, timestamp_to
                 )
                 return saved
         except Exception:

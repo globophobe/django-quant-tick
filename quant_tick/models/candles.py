@@ -123,6 +123,19 @@ class Candle(AbstractCodeName, PolymorphicModel):
             if ts_from < ts_to:
                 self._restore_variance(data, cache_end, max_gap, source_ids)
         else:
+            if retry:
+                first_cache = (
+                    CandleCache.objects.filter(candle=self)
+                    .order_by("timestamp")
+                    .values_list("timestamp", flat=True)
+                    .first()
+                )
+                if first_cache is not None:
+                    # A compacted checkpoint only describes its terminal state.
+                    # Stateful candles cannot restart inside it with empty totals.
+                    ts_from = self.get_retry_timestamp_from(
+                        ts_from, min(ts_from, first_cache)
+                    )
             data = self.get_initial_cache(ts_from)
         return ts_from, ts_to, data
 
@@ -196,7 +209,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
         Trade writes mark every series that has processed the affected time.
         A marked series rebuilds through its previous checkpoint before clearing
-        the request in the replacement transaction. Failed or interrupted runs
+        the request in the replacement transaction. Automatic repairs finish that
+        history before attempting a later append. Failed or interrupted rebuilds
         retain both the request and the saved candle data. Callbacks may skip
         short missing partitions; later inserts mark those periods for rebuilding.
         Content-preserving trade compaction does not invalidate running totals.
@@ -213,7 +227,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 or 0
             )
             repair_until = None
-            if self.rebuild_from is not None and self.rebuild_from < timestamp_to:
+            repair_only = False
+            resume_to = None
+            if self.rebuild_from is not None and (
+                retry or self.rebuild_from < timestamp_to
+            ):
                 coverage = (
                     CandleCache.objects.filter(candle=self)
                     .annotate(
@@ -228,14 +246,27 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 )
                 start = self.rebuild_from
                 if coverage["first"] is not None:
-                    first = coverage["first"]
+                    configured = [
+                        parse_datetime(date)
+                        for date in (self.date_from, self.symbol.date_from)
+                        if date is not None
+                    ]
+                    first = max(configured) if configured else coverage["first"]
                     if "window" in self.json_data:
-                        first = self.get_window_start(first)
+                        boundary = self.get_window_start(first)
+                        if configured and boundary < first:
+                            boundary += pd.Timedelta(self.json_data["window"])
+                        first = boundary
                     start = max(start, first)
                 timestamp_from = min(timestamp_from, start) if retry else start
                 # A repaired threshold can move every later candle boundary.
                 repair_until = coverage["last"] or timestamp_to
-                timestamp_to = max(timestamp_to, repair_until)
+                repair_only = not retry
+                if repair_only:
+                    resume_to = timestamp_to if timestamp_to > repair_until else None
+                    timestamp_to = repair_until
+                else:
+                    timestamp_to = max(timestamp_to, repair_until)
                 retry = True
         with (
             SpooledTemporaryFile(max_size=1024 * 1024)
@@ -253,18 +284,28 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     revision=revision,
                     watermark=watermark,
                     repair_until=repair_until,
+                    repair_only=repair_only,
                 )
             finally:
                 self.__dict__.pop("_source_ids", None)
                 self.__dict__.pop("_window_anchor", None)
+        if resume_to is not None and self.rebuild_from is None:
+            self.candles(
+                repair_until,
+                resume_to,
+                assert_lease_owned=assert_lease_owned,
+                max_gap=max_gap,
+            )
 
     @classmethod
-    def invalidate_from(cls, symbol, timestamp):
+    def invalidate_from(cls, symbol, timestamp, timestamp_to):
         """Persist repairs with the trade write, under its symbol lock.
 
         New append-only data has no preceding checkpoint to invalidate. Every
         historical insert/replacement is conservatively treated as changed,
         regardless of the old partition's existence or validation status.
+        Fixed windows ignore partitions ending before their configured start;
+        adaptive candles may depend on earlier trades for their warmup.
         """
         latest = (
             CandleCache.objects.filter(candle_id=OuterRef("pk"))
@@ -278,8 +319,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
             .values("covered_until")[:1]
         )
+        last_date = (timestamp_to - timedelta(microseconds=1)).date()
         cls.objects.non_polymorphic().alias(processed_until=Subquery(latest)).filter(
             symbol=symbol, processed_until__gt=timestamp
+        ).exclude(
+            Q(json_data__has_key="window")
+            & (Q(date_from__gt=last_date) | Q(symbol__date_from__gt=last_date))
         ).filter(Q(rebuild_from__isnull=True) | Q(rebuild_from__gt=timestamp)).update(
             rebuild_from=timestamp
         )
@@ -383,10 +428,13 @@ class Candle(AbstractCodeName, PolymorphicModel):
         revision,
         watermark,
         repair_until,
+        repair_only,
     ):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
         )
+        if repair_only:
+            timestamp_to = repair_until
         source_ids = self._source_ids = {}
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,

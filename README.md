@@ -27,10 +27,13 @@ Candles are aggregated at 1 minute intervals, and validated with the exchange's 
 
 Trade collection and retries record a pending rebuild on each candle series that
 has already processed the affected period, including previously missing or
-unverified partitions. The next candle command or scheduled callback rebuilds
-from that point through the saved checkpoint. Existing candles remain until the
-replacement succeeds; failures leave the rebuild pending. Normal appends and
-trade-file compaction reuse the saved running totals without replaying old trades.
+unverified partitions. The next candle command or scheduled callback rebuilds the
+affected candles through the saved tail, rewinding far enough to restore their
+running totals. An explicit retry also preserves the tail needed by a
+pending repair. Automatic repairs commit that history before attempting new
+appends, so a later data gap does not block the correction. Existing candles remain
+until replacement succeeds; failures leave the rebuild pending. Normal appends
+and trade-file compaction reuse saved running totals without replaying old trades.
 Use the trade collector for repairs so this handoff is recorded; editing stored
 files or database rows directly does not request a rebuild.
 
