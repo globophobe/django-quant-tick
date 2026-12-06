@@ -494,8 +494,8 @@ def exchange_candles(
     interval of context on either side to include shifted opens and their closes.
     An unfinished observation bounds gaps but cannot cover a missing closed bar.
     Fetch context includes the actual native opening behind a rounded boundary.
-    Successful reads record their inspected tail on returned candles; this avoids
-    repeating clipped tail reads without treating interior holes as covered.
+    Successful reads record inspected edges on returned candles; this avoids
+    repeating clipped edge reads without treating interior holes as covered.
     Newly requested prefixes and interior gaps need not follow a fixed time grid.
     Gap reads only update returned observations. Explicit retries replace their
     covered window, respecting each native candle's own closing boundary.
@@ -537,14 +537,14 @@ def exchange_candles(
         covered_until = timestamp_from
         last_opening = None
         latest_opening = timestamp_to - interval
-        inspected = []
+        inspected = [
+            (parse_datetime(lower), parse_datetime(upper) - interval)
+            for _, lower, upper in existing
+            if lower and upper
+        ]
         next_opening = None
         native_openings = {}
-        for timestamp, fetch_start, fetch_end in sorted(existing):
-            if fetch_start and fetch_end:
-                inspected.append(
-                    (parse_datetime(fetch_start), parse_datetime(fetch_end) - interval)
-                )
+        for timestamp, _, _ in sorted(existing):
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
             )
@@ -555,6 +555,13 @@ def exchange_candles(
                 opening > covered_until
                 and get_complete_interval_end(covered_until, frequency)
                 <= latest_opening
+                and not (
+                    last_opening is None
+                    and any(
+                        lower <= covered_until and upper >= min(opening, latest_opening)
+                        for lower, upper in inspected
+                    )
+                )
             ):
                 gaps.append(
                     (

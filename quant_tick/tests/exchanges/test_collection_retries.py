@@ -1410,6 +1410,16 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                         "_fetched_until", self.candles(venue).last().to_row()
                     )
 
+                    self.candles(venue).delete()
+                    self.market.set_candles(start, 3, HOUR)
+                    lower, upper = start + HOUR - MINUTE, start + 3 * HOUR
+                    self.collect_candle_window(venue, lower, upper, retry)
+                    self.assertEqual(self.candles(venue).count(), 2)
+                    for _ in range(2):
+                        self.market.calls.clear()
+                        self.collect_candle_window(venue, lower, upper)
+                        self.assertEqual(self.market.calls, [])
+
     def test_clipped_repeated_reads(self):
         start = START + 9 * HOUR
         for v in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
