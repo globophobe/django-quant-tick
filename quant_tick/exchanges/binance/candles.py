@@ -118,7 +118,7 @@ def fetch_binance_format_candles(
             url, timestamp_from=timestamp_from, pagination_id=pagination_id
         )
         if not isinstance(page, list) or any(
-            not isinstance(row, (list, tuple)) or len(row) < 6 for row in page
+            not isinstance(row, (list, tuple)) or not row for row in page
         ):
             raise ValueError("Malformed Binance candle page")
         cutoff = parse_datetime(pagination_id, unit="ms")
@@ -127,6 +127,12 @@ def fetch_binance_format_candles(
             raise ValueError("Binance candle page exceeds its requested cutoff")
         if any(later >= earlier for earlier, later in pairwise(timestamps)):
             raise ValueError("Binance candle page is not ordered newest first")
+        if any(
+            len(row) < 6
+            for row, at in zip(page, timestamps, strict=True)
+            if at >= timestamp_from
+        ):
+            raise ValueError("Malformed Binance candle page")
         return page
 
     results, _, _ = iter_api(

@@ -537,7 +537,11 @@ def exchange_candles(
             if timestamp.replace(second=0, microsecond=0) <= covered_until < opening:
                 covered_until = opening
             last_opening = opening
-            if opening > covered_until and timestamp_from <= latest_opening:
+            if (
+                opening > covered_until
+                and get_complete_interval_end(covered_until, frequency)
+                <= latest_opening
+            ):
                 gaps.append(
                     (
                         min(covered_until, latest_opening),
@@ -548,6 +552,7 @@ def exchange_candles(
         if timestamp_from <= latest_opening and (
             last_opening is None
             or last_opening < get_complete_interval_end(latest_opening, frequency)
+            or latest_opening - last_opening >= interval / 2
             or (
                 last_opening < latest_opening
                 and last_opening != get_complete_interval_end(last_opening, frequency)

@@ -1347,3 +1347,67 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                         resolution="1m",
                     )
                 self.assertEqual(self.candles(venue).get().close, 150)
+
+    def collect_candle_window(self, v, a, b, retry=False, resolution="1h"):
+        self.collect("exchange_candles", v, a, b, retry=retry, resolution=resolution)
+
+    def test_clipped_repeated_reads(self):
+        start = START + 9 * HOUR
+        for v in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(v=v):
+                self.market.set_candles(start, 2, HOUR)
+                self.market.candles[ms(start + 2 * HOUR + MINUTE)] = (
+                    "100",
+                    "105",
+                    "95",
+                    "102",
+                )
+                self.collect_candle_window(v, start, start + 4 * HOUR, True)
+                self.assertEqual(self.candles(v).count(), 3)
+                calls = []
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect_candle_window(v, start, start + 3 * HOUR - MINUTE)
+                    calls.append(len(self.market.calls))
+                self.assertEqual(calls, [0, 0])
+
+    def test_shifted_final_open_after_aligned_history(self):
+        start = START + 9 * HOUR
+        for v in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(v=v):
+                self.market.set_candles(start, 2, HOUR)
+                self.collect_candle_window(v, start, start + 2 * HOUR, True)
+                shifted = start + 2 * HOUR - MINUTE
+                self.market.candles[ms(shifted)] = ("100", "105", "95", "102")
+                self.market.calls.clear()
+                self.collect_candle_window(v, start, shifted + HOUR)
+                broad = self.candles(v).filter(timestamp=shifted).exists()
+                reads = len(self.market.calls)
+                self.collect_candle_window(v, shifted, shifted + HOUR, True)
+                self.assertTrue(self.candles(v).filter(timestamp=shifted).exists())
+                self.assertTrue(broad, f"broad made {reads} reads")
+
+    def test_binance_short_outside_range(self):
+        for v in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            with self.subTest(v=v):
+                self.market.set_candles(START, 2)
+                self.collect_candle_window(v, START, START + 2 * MINUTE, True, "1m")
+                self.market.candles[ms(START + MINUTE)] = ("100", "105", "95", "104")
+
+                def old_incomplete(url, **kw):
+                    rows = self.market.get(url, **kw).json()
+                    rows[0] = rows[0][:5]
+                    return self.market.reply("GET", url, rows)
+
+                err = None
+                try:
+                    with patch.object(httpx2, "get", side_effect=old_incomplete):
+                        self.collect_candle_window(
+                            v, START + MINUTE, START + 2 * MINUTE, True, "1m"
+                        )
+                except ValueError as e:
+                    err = str(e)
+                self.assertEqual(
+                    (err, self.candles(v).get(timestamp=START + MINUTE).close),
+                    (None, 104),
+                )
