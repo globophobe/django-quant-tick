@@ -119,7 +119,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
             if retry and data.get("next"):
                 ts_from = min(ts_from, cache_end)
             if ts_from < ts_to:
-                self._restore_cached_inputs(data, cache_end, max_gap, source_ids)
+                self._restore_cached_inputs(
+                    data, cache_end, max_gap, source_ids, requested_from=timestamp_from
+                )
         else:
             data = self.get_initial_cache(ts_from)
         return ts_from, ts_to, data
@@ -183,6 +185,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def get_collection_range(self, timestamp_from, timestamp_to, retry):
         return timestamp_from, timestamp_to
 
+    def get_replay_timestamp_from(self, timestamp, data):
+        return timestamp
+
     def get_incomplete_candle(
         self, timestamp: datetime, data: list, cache_data: dict
     ) -> tuple[list, dict]:
@@ -215,7 +220,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
         independent of today's gap tolerance. Validation reads each compacted file
         once and compares timestamp instants independently of Parquet precision.
         Legacy state checks the pending fixed window or replays threshold trades
-        from the recorded series start once, including earlier quiet partitions.
+        from the current reset period or recorded series start once, including
+        earlier quiet partitions. Ambiguous starts require an explicit rebuild.
         Completed threshold prefixes are compared in one pass. Closed quiet fixed
         windows release their source dependencies just like windows containing trades.
         Changed inputs require retry. Retry writes recheck the requested range even
@@ -306,7 +312,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         ).values.tobytes()
         return {"digest": "sha256:" + sha256(values).hexdigest()}
 
-    def _restore_cached_inputs(self, data, cache_end, max_gap, source_ids):
+    def _restore_cached_inputs(
+        self, data, cache_end, max_gap, source_ids, *, requested_from
+    ):
         """Reuse unchanged immutable inputs; revalidate changed partitions once.
 
         Segment fingerprints include consumed prefixes, not just the tail of
@@ -388,11 +396,17 @@ class Candle(AbstractCodeName, PolymorphicModel):
             else:
                 return
         self._restore_partial_inputs(
-            data, cache_end, max_gap=max_gap, source_ids=source_ids
+            data,
+            cache_end,
+            max_gap=max_gap,
+            source_ids=source_ids,
+            requested_from=requested_from,
         )
         self.validate_cached_inputs(cache_end, data, max_gap=max_gap)
 
-    def _restore_partial_inputs(self, cache_data, cache_end, *, max_gap, source_ids):
+    def _restore_partial_inputs(
+        self, cache_data, cache_end, *, max_gap, source_ids, requested_from
+    ):
         pending = (cache_data or {}).get("next")
         if pending and "open" not in pending:
             return
@@ -403,6 +417,18 @@ class Candle(AbstractCodeName, PolymorphicModel):
         completed = []
         if "window" in self.json_data and not cache_data.get("sources"):
             start = self.get_window_start(pending_start)
+            first_cache = CandleCache.objects.filter(candle=self).first()
+            if (
+                first_cache is not None
+                and first_cache.timestamp == start
+                and requested_from < start
+                and TradeData.objects.overlapping(
+                    self.symbol, requested_from, start, (1, 60, 1440)
+                ).exists()
+            ):
+                raise ValueError(
+                    "Saved trades before the first checkpoint cannot be validated; retry collection"
+                )
         elif "window" not in self.json_data:
             # Old checkpoints cannot prove which earlier partitions were quiet,
             # or which rows a preceding candle consumed in a shared partition.
@@ -413,6 +439,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
             if first_cache is not None:
                 start = first_cache.timestamp
+            start = self.get_replay_timestamp_from(start, cache_data)
             completed = list(
                 CandleData.objects.filter(
                     candle=self, timestamp__gte=start, timestamp__lt=cache_end
@@ -436,6 +463,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
         for lower, upper, trade_data in self.iter_all(
             start, cache_end, max_gap=max_gap, require_all=True
         ):
+            if not cache_data.get("sources") and lower > processed_until:
+                self._source_segments.append(
+                    {"from": processed_until, "to": lower, "digest": "empty"}
+                )
             if source_ids is not None:
                 source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
                     minutes=trade_data.frequency
@@ -464,7 +495,13 @@ class Candle(AbstractCodeName, PolymorphicModel):
             .cumsum()
         )
         consumed = total_ticks = 0
+        completed_ticks = (counts.iloc[-1] if len(counts) else 0) - (
+            pending["ticks"] if pending else 0
+        )
         for previous in completed:
+            # A later candle can open before this checkpoint but close after it.
+            if total_ticks == completed_ticks:
+                break
             total_ticks += previous.ticks
             stop = counts.searchsorted(total_ticks, side="right")
             if stop <= consumed or counts.iloc[stop - 1] != total_ticks:

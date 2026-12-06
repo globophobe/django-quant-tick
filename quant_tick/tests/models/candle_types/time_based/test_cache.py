@@ -197,7 +197,9 @@ class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, Te
 
         self.assertEqual(timestamp_from, retry_from)
         self.assertEqual(timestamp_to, self.three_hours_from_now)
-        self.assertEqual(data, {"cache": "before"})
+        self.assertEqual(
+            data, {"cache": "before", "next_timestamp": self.one_hour_from_now}
+        )
 
     def test_retry_deletes_overlapping_cache(self, mock_get_current_time):
         cache_before = CandleCache.objects.create(

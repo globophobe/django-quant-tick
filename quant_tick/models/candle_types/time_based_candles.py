@@ -72,6 +72,13 @@ class TimeBasedCandle(Candle):
         return dict(payload)
 
     def get_collection_range(self, timestamp_from, timestamp_to, retry):
+        timestamp_from, timestamp_to = self.symbol.clamp_timestamp_range(
+            timestamp_from, timestamp_to
+        ) or (timestamp_to, timestamp_to)
+        if self.date_from:
+            timestamp_from = max(timestamp_from, parse_datetime(self.date_from))
+        if self.date_to:
+            timestamp_to = min(timestamp_to, parse_datetime(self.date_to))
         self._window_anchor = self.get_series_anchor()
         if not retry:
             if self._window_anchor is None:
@@ -84,6 +91,9 @@ class TimeBasedCandle(Candle):
         windows, remainder = divmod(timestamp_to - start, step)
         end = start + (windows + bool(remainder)) * step
         return start, end
+
+    def get_initial_cache(self, timestamp):
+        return {"next_timestamp": self.get_window_start(timestamp)}
 
     def get_series_anchor(self):
         cache = CandleCache.objects.filter(candle=self).order_by("timestamp").first()
@@ -118,6 +128,8 @@ class TimeBasedCandle(Candle):
             timestamp_from, timestamp_to, retry, **kwargs
         )
         if retry:
+            if not data.get("next"):
+                data["next_timestamp"] = self.get_window_start(start)
             step = pd.Timedelta(self.json_data["window"])
             affected = CandleData.objects.filter(
                 candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
