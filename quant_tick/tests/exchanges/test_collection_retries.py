@@ -1351,6 +1351,37 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
     def collect_candle_window(self, v, a, b, retry=False, resolution="1h"):
         self.collect("exchange_candles", v, a, b, retry=retry, resolution=resolution)
 
+    def test_incomplete_native_open_does_not_cover_a_missing_closed_candle(self):
+        start = START + 9 * HOUR
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                self.market.set_candles(start, 2, HOUR)
+                self.collect_candle_window(venue, start, start + 2 * HOUR, True)
+                missing = start + 2 * HOUR - 2 * MINUTE
+                later = missing + HOUR
+                for timestamp in (missing, later):
+                    self.market.candles[ms(timestamp)] = ("100", "105", "95", "102")
+                self.collect_candle_window(venue, later, later + HOUR, True)
+                self.assertFalse(self.candles(venue).filter(timestamp=missing).exists())
+                self.market.calls.clear()
+                self.collect_candle_window(venue, start, later + MINUTE)
+                self.assertTrue(self.market.calls)
+                self.assertTrue(self.candles(venue).filter(timestamp=missing).exists())
+
+    def test_successful_retry_records_a_clipped_native_tail(self):
+        start = START + 9 * HOUR
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                self.market.set_candles(start, 2, HOUR)
+                end = start + 2 * HOUR + 45 * MINUTE
+                self.collect_candle_window(venue, start, end, True)
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect_candle_window(venue, start, end)
+                    self.assertEqual(self.market.calls, [])
+                self.assertEqual(self.candles(venue).count(), 2)
+                self.assertNotIn("_fetched_until", self.candles(venue).last().to_row())
+
     def test_clipped_repeated_reads(self):
         start = START + 9 * HOUR
         for v in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):

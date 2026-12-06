@@ -81,7 +81,10 @@ class ExchangeCandleData(models.Model):
         opens. Otherwise preserve each observation whose own closing boundary is
         outside the window; native venue candles need not use the epoch grid.
         Gap repairs set replace_window=False to update only returned observations;
-        extra fetch context cannot authorize deletion of omitted neighbors.
+        extra fetch context cannot authorize deletion of omitted neighbors. The
+        last returned row records the successful replacement range for tail planning.
+        Gap reads leave absent observations retryable; the marker does not certify
+        holes between stored candles.
         """
         coverage_start = max(
             timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
@@ -128,6 +131,13 @@ class ExchangeCandleData(models.Model):
                     json_data=json_data,
                 )
             )
+
+        if rows and (fetched_until := data_frame.attrs.get("fetched_until")):
+            latest = max(rows, key=lambda row: row.timestamp)
+            latest.json_data["_fetched_from"] = data_frame.attrs[
+                "fetched_from"
+            ].isoformat()
+            latest.json_data["_fetched_until"] = fetched_until.isoformat()
 
         with transaction.atomic():
             if assert_lease_owned is not None:
@@ -179,7 +189,13 @@ class ExchangeCandleData(models.Model):
         if include_notional:
             row["notional"] = self.notional
         if self.json_data:
-            row.update(self.json_data)
+            row.update(
+                {
+                    key: value
+                    for key, value in self.json_data.items()
+                    if key not in ("_fetched_from", "_fetched_until")
+                }
+            )
         return row
 
     class Meta:

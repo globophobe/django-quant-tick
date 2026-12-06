@@ -8,6 +8,7 @@ from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
     get_complete_interval_end,
     iter_chunks,
+    parse_datetime,
     parse_fixed_resolution_minutes,
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
@@ -489,8 +490,11 @@ def exchange_candles(
 ) -> None:
     """Fetch missing or requested candles and replace only completed observations.
 
-    Gap planning follows stored native intervals at minute precision, with one
+    Gap planning follows completed native intervals at minute precision, with one
     interval of context on either side to include shifted opens and their closes.
+    An unfinished observation bounds gaps but cannot cover a missing closed bar.
+    Successful retries record their inspected tail on returned candles; this avoids
+    repeating clipped tail reads without treating interior holes as covered.
     Newly requested prefixes and interior gaps need not follow a fixed time grid.
     Gap reads only update returned observations. Explicit retries replace their
     covered window, respecting each native candle's own closing boundary.
@@ -521,7 +525,9 @@ def exchange_candles(
                 frequency,
                 timestamp_from - interval,
                 timestamp_to,
-            ).values_list("timestamp", flat=True)
+            ).values_list(
+                "timestamp", "json_data___fetched_from", "json_data___fetched_until"
+            )
         )
         # Plan coverage at the API's minute resolution, retaining native timestamps
         # in storage. Seconds of timing variation must not hide a completed next
@@ -530,13 +536,22 @@ def exchange_candles(
         covered_until = timestamp_from
         last_opening = None
         latest_opening = timestamp_to - interval
-        for timestamp in sorted(existing):
+        fetched_until = None
+        next_opening = None
+        for timestamp, fetch_start, fetch_end in sorted(existing):
+            if (
+                fetch_start
+                and fetch_end
+                and parse_datetime(fetch_start) <= latest_opening
+            ):
+                fetched_until = max(
+                    fetched_until or timestamp_from, parse_datetime(fetch_end)
+                )
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
             )
             if timestamp.replace(second=0, microsecond=0) <= covered_until < opening:
                 covered_until = opening
-            last_opening = opening
             if (
                 opening > covered_until
                 and get_complete_interval_end(covered_until, frequency)
@@ -548,14 +563,25 @@ def exchange_candles(
                         min(opening + interval, timestamp_to),
                     )
                 )
+            if timestamp > latest_opening:
+                if next_opening is None:
+                    next_opening = opening
+                continue
+            last_opening = opening
             covered_until = max(covered_until, opening + interval)
-        if timestamp_from <= latest_opening and (
-            last_opening is None
-            or last_opening < get_complete_interval_end(latest_opening, frequency)
-            or latest_opening - last_opening >= interval / 2
-            or (
-                last_opening < latest_opening
-                and last_opening != get_complete_interval_end(last_opening, frequency)
+        if (
+            timestamp_from <= latest_opening
+            and (fetched_until is None or fetched_until < timestamp_to)
+            and (last_opening is None or next_opening != last_opening + interval)
+            and (
+                last_opening is None
+                or last_opening < get_complete_interval_end(latest_opening, frequency)
+                or latest_opening - last_opening >= interval / 2
+                or (
+                    last_opening < latest_opening
+                    and last_opening
+                    != get_complete_interval_end(last_opening, frequency)
+                )
             )
         ):
             # The last stored interval can overlap a differently phased completed
@@ -578,6 +604,9 @@ def exchange_candles(
             ts_to,
             resolution=resolution,
         )
+        if retry:
+            data_frame.attrs["fetched_from"] = ts_from
+            data_frame.attrs["fetched_until"] = ts_to
         ExchangeCandleData.write(
             symbol,
             frequency,
