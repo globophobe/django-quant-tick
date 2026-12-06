@@ -2286,3 +2286,31 @@ class CandleCacheStorageTest(BaseSymbolTest, TestCase):
                 timestamp__lt=timestamp_to,
             ).exists()
         )
+
+    def test_one_older_rebuilt_day_is_compacted_again(self):
+        start = get_min_time(get_current_time(), "1d") - pd.Timedelta("3d")
+        for day in (0, 2):
+            CandleCache.objects.create(
+                candle=self.candle,
+                timestamp=start + pd.Timedelta(days=day),
+                frequency=1440,
+                json_data={"sample_value": 0},
+            )
+        for hour in range(24):
+            CandleCache.objects.create(
+                candle=self.candle,
+                timestamp=start + pd.Timedelta(hours=hour),
+                frequency=60,
+                json_data={"sample_value": hour + 1},
+            )
+        for _ in range(2):
+            convert_candle_cache_to_daily(self.candle)
+            self.assertFalse(
+                CandleCache.objects.filter(candle=self.candle, frequency=60).exists()
+            )
+            self.assertEqual(
+                CandleCache.objects.get(
+                    candle=self.candle, timestamp=start, frequency=1440
+                ).json_data,
+                {"sample_value": 24},
+            )

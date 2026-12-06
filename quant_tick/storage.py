@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 from django.db import close_old_connections, transaction
 from django.db.models import Count, Q, QuerySet
-from django.db.models.functions import TruncDate, TruncHour
+from django.db.models.functions import TruncHour
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import FileData, Frequency
@@ -61,15 +61,8 @@ def convert_candle_cache_to_daily(
         hourly_or_minute_cache = candle_cache.filter(
             timestamp__lt=last_daily_cache.timestamp, frequency__lt=Frequency.DAY
         )
-        unique_dates = (
-            hourly_or_minute_cache.annotate(date=TruncDate("timestamp"))
-            .values("date")
-            .annotate(unique=Count("date"))
-        )
-        if unique_dates.count() <= 1:
-            timestamp_from = last_daily_cache.timestamp
-        else:
-            timestamp_from = hourly_or_minute_cache.only("timestamp").first().timestamp
+        earlier = hourly_or_minute_cache.only("timestamp").first()
+        timestamp_from = earlier.timestamp if earlier else last_daily_cache.timestamp
     else:
         any_cache = candle_cache.only("timestamp").first()
         if any_cache:

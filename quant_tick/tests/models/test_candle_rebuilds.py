@@ -10,6 +10,7 @@ from django.test import TestCase, TransactionTestCase, override_settings
 from quant_tick import storage
 from quant_tick.constants import FileData
 from quant_tick.models import (
+    AdaptiveCandle,
     CandleCache,
     CandleData,
     ConstantCandle,
@@ -84,6 +85,30 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
         state.pop("varianceOpen", None)
         state.pop("varianceClose", None)
         row.save(update_fields=["json_data"])
+
+    def test_adaptive_retry_preserves_days_without_rebuildable_warmup(self):
+        symbol = self.get_symbol(save_raw=True)
+        candle = AdaptiveCandle.objects.create(
+            symbol=symbol,
+            json_data={
+                "source_data": FileData.RAW,
+                "sample_type": "notional",
+                "moving_average_number_of_days": 1,
+                "target_candles_per_day": 1,
+                "cache_reset": 1440,
+            },
+        )
+        day = 24 * HOUR
+        old = write(symbol, DAY - day, day, ticks([100], start=DAY - day))
+        for at in (DAY, DAY + day):
+            write(symbol, at, day, ticks([100, 110], start=at))
+        candle.candles(DAY, DAY + 2 * day)
+        saved = list(CandleData.objects.filter(candle=candle).values())
+        self.assertEqual(len(saved), 3)
+        old.delete()
+        with self.assertRaisesRegex(ValueError, "(warmup|partition|aggregate)"):
+            candle.candles(DAY, DAY + 2 * day, retry=True)
+        self.assertEqual(list(CandleData.objects.filter(candle=candle).values()), saved)
 
     def test_completed_constant_bars_survive_nonretry_read_of_historical_legacy_cache(
         self,
@@ -269,6 +294,121 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+    def test_partition_writes_recheck_gap_and_pending_candle_sources(self):
+        for correction in ("gap", "partial"):
+            with self.subTest(correction=correction):
+                symbol = self.get_symbol(save_raw=True)
+                candle = TimeBasedCandle.objects.create(
+                    symbol=symbol,
+                    json_data={
+                        "source_data": FileData.RAW,
+                        "window": "3min",
+                    },
+                )
+                for minute, price in ((0, 100), (2, 110)):
+                    at = DAY + minute * MINUTE
+                    write(symbol, at, MINUTE, ticks([price], start=at))
+                original = TimeBasedCandle.aggregate
+                changed = False
+
+                def aggregate(
+                    instance,
+                    start,
+                    end,
+                    *args,
+                    original=original,
+                    correction=correction,
+                    symbol=symbol,
+                    **kwargs,
+                ):
+                    nonlocal changed
+                    result = original(instance, start, end, *args, **kwargs)
+                    if start == DAY + 2 * MINUTE and not changed:
+                        changed = True
+                        self.assertFalse(connection.in_atomic_block)
+                        at = DAY + MINUTE if correction == "gap" else DAY
+                        write(symbol, at, MINUTE, ticks([350], start=at))
+                    return result
+
+                with (
+                    patch.object(TimeBasedCandle, "aggregate", aggregate),
+                    self.assertRaisesRegex(RuntimeError, "Trade source changed"),
+                ):
+                    candle.candles(DAY, DAY + 3 * MINUTE, max_gap=MINUTE)
+                self.assertTrue(changed)
+                self.assertFalse(CandleData.objects.filter(candle=candle).exists())
+                if correction == "partial":
+                    with self.assertRaisesRegex(ValueError, "do not match"):
+                        candle.candles(DAY, DAY + 3 * MINUTE, max_gap=MINUTE)
+                candle.candles(DAY, DAY + 3 * MINUTE, retry=True, max_gap=MINUTE)
+                row = CandleData.objects.get(candle=candle)
+                self.assertEqual(
+                    (row.high, row.ticks), (350, 3 if correction == "gap" else 2)
+                )
+
+    def test_adaptive_write_rechecks_threshold_history(self):
+        symbol = self.get_symbol(save_raw=True)
+        day = 24 * HOUR
+        old = DAY - day
+        write(symbol, old, day, ticks([100], start=old))
+        write(symbol, DAY, MINUTE, ticks([100, 110]))
+        candle = AdaptiveCandle.objects.create(
+            symbol=symbol,
+            json_data={
+                "source_data": FileData.RAW,
+                "sample_type": "notional",
+                "moving_average_number_of_days": 1,
+                "target_candles_per_day": 1,
+            },
+        )
+        original = AdaptiveCandle.get_cache_data
+
+        def update_threshold(instance, *args):
+            result = original(instance, *args)
+            write(symbol, old, day, ticks([100, 110], start=old))
+            return result
+
+        with (
+            patch.object(AdaptiveCandle, "get_cache_data", update_threshold),
+            self.assertRaisesRegex(RuntimeError, "Trade source changed"),
+        ):
+            candle.candles(DAY, DAY + MINUTE)
+        self.assertFalse(CandleData.objects.filter(candle=candle).exists())
+        candle.candles(DAY, DAY + MINUTE)
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 1)
+
+    def test_pending_adaptive_candle_keeps_earlier_warmup_sources(self):
+        symbol = self.get_symbol(save_raw=True)
+        day = 24 * HOUR
+        write(symbol, DAY - day, day, ticks([100, 100], start=DAY - day))
+        for at in (DAY, DAY + day):
+            write(symbol, at, day, ticks([100], start=at))
+        candle = AdaptiveCandle.objects.create(
+            symbol=symbol,
+            json_data={
+                "source_data": FileData.RAW,
+                "sample_type": "notional",
+                "moving_average_number_of_days": 1,
+                "target_candles_per_day": 1,
+            },
+        )
+        original = AdaptiveCandle.aggregate
+
+        def correct_warmup(instance, start, *args, **kwargs):
+            result = original(instance, start, *args, **kwargs)
+            if start == DAY + day:
+                write(symbol, DAY - day, day, ticks([100], start=DAY - day))
+            return result
+
+        with (
+            patch.object(AdaptiveCandle, "aggregate", correct_warmup),
+            self.assertRaisesRegex(RuntimeError, "Trade source changed"),
+        ):
+            candle.candles(DAY, DAY + 2 * day)
+        self.assertFalse(CandleData.objects.filter(candle=candle).exists())
+        candle.candles(DAY, DAY + 2 * day, retry=True)
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 2)
+
     def test_retry_does_not_save_values_read_before_source_replacement(self):
         symbol = self.get_symbol(save_raw=True)
         write(symbol, DAY, MINUTE, ticks([100]))

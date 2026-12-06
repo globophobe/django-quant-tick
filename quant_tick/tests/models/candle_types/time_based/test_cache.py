@@ -234,7 +234,9 @@ class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, Te
     def test_one_candle_from_trade_with_existing_one_minute_candle_cache(
         self, mock_get_current_time
     ):
-        filtered_1 = self.get_filtered(self.timestamp_from)
+        filtered_1 = self.get_filtered(
+            self.timestamp_from, price=Decimal(5), notional=Decimal(1), tick_rule=1
+        )
         CandleCache.objects.create(
             candle=self.candle,
             timestamp=self.timestamp_from,
@@ -242,10 +244,17 @@ class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, Te
             json_data=get_next_cache(filtered_1, {}),
         )
         one_minute_from_now = self.timestamp_from + pd.Timedelta("1min")
-        filtered_2 = self.get_filtered(one_minute_from_now)
-        self.write_trade_data(self.timestamp_from, self.one_hour_from_now, filtered_2)
+        filtered_2 = self.get_filtered(
+            one_minute_from_now, price=Decimal(6), notional=Decimal(2), tick_rule=-1
+        )
+        self.write_trade_data(
+            self.timestamp_from,
+            self.one_hour_from_now,
+            pd.concat([filtered_1, filtered_2], ignore_index=True),
+        )
         self.candle.candles(self.timestamp_from, self.one_hour_from_now)
         candle_data = CandleData.objects.all()
         self.assertEqual(candle_data.count(), 1)
         self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
+        self.assert_combined_candle([filtered_1, filtered_2])
         self.assertEqual(CandleCache.objects.last().json_data, {})

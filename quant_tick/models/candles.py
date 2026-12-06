@@ -58,7 +58,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         retry: bool = False,
         *,
         max_gap: timedelta = timedelta(0),
-        source_ids: set[int] | None = None,
+        source_ids: dict[int, datetime] | None = None,
     ) -> tuple[datetime, datetime, dict]:
         """Clamp the requested range to available trade and cache data."""
         timestamp_range = self.symbol.clamp_timestamp_range(
@@ -117,6 +117,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 self._restore_partial_variance(
                     data, cache_end, max_gap=max_gap, source_ids=source_ids
                 )
+                self.validate_cached_inputs(ts_from, data)
         else:
             data = self.get_initial_cache(ts_from)
         return ts_from, ts_to, data
@@ -165,6 +166,13 @@ class Candle(AbstractCodeName, PolymorphicModel):
         """Hook for per-slice cache updates."""
         return data
 
+    def validate_cached_inputs(self, timestamp: datetime, data: dict) -> None:
+        """Check any inputs reused from an existing checkpoint."""
+
+    def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
+        pending = (data or {}).get("next", {})
+        return min(timestamp, parse_datetime(pending.get("timestamp", timestamp)))
+
     def get_incomplete_candle(
         self, timestamp: datetime, data: list, cache_data: dict
     ) -> tuple[list, dict]:
@@ -188,8 +196,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         Retries prepare replacements in a temporary spool before one atomic
         write, keeping source reads outside database locks. Concurrent writes
         invalidate prepared state. The symbol lock also fences replacement of
-        the immutable source partitions used to prepare each write. Legacy
-        variance endpoints are recovered from matching partial-candle trades;
+        the immutable source partitions and absent intervals used by each write,
+        including pending candles and adaptive threshold history. Cached partial
+        metrics are checked against their trades, recovering legacy endpoints;
         changed source metrics require an explicit retry instead of a hybrid cache.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
@@ -198,14 +207,17 @@ class Candle(AbstractCodeName, PolymorphicModel):
             if retry
             else nullcontext() as prepared
         ):
-            self._collect_candles(
-                timestamp_from,
-                timestamp_to,
-                retry,
-                assert_lease_owned,
-                max_gap=max_gap,
-                prepared=prepared,
-            )
+            try:
+                self._collect_candles(
+                    timestamp_from,
+                    timestamp_to,
+                    retry,
+                    assert_lease_owned,
+                    max_gap=max_gap,
+                    prepared=prepared,
+                )
+            finally:
+                self.__dict__.pop("_source_ids", None)
 
     def _cache_revision(self):
         return (
@@ -215,7 +227,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             .first()
         )
 
-    def _lock_write(self, revision, source_ids):
+    def _lock_write(self, revision, source_ids, source_from, source_to, watermark):
         """Check caches and immutable source rows with the symbol lock held."""
         Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
         if self._cache_revision() != revision:
@@ -229,24 +241,31 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 raise RuntimeError(
                     "Trade source changed during aggregation; retry collection"
                 )
+        if (
+            TradeData.objects.overlapping(
+                self.symbol, source_from, source_to, (1, 60, 1440)
+            )
+            .filter(pk__gt=watermark)
+            .exists()
+        ):
+            raise RuntimeError(
+                "Trade source changed during aggregation; retry collection"
+            )
 
     def _restore_partial_variance(self, cache_data, cache_end, *, max_gap, source_ids):
         pending = (cache_data or {}).get("next")
         if not pending or "open" not in pending:
             return
-        try:
-            variance_prices(pending)
-            return
-        except ValueError:
-            pass
         start = parse_datetime(pending["timestamp"])
         frames = []
         processed_until = start
         for lower, upper, trade_data in self.iter_all(
-            start, cache_end, max_gap=max_gap
+            start, cache_end, max_gap=max_gap, require_all=True
         ):
             if source_ids is not None:
-                source_ids.add(trade_data.pk)
+                source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
+                    minutes=trade_data.frequency
+                )
             frames.append(self.get_data_frame(lower, upper, trade_data))
             processed_until = upper
         frames = [frame for frame in frames if not frame.empty]
@@ -289,8 +308,15 @@ class Candle(AbstractCodeName, PolymorphicModel):
         max_gap,
         prepared,
     ):
-        revision = self._cache_revision()
-        source_ids = set()
+        with TradeData.storage_transaction(self.symbol):
+            revision = self._cache_revision()
+            # Wait for earlier source writes: sequence ids order allocation, not
+            # commits. Later writes for this symbol must then have a newer id.
+            watermark = (
+                TradeData.objects.order_by("-pk").values_list("pk", flat=True).first()
+                or 0
+            )
+        source_ids = self._source_ids = {}
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,
             timestamp_to,
@@ -300,6 +326,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if min_ts_from >= max_ts_to:
             return
+        source_from = self.get_source_timestamp_from(min_ts_from, cache_data)
         if retry:
             timestamp_delete_from = self.get_retry_timestamp_delete_from(
                 min_ts_from, cache_data
@@ -307,9 +334,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         processed_until = min_ts_from
         prepared_count = 0
         for ts_from, ts_to, trade_data in self.iter_all(
-            min_ts_from, max_ts_to, max_gap=max_gap
+            min_ts_from, max_ts_to, max_gap=max_gap, require_all=retry
         ):
-            source_ids.add(trade_data.pk)
+            source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
+                minutes=trade_data.frequency
+            )
             trade_candle = self.get_trade_candle(ts_from, ts_to, trade_data)
             df = (
                 pd.DataFrame([])
@@ -334,11 +363,17 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 prepared_count += 1
             else:
                 with TradeData.storage_transaction(self.symbol, assert_lease_owned):
-                    self._lock_write(revision, source_ids)
+                    self._lock_write(
+                        revision, source_ids, source_from, ts_to, watermark
+                    )
                     self.write_cache(ts_from, ts_to, cache_data)
                     self.write_data(ts_from, ts_to, boundary_data + data)
                     revision = self._cache_revision()
-                    source_ids.clear()
+                    source_from = self.get_source_timestamp_from(ts_to, cache_data)
+                    for key in [
+                        key for key, end in source_ids.items() if end <= source_from
+                    ]:
+                        del source_ids[key]
             ts = ts_to.replace(tzinfo=None)
             logger.info(f"Candle {self}: {ts}")
             processed_until = ts_to
@@ -349,7 +384,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         if prepared is not None:
             prepared.seek(0)
             with TradeData.storage_transaction(self.symbol, assert_lease_owned):
-                self._lock_write(revision, source_ids)
+                self._lock_write(
+                    revision, source_ids, source_from, max_ts_to, watermark
+                )
                 self.on_retry(
                     min_ts_from, max_ts_to, timestamp_delete_from=timestamp_delete_from
                 )
@@ -455,6 +492,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
         *,
         max_gap: timedelta = timedelta(0),
+        require_all: bool = False,
     ) -> Generator[tuple[datetime, datetime, TradeData], None, None]:
         """Yield slices until a gap exceeds max_gap; zero preserves strict reads."""
         max_ts_to = get_min_time(get_current_time(), value="1min")
@@ -505,10 +543,13 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 # Clamp to requested range
                 td_from = max(obj_from, expected_from)
                 td_to = min(obj_to, ts_to, max_ts_to)
-                if td_from < td_to and self.can_aggregate(
-                    td_from, td_to, max_gap=max_gap
-                ):
-                    yield td_from, td_to, obj
+                if td_from < td_to:
+                    if self.can_aggregate(td_from, td_to, max_gap=max_gap):
+                        yield td_from, td_to, obj
+                    elif require_all:
+                        raise ValueError(
+                            "Candle retry cannot aggregate a partition with unavailable warmup"
+                        )
                 expected_from = obj_to
 
     def get_data_frame(

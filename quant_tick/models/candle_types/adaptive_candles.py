@@ -24,6 +24,20 @@ class AdaptiveCandle(ConstantCandle):
     def get_initial_cache(self, timestamp: datetime) -> dict:
         return {"date": timestamp.date(), "target_value": None, "sample_value": 0}
 
+    def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
+        start = super().get_source_timestamp_from(timestamp, data)
+        return get_min_time(start, "1d") - timedelta(
+            days=self.json_data["moving_average_number_of_days"]
+        )
+
+    def validate_cached_inputs(self, timestamp: datetime, data: dict) -> None:
+        if (
+            data.get("date") == timestamp.date()
+            and data.get("target_value") is not None
+            and self.get_moving_average_value(timestamp) != data["target_value"]
+        ):
+            raise ValueError("Adaptive threshold history changed; retry collection")
+
     def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
         """Refresh cache target for the current day."""
         data = super().get_cache_data(timestamp, data)
@@ -49,18 +63,19 @@ class AdaptiveCandle(ConstantCandle):
         days = self.json_data["moving_average_number_of_days"]
         trade_data = (
             self.get_trade_data_for_moving_average(timestamp)
-            .only("json_data")
-            .values("json_data")
+            .values("pk", "timestamp", "frequency", "json_data")
             .order_by("-timestamp")
         )
         sample_type = self.json_data["sample_type"]
-        total = sum(
-            [
-                t["json_data"]["candle"][sample_type]
-                for t in trade_data
-                if t["json_data"] is not None
-            ]
-        )
+        total = Decimal(0)
+        source_ids = getattr(self, "_source_ids", None)
+        for row in trade_data:
+            if source_ids is not None:
+                source_ids[row["pk"]] = row["timestamp"] + timedelta(
+                    minutes=row["frequency"]
+                )
+            if row["json_data"] is not None:
+                total += row["json_data"]["candle"][sample_type]
         return total / days / self.json_data["target_candles_per_day"]
 
     def has_moving_average_history(
