@@ -1446,6 +1446,28 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                     if end == short:
                         self.assertEqual(self.market.calls, [])
 
+    def test_empty_tail_extension_retains_its_native_inspection_marker(self):
+        start = START + 9 * HOUR + 59 * MINUTE
+        first = start + pd.Timedelta(seconds=59)
+        second = START + 11 * HOUR + pd.Timedelta(seconds=1)
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            with self.subTest(venue=venue):
+                self.market.candles = {
+                    ms(at): ("100", "105", "95", "102") for at in (first, second)
+                }
+                self.collect_candle_window(venue, start, START + 11 * HOUR)
+                self.collect_candle_window(venue, start, START + 12 * HOUR)
+                for _ in range(2):
+                    self.market.calls.clear()
+                    self.collect_candle_window(venue, start, START + 12 * HOUR)
+                    self.assertEqual(self.market.calls, [])
+                self.assertEqual(
+                    list(self.candles(venue).values_list("timestamp", flat=True)),
+                    [first],
+                )
+                self.collect_candle_window(venue, start, START + 12 * HOUR + MINUTE)
+                self.assertTrue(self.candles(venue).filter(timestamp=second).exists())
+
     def test_retention_overlap_cannot_bridge_uninspected_native_openings(self):
         venue = Exchange.HYPERLIQUID
         start = START + 9 * HOUR + 4 * MINUTE

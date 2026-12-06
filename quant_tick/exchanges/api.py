@@ -493,6 +493,7 @@ def exchange_candles(
     Gap planning follows completed native intervals at minute precision, with one
     interval of context on either side to include shifted opens and their closes.
     An unfinished observation bounds gaps but cannot cover a missing closed bar.
+    Fetch context includes the actual native opening behind a rounded boundary.
     Successful reads record their inspected tail on returned candles; this avoids
     repeating clipped tail reads without treating interior holes as covered.
     Newly requested prefixes and interior gaps need not follow a fixed time grid.
@@ -538,6 +539,7 @@ def exchange_candles(
         latest_opening = timestamp_to - interval
         inspected = []
         next_opening = None
+        native_openings = {}
         for timestamp, fetch_start, fetch_end in sorted(existing):
             if fetch_start and fetch_end:
                 inspected.append(
@@ -546,6 +548,7 @@ def exchange_candles(
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
             )
+            native_openings.setdefault(opening, timestamp)
             if timestamp.replace(second=0, microsecond=0) <= covered_until < opening:
                 covered_until = opening
             if (
@@ -594,6 +597,9 @@ def exchange_candles(
         windows = []
         for ts_from, ts_to in gaps:
             ts_from = max(timestamp_from, ts_from - interval)
+            ts_from = max(
+                timestamp_from, min(ts_from, native_openings.get(ts_from, ts_from))
+            )
             ts_to = min(timestamp_to, ts_to + interval)
             if windows and ts_from <= windows[-1][1]:
                 windows[-1] = (windows[-1][0], max(windows[-1][1], ts_to))
