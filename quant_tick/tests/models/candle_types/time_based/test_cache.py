@@ -75,7 +75,10 @@ class TimeBasedTwoMinuteFrequencyCandleTest(
         candle_cache = CandleCache.objects.all()
         self.assertEqual(candle_cache.count(), 2)
         self.assertGreater(len(candle_cache.first().json_data), 0)
-        self.assertEqual(len(candle_cache.last().json_data), 0)
+        self.assertEqual(
+            candle_cache.last().json_data,
+            {"next_timestamp": self.two_minutes_from_now},
+        )
 
         candle_data = CandleData.objects.all()
         self.assertEqual(candle_data.count(), 1)
@@ -144,7 +147,10 @@ class TimeBasedTwoHourFrequencyCandleTest(
         candle_cache = CandleCache.objects.all()
         self.assertEqual(candle_cache.count(), 2)
         self.assertGreater(len(candle_cache.first().json_data), 0)
-        self.assertEqual(len(candle_cache.last().json_data), 0)
+        self.assertEqual(
+            candle_cache.last().json_data,
+            {"next_timestamp": self.two_hours_from_now},
+        )
 
         candle_data = CandleData.objects.all()
         self.assertEqual(candle_data.count(), 1)
@@ -256,4 +262,7 @@ class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, Te
         self.assertEqual(candle_data.count(), 1)
         self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
         self.assert_combined_candle([filtered_1, filtered_2])
-        self.assertEqual(CandleCache.objects.last().json_data, {})
+        self.assertEqual(
+            CandleCache.objects.last().json_data,
+            {"next_timestamp": self.one_hour_from_now},
+        )

@@ -7,7 +7,7 @@ from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
 from quant_tick.constants import Frequency
-from quant_tick.lib import filter_by_timestamp, iter_chunks
+from quant_tick.lib import filter_by_timestamp, iter_chunks, parse_datetime
 from quant_tick.lib.candles import variance_prices
 
 from ..candles import Candle, CandleCache, CandleData
@@ -16,7 +16,7 @@ from ..candles import Candle, CandleCache, CandleData
 class TimeBasedCandle(Candle):
     """Fixed-window candles.
 
-    Quiet slices retain their next boundary, so file compaction cannot change
+    All slices retain their next boundary, so gaps and file compaction cannot change
     the series phase. Retries include complete affected windows on that phase.
     If the available source cannot rebuild a saved window in full,
     its candles and checkpoints remain unchanged. Coarser checkpoints retain
@@ -67,21 +67,33 @@ class TimeBasedCandle(Candle):
         obj_to = trade_data.timestamp + pd.Timedelta(f"{trade_data.frequency}min")
         if timestamp_from != obj_from or timestamp_to != obj_to:
             return None
+        if timestamp_to > self.get_window_start(timestamp_from) + pd.Timedelta(window):
+            return None
         return dict(payload)
 
     def get_collection_range(self, timestamp_from, timestamp_to, retry):
+        self._window_anchor = self.get_series_anchor()
         if not retry:
+            if self._window_anchor is None:
+                self._window_anchor = timestamp_from
             return timestamp_from, timestamp_to
         step = pd.Timedelta(self.json_data["window"])
         start = self.get_window_start(timestamp_from)
+        if self._window_anchor is None:
+            self._window_anchor = start
         windows, remainder = divmod(timestamp_to - start, step)
         end = start + (windows + bool(remainder)) * step
         return start, end
 
-    def get_window_start(self, timestamp):
-        """Follow the series' original phase, including windows without trades."""
+    def get_series_anchor(self):
         cache = CandleCache.objects.filter(candle=self).order_by("timestamp").first()
-        anchor = cache.timestamp if cache else None
+        anchor = None
+        if cache:
+            anchor = parse_datetime(
+                cache.json_data.get("next", {}).get("timestamp")
+                or cache.json_data.get("next_timestamp")
+                or cache.timestamp
+            )
         if anchor is None:
             anchor = (
                 CandleData.objects.filter(candle=self)
@@ -89,8 +101,15 @@ class TimeBasedCandle(Candle):
                 .values_list("timestamp", flat=True)
                 .first()
             )
+        return anchor
+
+    def get_window_start(self, timestamp):
+        """Extend the original phase in both directions, including quiet windows."""
+        anchor = getattr(self, "_window_anchor", None)
+        if anchor is None:
+            anchor = self.get_series_anchor()
         step = pd.Timedelta(self.json_data["window"])
-        if anchor is None or timestamp < anchor:
+        if anchor is None:
             return pd.Timestamp(timestamp).floor(step)
         return anchor + ((timestamp - anchor) // step) * step
 
@@ -151,7 +170,11 @@ class TimeBasedCandle(Candle):
         elif "next_timestamp" in cache_data:
             ts_from = cache_data.pop("next_timestamp")
         else:
-            ts_from = timestamp_from
+            ts_from = (
+                self.get_window_start(timestamp_from)
+                if getattr(self, "_window_anchor", None) is not None
+                else timestamp_from
+            )
 
         max_ts_to = self.get_max_timestamp_to(ts_from, timestamp_to)
         ts_to = None
@@ -200,6 +223,8 @@ class TimeBasedCandle(Candle):
                     )
             if "next" not in cache_data:
                 cache_data["next_timestamp"] = cache_ts_from
+        else:
+            cache_data["next_timestamp"] = ts_to
 
         self._completed_window_end = ts_to
         return data, cache_data

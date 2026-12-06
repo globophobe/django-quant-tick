@@ -214,9 +214,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
         sources avoid rereads; replacement partitions must reproduce every slice
         independent of today's gap tolerance. Validation reads each compacted file
         once and compares timestamp instants independently of Parquet precision.
-        Legacy state checks the fixed window's prefix and the threshold candle's
-        consumed tail, even when no candle was pending. Closed quiet fixed windows
-        release their source dependencies just like windows containing trades.
+        Legacy state checks the pending fixed window or replays threshold trades
+        from the recorded series start once, including earlier quiet partitions.
+        Completed threshold prefixes are compared in one pass. Closed quiet fixed
+        windows release their source dependencies just like windows containing trades.
         Changed inputs require retry. Retry writes recheck the requested range even
         when missing source partitions shortened the prepared range.
         """
@@ -239,7 +240,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 self.__dict__.pop("_source_ids", None)
                 self.__dict__.pop("_source_segments", None)
                 self.__dict__.pop("_completed_window_end", None)
-                self.__dict__.pop("_collection_from", None)
+                self.__dict__.pop("_window_anchor", None)
 
     def _cache_revision(self):
         return (
@@ -401,43 +402,22 @@ class Candle(AbstractCodeName, PolymorphicModel):
         start = pending_start
         completed = []
         if "window" in self.json_data and not cache_data.get("sources"):
-            start = self.get_window_start(
-                min(pending_start, getattr(self, "_collection_from", pending_start))
-            )
+            start = self.get_window_start(pending_start)
         elif "window" not in self.json_data:
-            previous = (
-                CandleData.objects.filter(
-                    candle=self, timestamp__lte=pending_start, timestamp__lt=cache_end
-                )
-                .order_by("-timestamp", "-pk")
+            # Old checkpoints cannot prove which earlier partitions were quiet,
+            # or which rows a preceding candle consumed in a shared partition.
+            first_cache = (
+                CandleCache.objects.filter(candle=self, timestamp__lt=cache_end)
+                .order_by("timestamp")
                 .first()
             )
-            if previous is not None:
-                # The containing checkpoint also covers trades before this
-                # candle's first fill. Recheck that prefix for late arrivals.
-                cache = (
-                    CandleCache.objects.filter(
-                        candle=self, timestamp__lte=previous.timestamp
-                    )
-                    .order_by("-timestamp")
-                    .first()
-                )
-                start = cache.timestamp if cache else previous.timestamp
-                completed = list(
-                    CandleData.objects.filter(
-                        candle=self,
-                        timestamp__gte=start,
-                        timestamp__lte=previous.timestamp,
-                    ).order_by("timestamp", "pk")
-                )
-            elif not cache_data.get("sources"):
-                first_cache = (
-                    CandleCache.objects.filter(candle=self, timestamp__lt=cache_end)
-                    .order_by("timestamp")
-                    .first()
-                )
-                if first_cache is not None:
-                    start = first_cache.timestamp
+            if first_cache is not None:
+                start = first_cache.timestamp
+            completed = list(
+                CandleData.objects.filter(
+                    candle=self, timestamp__gte=start, timestamp__lt=cache_end
+                ).order_by("timestamp", "pk")
+            )
         if start < pending_start and "window" in self.json_data:
             first = (
                 TradeData.objects.overlapping(
@@ -478,14 +458,18 @@ class Candle(AbstractCodeName, PolymorphicModel):
         df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         # Reconstruct the completed prefix, then use every remaining trade.
         # Selecting just the saved tail count hides late arrivals before that tail.
+        counts = (
+            df.get("totalTicks", df.get("ticks", pd.Series(1, index=df.index)))
+            .fillna(1)
+            .cumsum()
+        )
+        consumed = total_ticks = 0
         for previous in completed:
-            counts = df.get(
-                "totalTicks", df.get("ticks", pd.Series(1, index=df.index))
-            ).fillna(1)
-            selected = counts.cumsum() <= previous.ticks
-            if counts.loc[selected].sum() != previous.ticks:
+            total_ticks += previous.ticks
+            stop = counts.searchsorted(total_ticks, side="right")
+            if stop <= consumed or counts.iloc[stop - 1] != total_ticks:
                 raise ValueError("Saved trades do not match the completed prefix")
-            rebuilt = self._aggregate_candle(df.loc[selected])
+            rebuilt = self._aggregate_candle(df.iloc[consumed:stop])
             for key, value in rebuilt.items():
                 field = camel_to_snake(key)
                 if field in CandleData.DATA_FIELDS or key == "timestamp":
@@ -507,7 +491,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     continue
                 if value != expected:
                     raise ValueError("Saved trades do not match the completed prefix")
-            df = df.loc[~selected]
+            consumed = stop
+        df = df.iloc[consumed:]
         if not pending:
             if not df.empty:
                 raise ValueError(
@@ -552,7 +537,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
         )
-        self._collection_from = timestamp_from
         source_ids = self._source_ids = {}
         self._source_segments = []
         min_ts_from, max_ts_to, cache_data = self.initialize(
@@ -568,6 +552,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             timestamp_from,
             self.get_source_timestamp_from(min_ts_from, cache_data),
             cache_data.get("sources", {}).get("from", min_ts_from),
+            self._source_segments[0]["from"] if self._source_segments else min_ts_from,
         )
         if retry:
             timestamp_delete_from = self.get_retry_timestamp_delete_from(
