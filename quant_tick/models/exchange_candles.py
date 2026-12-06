@@ -10,6 +10,7 @@ from pandas import DataFrame
 from quant_tick.lib import (
     get_complete_interval_end,
     normalize_timestamp_data_frame,
+    parse_datetime,
     to_decimal_or_none,
     to_utc_datetime,
 )
@@ -82,7 +83,9 @@ class ExchangeCandleData(models.Model):
         outside the window; native venue candles need not use the epoch grid.
         Gap repairs set replace_window=False to update only returned observations;
         extra fetch context cannot authorize deletion of omitted neighbors. The
-        last returned row records the successful replacement range for tail planning.
+        last returned row records the successful read range for tail planning.
+        Replaced rows' inspected ranges overlap this read at those rows' openings;
+        their union survives on the new last row, including an extended prefix.
         Gap reads leave absent observations retryable; the marker does not certify
         holes between stored candles.
         """
@@ -132,13 +135,6 @@ class ExchangeCandleData(models.Model):
                 )
             )
 
-        if rows and (fetched_until := data_frame.attrs.get("fetched_until")):
-            latest = max(rows, key=lambda row: row.timestamp)
-            latest.json_data["_fetched_from"] = data_frame.attrs[
-                "fetched_from"
-            ].isoformat()
-            latest.json_data["_fetched_until"] = fetched_until.isoformat()
-
         with transaction.atomic():
             if assert_lease_owned is not None:
                 assert_lease_owned()
@@ -165,6 +161,17 @@ class ExchangeCandleData(models.Model):
                 existing = existing.filter(
                     timestamp__in=[row.timestamp for row in rows]
                 )
+            if rows and (fetched_until := data_frame.attrs.get("fetched_until")):
+                fetched_from = max(coverage_start, data_frame.attrs["fetched_from"])
+                for lower, upper in existing.values_list(
+                    "json_data___fetched_from", "json_data___fetched_until"
+                ):
+                    if lower and upper:
+                        fetched_from = min(fetched_from, parse_datetime(lower))
+                        fetched_until = max(fetched_until, parse_datetime(upper))
+                latest = max(rows, key=lambda row: row.timestamp)
+                latest.json_data["_fetched_from"] = fetched_from.isoformat()
+                latest.json_data["_fetched_until"] = fetched_until.isoformat()
             existing.delete()
             cls.objects.bulk_create(rows)
 

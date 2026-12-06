@@ -503,8 +503,8 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             list(self.candles(exchange).values_list("timestamp", flat=True)),
             [start, start + HOUR],
         )
-        # The previous 10:30 candle cannot prove that a 10:35 open is absent.
-        # It closes at this request's end even though it overlaps the saved bar.
+        # This tail was explicitly inspected. A subsequently corrected native
+        # observation is collected by retry without refetching unchanged tails.
         last_open = start + 65 * MINUTE
         self.market.candles[ms(last_open)] = ("100", "105", "95", "102")
         self.market.calls.clear()
@@ -516,7 +516,15 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             retry=False,
             resolution="1h",
         )
-        self.assertTrue(self.market.calls)
+        self.assertFalse(self.market.calls)
+        self.collect(
+            "exchange_candles",
+            exchange,
+            start + 45 * MINUTE,
+            start + 125 * MINUTE,
+            retry=True,
+            resolution="1h",
+        )
         self.assertTrue(self.candles(exchange).filter(timestamp=last_open).exists())
 
     def test_native_gap_planning_handles_seconds_without_repeated_reads(self):
@@ -1354,33 +1362,53 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
     def test_incomplete_native_open_does_not_cover_a_missing_closed_candle(self):
         start = START + 9 * HOUR
         for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
-            with self.subTest(venue=venue):
-                self.market.set_candles(start, 2, HOUR)
-                self.collect_candle_window(venue, start, start + 2 * HOUR, True)
-                missing = start + 2 * HOUR - 2 * MINUTE
-                later = missing + HOUR
-                for timestamp in (missing, later):
-                    self.market.candles[ms(timestamp)] = ("100", "105", "95", "102")
-                self.collect_candle_window(venue, later, later + HOUR, True)
-                self.assertFalse(self.candles(venue).filter(timestamp=missing).exists())
-                self.market.calls.clear()
-                self.collect_candle_window(venue, start, later + MINUTE)
-                self.assertTrue(self.market.calls)
-                self.assertTrue(self.candles(venue).filter(timestamp=missing).exists())
+            for offset in (HOUR, MINUTE):
+                with self.subTest(venue=venue, offset=offset):
+                    self.candles(venue).delete()
+                    self.market.set_candles(start, 2, HOUR)
+                    missing = start + 2 * HOUR - 2 * MINUTE
+                    later = missing + HOUR
+                    for timestamp in (missing, later):
+                        self.market.candles[ms(timestamp)] = ("100", "105", "95", "102")
+                    self.collect_candle_window(venue, start, start + 2 * HOUR, True)
+                    self.collect_candle_window(
+                        venue, missing + offset, later + HOUR, True
+                    )
+                    self.assertFalse(
+                        self.candles(venue).filter(timestamp=missing).exists()
+                    )
+                    self.market.calls.clear()
+                    self.collect_candle_window(venue, start, later + MINUTE)
+                    self.assertTrue(self.market.calls)
+                    self.assertTrue(
+                        self.candles(venue).filter(timestamp=missing).exists()
+                    )
 
-    def test_successful_retry_records_a_clipped_native_tail(self):
+    def test_successful_reads_preserve_inspected_tails_when_extending_the_prefix(self):
         start = START + 9 * HOUR
         for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
-            with self.subTest(venue=venue):
-                self.market.set_candles(start, 2, HOUR)
-                end = start + 2 * HOUR + 45 * MINUTE
-                self.collect_candle_window(venue, start, end, True)
-                for _ in range(2):
-                    self.market.calls.clear()
-                    self.collect_candle_window(venue, start, end)
-                    self.assertEqual(self.market.calls, [])
-                self.assertEqual(self.candles(venue).count(), 2)
-                self.assertNotIn("_fetched_until", self.candles(venue).last().to_row())
+            for retry in (False, True):
+                with self.subTest(venue=venue, retry=retry):
+                    self.candles(venue).delete()
+                    self.market.set_candles(start - 2 * HOUR, 4, HOUR)
+                    end = start + 2 * HOUR + 45 * MINUTE
+                    self.collect_candle_window(venue, start, end, retry)
+                    for _ in range(2):
+                        self.market.calls.clear()
+                        self.collect_candle_window(venue, start, end)
+                        self.assertEqual(self.market.calls, [])
+                    self.assertEqual(self.candles(venue).count(), 2)
+                    self.collect_candle_window(venue, start - HOUR, end)
+                    self.assertTrue(
+                        self.candles(venue).filter(timestamp=start - HOUR).exists()
+                    )
+                    for _ in range(2):
+                        self.market.calls.clear()
+                        self.collect_candle_window(venue, start - HOUR, end)
+                        self.assertEqual(self.market.calls, [])
+                    self.assertNotIn(
+                        "_fetched_until", self.candles(venue).last().to_row()
+                    )
 
     def test_clipped_repeated_reads(self):
         start = START + 9 * HOUR

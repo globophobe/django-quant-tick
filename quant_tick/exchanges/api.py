@@ -493,7 +493,7 @@ def exchange_candles(
     Gap planning follows completed native intervals at minute precision, with one
     interval of context on either side to include shifted opens and their closes.
     An unfinished observation bounds gaps but cannot cover a missing closed bar.
-    Successful retries record their inspected tail on returned candles; this avoids
+    Successful reads record their inspected tail on returned candles; this avoids
     repeating clipped tail reads without treating interior holes as covered.
     Newly requested prefixes and interior gaps need not follow a fixed time grid.
     Gap reads only update returned observations. Explicit retries replace their
@@ -536,16 +536,12 @@ def exchange_candles(
         covered_until = timestamp_from
         last_opening = None
         latest_opening = timestamp_to - interval
-        fetched_until = None
+        inspected = []
         next_opening = None
         for timestamp, fetch_start, fetch_end in sorted(existing):
-            if (
-                fetch_start
-                and fetch_end
-                and parse_datetime(fetch_start) <= latest_opening
-            ):
-                fetched_until = max(
-                    fetched_until or timestamp_from, parse_datetime(fetch_end)
+            if fetch_start and fetch_end:
+                inspected.append(
+                    (parse_datetime(fetch_start), parse_datetime(fetch_end) - interval)
                 )
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
@@ -569,9 +565,17 @@ def exchange_candles(
                 continue
             last_opening = opening
             covered_until = max(covered_until, opening + interval)
+        inspected_until = max(timestamp_from, last_opening or timestamp_from)
+        tail_inspected = last_opening is not None and last_opening >= latest_opening
+        for lower, upper in sorted(inspected):
+            if lower > inspected_until:
+                break
+            if upper >= inspected_until:
+                inspected_until = upper
+                tail_inspected |= inspected_until >= latest_opening
         if (
             timestamp_from <= latest_opening
-            and (fetched_until is None or fetched_until < timestamp_to)
+            and not tail_inspected
             and (last_opening is None or next_opening != last_opening + interval)
             and (
                 last_opening is None
@@ -604,9 +608,8 @@ def exchange_candles(
             ts_to,
             resolution=resolution,
         )
-        if retry:
-            data_frame.attrs["fetched_from"] = ts_from
-            data_frame.attrs["fetched_until"] = ts_to
+        data_frame.attrs["fetched_from"] = ts_from
+        data_frame.attrs["fetched_until"] = ts_to
         ExchangeCandleData.write(
             symbol,
             frequency,
