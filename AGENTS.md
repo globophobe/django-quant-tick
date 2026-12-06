@@ -38,6 +38,15 @@
 - Validate DQT-derived data and reconstructed state against the authoritative venue inputs. Resampling, compaction, cleanup, and retries must preserve the observations and coverage they claim to replace.
 - A synthetic implausible exchange value alone is not evidence of a DQT defect. Demonstrate what DQT gets wrong when interpreting, transforming, or persisting the data; do not introduce speculative upstream-data policing as a fix.
 
+## Trade Repair and Candle Rebuilding
+
+- Trade collection owns invalidation. Historical inserts and replacements affecting processed candle history must record the earliest pending rebuild in the same transaction as the trade write. This includes filling missing partitions and repairing `ok=None` or `ok=False` partitions. All supported trade writers must use this handoff.
+- Commands and scheduled callbacks consume the same persisted rebuild request. Rebuild the affected history before clearing it; preserve existing candles, checkpoints, and the request until replacement commits. Do not infer the need to rebuild from whether an old failed row still exists.
+- Ordinary appends and content-preserving trade compaction reuse cached running totals. Do not add persistent partition fingerprints, duplicate source histories, or general historical replay to rediscover changes that the trade writer can record directly.
+- Keep atomic replacement and concise checks for concurrent source or candle writes. Fix the trade-write-to-rebuild connection instead of adding fallback branches and repeated file reads to normal candle resume.
+- Keep compatibility limited to actually deployed checkpoint formats and the fields needed to resume. A bounded read to recover a missing calculation field is acceptable; a general legacy-history reconstruction framework is not. Do not add compatibility healing for never-deployed intermediate states.
+- Repairs must use the supported trade collector/writer. Direct edits to database rows or stored files do not automatically notify candle rebuilding and require an explicit candle rebuild.
+
 ## Code Style
 
 - Keep code concise and readable.
