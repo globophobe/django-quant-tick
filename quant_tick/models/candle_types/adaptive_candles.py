@@ -69,7 +69,9 @@ class AdaptiveCandle(ConstantCandle):
             if day in seen:
                 continue
             seen.add(day)
-            if self.has_moving_average_history(candidate, max_gap=max_gap):
+            if self.has_moving_average_history(
+                candidate
+            ) or self.has_moving_average_history(candidate, max_gap=max_gap):
                 return candidate
         return first
 
@@ -170,6 +172,14 @@ class AdaptiveCandle(ConstantCandle):
         can_agg = super().can_aggregate(timestamp_from, timestamp_to, max_gap=max_gap)
         return can_agg and self.has_moving_average_history(
             timestamp_from, max_gap=max_gap
+        )
+
+    def can_skip_aggregation(self, timestamp, *, max_gap):
+        """A verified quiet warmup deliberately emits no callback candles."""
+        return (
+            max_gap > timedelta(0)
+            and self.has_moving_average_history(timestamp)
+            and self.get_moving_average_value(timestamp) <= 0
         )
 
     def should_aggregate_candle(self, data: dict) -> bool:

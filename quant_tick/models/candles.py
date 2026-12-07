@@ -644,8 +644,20 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
         processed_until = min_ts_from
         prepared_count = 0
+
+        def skipped(ts_from, ts_to, trade_data):
+            nonlocal processed_until
+            source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
+                minutes=trade_data.frequency
+            )
+            processed_until = ts_to
+
         for ts_from, ts_to, trade_data in self.iter_all(
-            min_ts_from, max_ts_to, max_gap=max_gap, require_all=retry
+            min_ts_from,
+            max_ts_to,
+            max_gap=max_gap,
+            require_all=retry,
+            on_skipped=skipped,
         ):
             source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
                 minutes=trade_data.frequency
@@ -813,8 +825,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
         *,
         max_gap: timedelta = timedelta(0),
         require_all: bool = False,
+        on_skipped: Callable | None = None,
     ) -> Generator[tuple[datetime, datetime, TradeData], None, None]:
-        """Yield slices until a gap exceeds max_gap; zero preserves strict reads."""
+        """Yield eligible slices until a gap exceeds max_gap.
+
+        A retry preserves existing output when affected warmup is unavailable.
+        An unrelated skipped day or a verified quiet callback warmup may produce
+        no candles; report that inspected slice to the caller's completion check.
+        """
         max_ts_to = get_min_time(get_current_time(), value="1min")
         ts_to = min(timestamp_to, max_ts_to)
         if timestamp_from < ts_to:
@@ -866,22 +884,29 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 if td_from < td_to:
                     if self.can_aggregate(td_from, td_to, max_gap=max_gap):
                         yield td_from, td_to, obj
-                    elif require_all and (
-                        CandleData.objects.filter(
-                            candle=self, timestamp__gte=td_from, timestamp__lt=td_to
-                        ).exists()
-                        or self.get_overlapping_cache_ids(td_from, td_to)
-                        or (
-                            self.rebuild_from is not None
-                            and max_gap < MAX_CALLBACK_CANDLE_GAP
-                            and self.can_aggregate(
-                                td_from, td_to, max_gap=MAX_CALLBACK_CANDLE_GAP
+                    elif (
+                        require_all
+                        and not self.can_skip_aggregation(td_from, max_gap=max_gap)
+                        and (
+                            CandleData.objects.filter(
+                                candle=self, timestamp__gte=td_from, timestamp__lt=td_to
+                            ).exists()
+                            or self.get_overlapping_cache_ids(td_from, td_to)
+                            or (
+                                self.rebuild_from is not None
+                                and td_to > self.rebuild_from
+                                and max_gap < MAX_CALLBACK_CANDLE_GAP
+                                and self.can_aggregate(
+                                    td_from, td_to, max_gap=MAX_CALLBACK_CANDLE_GAP
+                                )
                             )
                         )
                     ):
                         raise ValueError(
                             "Candle retry cannot aggregate a partition with unavailable warmup"
                         )
+                    elif on_skipped is not None:
+                        on_skipped(td_from, td_to, obj)
                 expected_from = obj_to
 
     def get_data_frame(
@@ -916,6 +941,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
     ) -> bool:
         """Whether this trade-data slice should be processed."""
         return True
+
+    def can_skip_aggregation(self, timestamp, *, max_gap):
+        """Whether complete inputs deliberately produce no candles."""
+        return False
 
     def aggregate(
         self,

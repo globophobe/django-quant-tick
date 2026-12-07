@@ -1484,6 +1484,92 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         self.assertEqual(self.state(candle), self.state(fresh))
         self.assertEqual(len(self.state(candle)), 2)
 
+    def test_verified_quiet_warmup_repairs_match_fresh_strict_and_callback_runs(self):
+        day = 24 * HOUR
+        for callback, days in ((False, 3), (True, 3), (True, 2)):
+            with self.subTest(callback=callback, days=days):
+                symbol, candle = self.model(
+                    AdaptiveCandle,
+                    sample_type="notional",
+                    moving_average_number_of_days=1,
+                    target_candles_per_day=24,
+                    cache_reset=1440,
+                )
+                candle.date_from = (DAY + day).date()
+                candle.save(update_fields=["date_from"])
+                for i in range(0 if callback else 1, days):
+                    at = DAY + i * day
+                    write(symbol, at, day, ticks([100 + i], start=at))
+                gap = MAX_CALLBACK_CANDLE_GAP if callback else pd.Timedelta(0)
+                candle.candles(DAY + day, DAY + days * day, max_gap=gap)
+                if not callback:
+                    cache = CandleCache.objects.get(candle=candle)
+                    # The deployed d65fd8c checkpoint lacks a history bound.
+                    cache.json_data = {
+                        "date": (DAY + 2 * day).date(),
+                        "sample_value": 0,
+                        "target_value": Decimal(1) / 24,
+                    }
+                    cache.save(update_fields=["json_data"])
+                empty = ticks([100]).iloc[:0]
+                reference = pd.DataFrame(
+                    {"notional": 0, "volume": 0, "trades": 0},
+                    index=pd.date_range(
+                        DAY, periods=1440, freq="min", name="timestamp"
+                    ),
+                )
+                (quiet,) = TradeData.write(
+                    symbol, DAY, DAY + day, reference, raw_trades=empty
+                )
+                self.assertTrue(quiet.ok)
+                candle.refresh_from_db()
+                self.assertEqual(candle.rebuild_from, DAY)
+                candle.candles(DAY + day, DAY + days * day, max_gap=gap)
+                fresh = AdaptiveCandle.objects.create(
+                    symbol=symbol,
+                    date_from=candle.date_from,
+                    json_data=candle.json_data,
+                )
+                fresh.candles(DAY + day, DAY + days * day, max_gap=gap)
+                candle.refresh_from_db()
+                self.assertIsNone(candle.rebuild_from)
+                self.assertEqual(self.state(candle), self.state(fresh))
+                self.assertEqual(len(self.state(candle)), days - (2 if callback else 1))
+
+    def test_unrelated_skipped_warmup_does_not_block_a_later_strict_correction(self):
+        day = 24 * HOUR
+        symbol, candle = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=24,
+        )
+        candle.date_from = (DAY + day).date()
+        candle.save(update_fields=["date_from"])
+        write(symbol, DAY - day, day, ticks([90], start=DAY - day))
+        for hour in range(1, 24):
+            at = DAY + hour * HOUR
+            write(symbol, at, HOUR, ticks([100], start=at))
+        for i in range(1, 4):
+            at = DAY + i * day
+            write(symbol, at, day, ticks([100 + i], start=at))
+        collect_derived(candle, DAY + day, DAY + 4 * day)
+        write(symbol, DAY + 3 * day, day, ticks([203], start=DAY + 3 * day))
+        collect_derived(candle, DAY + day, DAY + 4 * day, retry=True)
+        fresh = AdaptiveCandle.objects.create(
+            symbol=symbol, date_from=candle.date_from, json_data=candle.json_data
+        )
+        collect_derived(fresh, DAY + day, DAY + 4 * day)
+        candle.refresh_from_db()
+        self.assertIsNone(candle.rebuild_from)
+        self.assertEqual(self.state(candle), self.state(fresh))
+        self.assertEqual(
+            list(
+                CandleData.objects.filter(candle=candle).values_list("close", flat=True)
+            ),
+            [102, 203],
+        )
+
     def test_irrelevant_legacy_write_does_not_scan_partition_history(self):
         day = 24 * HOUR
         symbol, candle = self.model(
