@@ -228,7 +228,7 @@ class HyperliquidCandleTest(SimpleTestCase):
 class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
     def history_market(self, start):
         market = SimpleNamespace(
-            now=start + pd.Timedelta("6h"), bars=[], fills=[], fallback=True
+            now=start + pd.Timedelta("6h"), bars=[], closes={}, fills=[], fallback=True
         )
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -257,6 +257,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
             return [
                 {
                     "t": at.value // 1_000_000,
+                    "T": market.closes.get(at, at + step).value // 1_000_000 - 1,
                     "s": coin,
                     "i": period,
                     "o": str(price),
@@ -269,7 +270,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                 for at, price in market.bars
                 if at <= market.now
                 and at.value // 1_000_000 < upper
-                and (at + step).value // 1_000_000 > lower
+                and market.closes.get(at, at + step).value // 1_000_000 > lower
             ]
 
         def fills(coin, lower, upper):
@@ -331,12 +332,85 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         self.assertEqual(self.read_history(symbol, start, market.now), [(start, 99, 1)])
         market.now += pd.Timedelta("1min")
         self.assertEqual(
-            self.read_history(symbol, start, market.now), [(start + 2 * second, 111, 1)]
+            self.read_history(symbol, start + hour, market.now),
+            [(start + 2 * second, 111, 1)],
         )
         self.assertNotIn(
             "_native_pending_until",
             ExchangeCandleData.objects.get(symbol=symbol).to_row(),
         )
+        market.native.reset_mock()
+        market.paid.reset_mock()
+        self.read_history(symbol, start + hour, market.now)
+        market.native.assert_not_called()
+        market.paid.assert_not_called()
+
+    def test_vanished_provisional_native_retires_its_refresh_deadline(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        market = self.history_market(start)
+        symbol = self.get_hyperliquid_symbol()
+        market.bars = [(start + pd.Timedelta("2s"), 111)]
+        market.fills = [(start + pd.Timedelta("1s"), 99)]
+        market.now = start + pd.Timedelta("1h")
+        self.read_history(symbol, start, market.now)
+        market.bars = []
+        market.fills = []
+        market.now += pd.Timedelta("1min")
+        self.assertEqual(self.read_history(symbol, start, market.now), [(start, 99, 1)])
+        self.assertNotIn(
+            "_native_pending_until",
+            ExchangeCandleData.objects.get(symbol=symbol).json_data,
+        )
+        market.native.reset_mock()
+        market.paid.reset_mock()
+        self.read_history(symbol, start, market.now)
+        market.native.assert_not_called()
+        market.paid.assert_not_called()
+
+    def test_reported_native_close_controls_fallback_and_storage_completion(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        hour, second = pd.Timedelta("1h"), pd.Timedelta("1s")
+        market = self.history_market(start)
+        market.now = start + hour
+        for shift, expected in ((2, 111), (-2, 99)):
+            with self.subTest(opening_shift=shift):
+                symbol = self.get_hyperliquid_symbol()
+                opening = start + shift * second
+                market.bars = [(opening, 111)]
+                market.closes = {opening: start + hour - shift * second}
+                market.fills = [(start + 30 * second, 99)]
+                self.assertEqual(
+                    self.read_history(symbol, start, market.now, retry=True),
+                    [(opening if shift > 0 else start, expected, 1)],
+                )
+
+    def test_monthly_pagination_uses_the_reported_calendar_close(self):
+        start = pd.Timestamp("2026-01-01T00:00Z")
+        end = pd.Timestamp("2026-03-01T00:00Z")
+        market = self.history_market(start)
+        market.now = end
+        rows = [
+            {
+                "t": at.value // 1_000_000,
+                "T": (at + pd.DateOffset(months=1)).value // 1_000_000 - 1,
+                "o": "100",
+                "h": "100",
+                "l": "100",
+                "c": "100",
+                "v": "1",
+                "n": 1,
+            }
+            for at in pd.date_range(start, periods=2, freq="MS")
+        ]
+        market.native.side_effect = lambda coin, interval, lower, upper: [
+            row for row in rows if row["T"] >= lower and row["t"] < upper
+        ]
+        frame = hyperliquid_candles("BTC", start, end, "1M")
+        self.assertEqual(
+            list(frame.index), list(pd.date_range(start, periods=2, freq="MS"))
+        )
+        market.native.assert_called_once()
+        market.paid.assert_not_called()
 
     def test_native_predecessor_bounds_a_narrow_fallback_read(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
@@ -351,6 +425,14 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         market.paid.assert_not_called()
         expected = self.read_history(wide, start, start + 2 * hour, retry=True)
         self.assertEqual([row for row in expected if row[0] >= start + hour], [])
+
+        market.bars = []
+        self.read_history(narrow, start + hour, start + 2 * hour)
+        self.assertEqual(ExchangeCandleData.objects.filter(symbol=narrow).count(), 1)
+        market.bars = [(start + hour - pd.Timedelta("2s"), 111)]
+        # The predecessor is outside the write range but supersedes the saved fallback.
+        self.read_history(narrow, start + hour, start + 3 * hour)
+        self.assertFalse(ExchangeCandleData.objects.filter(symbol=narrow).exists())
 
     def test_inspected_native_overlap_does_not_repeat_paid_reads(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
@@ -389,6 +471,13 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                     "_fetched_until"
                 ]
                 self.assertLessEqual(pd.Timestamp(marker), market.now)
+                market.now = start + 2 * hour
+                self.read_history(symbol, start, start + 4 * hour)
+                market.native.reset_mock()
+                market.paid.reset_mock()
+                self.read_history(symbol, start, start + 4 * hour)
+                market.native.assert_not_called()
+                market.paid.assert_not_called()
                 market.now = start + 3 * hour
                 self.assertEqual(
                     self.read_history(symbol, start, market.now),
@@ -754,14 +843,45 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                     else:
                         paid.assert_not_called()
                 rows = list(ExchangeCandleData.objects.filter(symbol=symbol))
-                expected = [
-                    start,
-                    cutoff if vendor else start + pd.Timedelta(hours=1),
-                    cutoff + pd.Timedelta(hours=1),
-                ]
+                expected = [start, start + pd.Timedelta(hours=1)]
+                if vendor:
+                    expected.append(cutoff)
+                expected.append(cutoff + pd.Timedelta(hours=1))
                 self.assertEqual([row.timestamp for row in rows], expected)
                 self.assertEqual(rows[0].close, Decimal("1.5"))
                 self.assertEqual(rows[-1].close, Decimal(7))
+
+    def test_paid_retry_cannot_delete_expired_native_candles(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        minute = pd.Timedelta("1min")
+        market = self.history_market(start)
+        for neighboring_fill in (False, True):
+            with self.subTest(neighboring_fill=neighboring_fill):
+                symbol = self.get_hyperliquid_symbol()
+                market.now = start + 3 * minute
+                market.bars = [(start, 101), (start + minute, 102)]
+                market.fills = [(start + 2 * minute + pd.Timedelta("1s"), 105)]
+                self.read_history(symbol, start, market.now, retry=True, resolution=1)
+                fallback = ExchangeCandleData.objects.get(
+                    symbol=symbol, timestamp=start + 2 * minute
+                )
+                # Older paid candles have quote turnover but no source tag.
+                fallback.json_data.pop("_candle_source")
+                fallback.save(update_fields=["json_data"])
+                market.now += pd.Timedelta("10d")
+                market.bars = []
+                market.fills = []
+                if neighboring_fill:
+                    market.fills = [(start + 2 * minute + pd.Timedelta("1s"), 123)]
+                expected = [(start, 101, 1), (start + minute, 102, 1)]
+                if neighboring_fill:
+                    expected.append((start + 2 * minute, 123, 1))
+                self.assertEqual(
+                    self.read_history(
+                        symbol, start, start + 3 * minute, retry=True, resolution=1
+                    ),
+                    expected,
+                )
 
     def get_candle_data(self, *timestamps: datetime) -> pd.DataFrame:
         return pd.DataFrame(

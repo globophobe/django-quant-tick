@@ -43,6 +43,7 @@ from .hyperliquid import (
     hyperliquid_funding,
     hyperliquid_trades,
 )
+from .hyperliquid.candles import hyperliquid_candle_end
 from .hyperliquid.funding import HyperliquidFunding
 from .phoenix import phoenix_candles, phoenix_funding, phoenix_trades
 from .phoenix.constants import (
@@ -515,6 +516,8 @@ def exchange_candles(
         return
     timestamp_from, timestamp_to = timestamp_range
     interval = timedelta(minutes=frequency)
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        timestamp_to = hyperliquid_candle_end(timestamp_to)
     if not retry and frequency not in NATIVE_CANDLE_RESOLUTIONS.get(
         symbol.exchange, (frequency,)
     ):
@@ -542,6 +545,7 @@ def exchange_candles(
         # in storage. Seconds of timing variation must not hide a completed next
         # interval or create a perpetual hole in an already collected series.
         gaps = []
+        context_from = timestamp_from
         covered_until = timestamp_from
         last_opening = None
         latest_opening = timestamp_to - interval
@@ -583,6 +587,7 @@ def exchange_candles(
                 continue
             if pending_native and parse_datetime(pending_native) <= timestamp_to:
                 gaps.append((timestamp, parse_datetime(pending_native)))
+                context_from = min(context_from, timestamp)
             last_opening = opening
             covered_until = max(covered_until, opening + interval)
         inspected_until = max(timestamp_from, last_opening or timestamp_from)
@@ -613,9 +618,9 @@ def exchange_candles(
             gaps.append((min(covered_until, latest_opening), timestamp_to))
         windows = []
         for ts_from, ts_to in sorted(gaps):
-            ts_from = max(timestamp_from, ts_from - interval)
+            ts_from = max(context_from, ts_from - interval)
             ts_from = max(
-                timestamp_from, min(ts_from, native_openings.get(ts_from, ts_from))
+                context_from, min(ts_from, native_openings.get(ts_from, ts_from))
             )
             ts_to = min(timestamp_to, ts_to + interval)
             if windows and ts_from <= windows[-1][1]:

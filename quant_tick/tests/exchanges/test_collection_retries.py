@@ -10,6 +10,7 @@ from django.core.management import call_command
 from django.test import TestCase
 
 from quant_tick.constants import Exchange, SymbolType
+from quant_tick.exchanges.hyperliquid.constants import INTERVAL_MILLIS
 from quant_tick.models import ExchangeCandleData, FundingData
 
 from ..base import BaseSymbolTest
@@ -216,7 +217,7 @@ class Market:
                 else [
                     {
                         "t": ts,
-                        "T": ts + 59999,
+                        "T": ts + INTERVAL_MILLIS[r["interval"]] - 1,
                         "s": self.identity or r["coin"],
                         "i": r["interval"],
                         "o": o,

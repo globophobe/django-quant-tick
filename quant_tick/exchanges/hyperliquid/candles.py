@@ -103,15 +103,26 @@ def fill_quicknode_candles(
     end = completed_until.floor(f"{frequency}min")
     # An unfinished native bar cannot replace a completed fallback interval.
     if not frame.empty:
+        closes = frame.attrs.get("native_closes", {})
         frame = frame.loc[
-            frame.index + pd.Timedelta(minutes=frequency) <= completed_until
+            [
+                closes.get(at, at + pd.Timedelta(minutes=frequency)) <= completed_until
+                for at in frame.index
+            ]
         ]
     frames = [frame] if not frame.empty else []
     sources = {at: "native" for at in frame.index}
     coverage_start = frame.attrs.get("coverage_start", timestamp_from)
     # A shifted native interval overlaps two aligned fallback buckets.
-    native = pd.DatetimeIndex([*frame.index, *frame.attrs.get("native_overlaps", [])])
-    occupied = native.floor(f"{frequency}min").union(native.ceil(f"{frequency}min"))
+    native = [*frame.index, *frame.attrs.get("native_overlaps", [])]
+    closes = frame.attrs.get("native_closes", {})
+    occupied = pd.DatetimeIndex(
+        [
+            bucket
+            for at in native
+            for bucket in native_candle_buckets(at, frequency, closes.get(at))
+        ]
+    )
     for fetch_from, fetch_to in iter_missing(
         start, end, occupied, value=f"{frequency}min"
     ):
@@ -153,6 +164,38 @@ def _native_retention_start(interval_ms):
     return start - start % interval_ms
 
 
+def hyperliquid_candle_end(timestamp):
+    return min(parse_datetime(timestamp), parse_datetime(get_current_time()))
+
+
+def native_candle_buckets(opening, frequency, closing=None):
+    opening = parse_datetime(opening)
+    interval = pd.Timedelta(minutes=frequency)
+    closing = parse_datetime(closing) if closing is not None else opening + interval
+    return pd.date_range(
+        opening.floor(interval),
+        (closing - pd.Timedelta(nanoseconds=1)).floor(interval),
+        freq=interval,
+    )
+
+
+def _native_close(item, interval):
+    """Convert the native inclusive millisecond close to an exclusive boundary."""
+    if "T" in item:
+        if isinstance(item["T"], bool):
+            raise TypeError("Hyperliquid candle closing timestamp must be numeric")
+        return int(item["T"]) + 1
+    opening = pd.Timestamp(int(item["t"]), unit="ms", tz="UTC")
+    return to_millis(
+        opening
+        + (
+            pd.DateOffset(months=1)
+            if interval == "1M"
+            else pd.Timedelta(milliseconds=INTERVAL_MILLIS[interval])
+        )
+    )
+
+
 def _trade_count(value):
     if value is None:
         return None
@@ -167,11 +210,11 @@ def _trade_count(value):
 def native_hyperliquid_candles(
     api_symbol, timestamp_from, timestamp_to, resolution="1m"
 ):
-    """Fetch direct venue candles within its most recent 5,000-bar history."""
+    """Fetch retained native bars, using reported closes for completion and paging."""
     interval = get_hyperliquid_interval(resolution)
     interval_ms = INTERVAL_MILLIS[interval]
     timestamp_from = parse_datetime(timestamp_from)
-    timestamp_to = min(parse_datetime(timestamp_to), parse_datetime(get_current_time()))
+    timestamp_to = hyperliquid_candle_end(timestamp_to)
     start_ms = to_millis(timestamp_from)
     end_ms = to_millis(timestamp_to)
     if interval != "1M":
@@ -201,11 +244,7 @@ def native_hyperliquid_candles(
             if item.get("i", interval) != interval:
                 raise ValueError("Hyperliquid candles returned an unexpected interval")
             opening = int(item["t"])
-            closing = opening + interval_ms
-            if interval == "1M":
-                closing = to_millis(
-                    pd.Timestamp(opening, unit="ms", tz="UTC") + pd.DateOffset(months=1)
-                )
+            closing = _native_close(item, interval)
             if opening > chunk_end or closing <= cursor:
                 raise ValueError(
                     "Hyperliquid candle response exceeds its requested window"
@@ -214,9 +253,7 @@ def native_hyperliquid_candles(
             cursor = chunk_end
             continue
         rows.extend(data)
-        last_open_ms = max(int(item["t"]) for item in data)
-        next_cursor = max(cursor + interval_ms, last_open_ms + interval_ms)
-        cursor = chunk_end if next_cursor <= cursor else next_cursor
+        cursor = max(_native_close(item, interval) for item in data)
 
     coverage_start = start_ms
     if interval != "1M":
@@ -247,10 +284,10 @@ def native_hyperliquid_candles(
             "trades": [_trade_count(item.get("n")) for item in rows],
         }
     )
-    closes = df.timestamp + (
-        pd.DateOffset(months=1)
-        if interval == "1M"
-        else pd.Timedelta(milliseconds=interval_ms)
+    closes = pd.Series(
+        pd.to_datetime(
+            [_native_close(item, interval) for item in rows], unit="ms", utc=True
+        )
     )
     complete = closes <= timestamp_to
     frame = candles_to_data_frame(
@@ -262,6 +299,9 @@ def native_hyperliquid_candles(
     frame.attrs["coverage_start"] = pd.Timestamp(coverage_start, unit="ms", tz="UTC")
     frame.attrs["native_coverage_start"] = frame.attrs["coverage_start"]
     frame.attrs["coverage_end"] = timestamp_to
+    frame.attrs["native_closes"] = dict(
+        zip(df.timestamp[complete], closes[complete], strict=True)
+    )
     frame.attrs["native_overlaps"] = list(
         df.timestamp[
             complete & (df.timestamp < timestamp_from) & (closes > timestamp_from)

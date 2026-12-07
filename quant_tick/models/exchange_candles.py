@@ -95,6 +95,8 @@ class ExchangeCandleData(models.Model):
         QuickNode intervals across separate reads, without changing native opens.
         Current native replacement coverage supersedes stored native rows; outside
         it, existing native intervals retain precedence and can hold read markers.
+        Paid coverage cannot authorize deleting those retained native observations.
+        Persist the reported native close so later retries use the same boundary.
         """
         timestamp_from = parse_datetime(timestamp_from)
         timestamp_to = min(
@@ -107,7 +109,13 @@ class ExchangeCandleData(models.Model):
         )
         rows = []
         interval = pd.Timedelta(f"{frequency}min")
+        sources = data_frame.attrs.get("candle_sources")
+        native_closes = data_frame.attrs.get("native_closes", {})
         completed = Q(timestamp__lte=timestamp_to - interval)
+        if symbol.exchange == Exchange.HYPERLIQUID:
+            completed = (completed & Q(json_data___native_close__isnull=True)) | Q(
+                json_data___native_close__lte=timestamp_to.isoformat()
+            )
         if offset_minutes is not None:
             completed = Q(
                 timestamp__lt=get_complete_interval_end(
@@ -119,7 +127,8 @@ class ExchangeCandleData(models.Model):
             timestamp = to_utc_datetime(row["timestamp"])
             if not timestamp_from <= timestamp < timestamp_to:
                 continue
-            if timestamp + interval > timestamp_to:
+            closing = native_closes.get(timestamp, timestamp + interval)
+            if closing > timestamp_to:
                 continue
             json_data = get_model_json_data(
                 row,
@@ -133,6 +142,8 @@ class ExchangeCandleData(models.Model):
                     "notional",
                 },
             )
+            if timestamp in native_closes:
+                json_data["_native_close"] = closing.isoformat()
             rows.append(
                 cls(
                     symbol=symbol,
@@ -171,8 +182,27 @@ class ExchangeCandleData(models.Model):
                 )
             )
             preserved, superseded, retained = set(), set(), []
-            sources = data_frame.attrs.get("candle_sources")
             native_overlaps = data_frame.attrs.get("native_overlaps", [])
+            if symbol.exchange == Exchange.HYPERLIQUID and sources is not None:
+                native_start = parse_datetime(
+                    data_frame.attrs.get("native_coverage_start", coverage_start)
+                )
+                # Paid fallback coverage cannot erase retained native observations.
+                existing = existing.exclude(
+                    Q(timestamp__lt=native_start)
+                    & ~Q(
+                        timestamp__in=[
+                            at for at, source in sources.items() if source == "native"
+                        ]
+                    )
+                    & (
+                        Q(
+                            json_data___candle_source="native",
+                            json_data___candle_source__isnull=False,
+                        )
+                        | Q(json_data___candle_source__isnull=True, volume__isnull=True)
+                    )
+                )
             if (
                 (rows or native_overlaps)
                 and symbol.exchange == Exchange.HYPERLIQUID
@@ -190,7 +220,13 @@ class ExchangeCandleData(models.Model):
                     else cls.objects.none()
                 )
                 rows, preserved, superseded, retained = cls._native_overlaps(
-                    symbol, frequency, rows, sources, replacing, native_overlaps
+                    symbol,
+                    frequency,
+                    rows,
+                    sources,
+                    replacing,
+                    native_overlaps,
+                    native_closes,
                 )
                 pending = data_frame.attrs.get("native_pending_until", {})
                 for row in rows:
@@ -201,6 +237,29 @@ class ExchangeCandleData(models.Model):
                         row.json_data["_native_pending_until"] = pending[
                             row.timestamp
                         ].isoformat()
+            if (
+                symbol.exchange == Exchange.HYPERLIQUID
+                and sources is not None
+                and not replace_window
+            ):
+                pending = data_frame.attrs.get("native_pending_until", {})
+                returned = {row.timestamp for row in rows}
+                for row in existing.filter(
+                    timestamp__gte=native_start,
+                    json_data__has_key="_native_pending_until",
+                ).exclude(pk__in=superseded):
+                    if (
+                        row.timestamp in returned
+                        or parse_datetime(row.json_data["_native_pending_until"])
+                        > timestamp_to
+                    ):
+                        continue
+                    deadline = pending.get(row.timestamp)
+                    if deadline is None:
+                        row.json_data.pop("_native_pending_until")
+                    else:
+                        row.json_data["_native_pending_until"] = deadline.isoformat()
+                    retained.append(row)
             if not replace_window:
                 existing = existing.filter(
                     timestamp__in=[row.timestamp for row in rows]
@@ -268,12 +327,12 @@ class ExchangeCandleData(models.Model):
 
     @classmethod
     def _native_overlaps(
-        cls, symbol, frequency, rows, sources, replacing, native_overlaps
+        cls, symbol, frequency, rows, sources, replacing, native_overlaps, native_closes
     ):
         """Check only neighboring intervals not superseded by this native retry."""
         interval = pd.Timedelta(minutes=frequency)
         bounds = []
-        for at in sorted(row.timestamp for row in rows):
+        for at in sorted({row.timestamp for row in rows} | set(native_overlaps)):
             lower, upper = at - interval, at + interval
             if bounds and lower <= bounds[-1][1]:
                 bounds[-1] = bounds[-1][0], max(upper, bounds[-1][1])
@@ -288,17 +347,28 @@ class ExchangeCandleData(models.Model):
             .only("pk", "timestamp", "volume", "json_data")
         )
 
-        def buckets(at):
+        def buckets(at, closing=None):
             at = parse_datetime(at)
-            return {at.floor(interval), at.ceil(interval)}
+            closing = parse_datetime(closing) if closing is not None else at + interval
+            return set(
+                pd.date_range(
+                    at.floor(interval),
+                    (closing - pd.Timedelta(nanoseconds=1)).floor(interval),
+                    freq=interval,
+                )
+            )
 
-        native = set()
+        native = {
+            bucket
+            for at in native_overlaps
+            for bucket in buckets(at, native_closes.get(at))
+        }
         fallback = set()
         for row in rows:
             source = sources[row.timestamp]
             row.json_data["_candle_source"] = source
             if source == "native":
-                native.update(buckets(row.timestamp))
+                native.update(buckets(row.timestamp, native_closes.get(row.timestamp)))
             else:
                 fallback.add(row.timestamp)
         occupied, preserved, superseded, retained = set(), set(), set(), []
@@ -308,7 +378,7 @@ class ExchangeCandleData(models.Model):
             # has no quote turnover, while QuickNode reconstruction supplies it.
             is_native = source == "native" or source is None and row.volume is None
             if is_native:
-                covered = buckets(row.timestamp)
+                covered = buckets(row.timestamp, row.json_data.get("_native_close"))
                 occupied.update(covered)
                 if covered & fallback or row.timestamp in native_overlaps:
                     preserved.add(row.pk)
@@ -354,6 +424,7 @@ class ExchangeCandleData(models.Model):
                         "_fetched_until",
                         "_candle_source",
                         "_native_pending_until",
+                        "_native_close",
                     )
                 }
             )
