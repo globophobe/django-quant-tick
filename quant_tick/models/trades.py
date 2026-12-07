@@ -10,6 +10,7 @@ import pandas as pd
 from django.apps import apps
 from django.db import models, transaction
 from django.db.models import Q, QuerySet
+from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
@@ -68,6 +69,33 @@ class TradeDataQuerySet(QuerySet):
                 timestamp__lt=timestamp_to,
             )
         return self.filter(symbol=symbol).filter(query)
+
+    def connected_start(self, symbol, timestamp_from, timestamp_to, *, max_gap):
+        """Find the available suffix using partition coverage, without file reads."""
+        covered_from = timestamp_to
+        rows = (
+            self.overlapping(
+                symbol,
+                timestamp_from,
+                timestamp_to,
+                (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+            )
+            .alias(
+                covered_until=models.F("timestamp")
+                + models.ExpressionWrapper(
+                    Cast("frequency", models.IntegerField())
+                    * datetime.timedelta(minutes=1),
+                    output_field=models.DurationField(),
+                )
+            )
+            .order_by("-covered_until")
+            .values_list("timestamp", "frequency")
+        )
+        for lower, frequency in rows.iterator():
+            if lower + datetime.timedelta(minutes=frequency) < covered_from - max_gap:
+                break
+            covered_from = min(covered_from, lower)
+        return max(timestamp_from, covered_from)
 
     def get_last_uid(self, symbol: Symbol, timestamp: datetime.datetime) -> str:
         """Get the first later non-empty uid for pagination recovery."""

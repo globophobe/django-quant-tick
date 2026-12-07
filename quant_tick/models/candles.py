@@ -354,7 +354,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         regardless of the old partition's existence or validation status.
         Ignore partitions before the requested/configured start and, for adaptive
         candles, the finite warmup needed at that start. An older insert can also
-        establish the callback's requirement that history reaches the warmup.
+        establish the callback's history anchor, but only if the warmup's remaining
+        coverage is usable. Legacy adaptive bounds follow the connected prefix;
+        unrelated disconnected corrections must not replay the saved series.
         """
         latest = (
             CandleCache.objects.filter(candle_id=OuterRef("pk"))
@@ -387,7 +389,19 @@ class Candle(AbstractCodeName, PolymorphicModel):
         ids = []
         first_trade = None
         history_read = False
+        prefixes = {}
+
+        def connected_start(lower, upper):
+            key = lower, upper
+            if key not in prefixes:
+                prefixes[key] = TradeData.objects.connected_start(
+                    symbol, lower, upper, max_gap=MAX_CALLBACK_CANDLE_GAP
+                )
+            return prefixes[key]
+
         for pk, date_from, config, history_from, first_timestamp in candidates:
+            days = config.get("moving_average_number_of_days", 0)
+            legacy_adaptive = days and history_from is None
             if history_from is None:
                 history_from = cls._legacy_history_from(config, first_timestamp)
             bounds = [
@@ -395,33 +409,33 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 for value in (date_from, symbol.date_from, history_from)
                 if value is not None
             ]
-            if bounds:
-                start = max(bounds)
-                days = config.get("moving_average_number_of_days", 0)
-                if days:
-                    start = get_min_time(start, "1d") - timedelta(days=days)
-                if timestamp_to <= start:
-                    if not days:
-                        continue
-                    if not history_read:
-                        first_trade = (
-                            TradeData.objects.filter(symbol=symbol)
-                            .order_by("timestamp")
-                            .values_list("timestamp", flat=True)
-                            .first()
-                        )
-                        history_read = True
-                    # An older anchor cannot fill a leading gap beyond the
-                    # callback's tolerance or a completely missing warmup.
-                    if (
-                        first_trade is None
-                        or first_trade <= start
-                        or first_trade == get_min_time(first_trade, "1d")
-                        or first_trade - get_min_time(first_trade, "1d")
-                        > MAX_CALLBACK_CANDLE_GAP
-                        or timestamp > get_min_time(first_trade, "1d")
-                    ):
-                        continue
+            start = max(bounds) if bounds else None
+            if days and start is not None:
+                start = get_min_time(start, "1d") - timedelta(days=days)
+            if legacy_adaptive and timestamp_to < first_timestamp:
+                connected = connected_start(timestamp_to, first_timestamp)
+                if connected > timestamp_to + MAX_CALLBACK_CANDLE_GAP:
+                    prefix = get_min_time(connected, "1d")
+                    start = max(start, prefix) if start is not None else prefix
+            if start is not None and timestamp_to <= start:
+                if not days:
+                    continue
+                if not history_read:
+                    first_trade = (
+                        TradeData.objects.filter(symbol=symbol)
+                        .order_by("timestamp")
+                        .values_list("timestamp", flat=True)
+                        .first()
+                    )
+                    history_read = True
+                if (
+                    first_trade is None
+                    or first_trade <= start
+                    or first_trade > start + MAX_CALLBACK_CANDLE_GAP
+                    or connected_start(start, start + timedelta(days=days)) - start
+                    > MAX_CALLBACK_CANDLE_GAP
+                ):
+                    continue
             ids.append(pk)
         cls.objects.non_polymorphic().filter(pk__in=ids).update(rebuild_from=timestamp)
 
@@ -550,7 +564,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         # Include warmup examined while selecting a repair start, even if that
         # day is skipped. A concurrent backfill can make it eligible.
         source_from = self.get_source_timestamp_from(timestamp_from, {})
-        if repair_until is not None:
+        if repair_until is not None and history_from is None:
             timestamp_from = self.get_repair_start(timestamp_from, max_gap=max_gap)
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,
