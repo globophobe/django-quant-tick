@@ -36,7 +36,9 @@ until replacement succeeds; failures leave the rebuild pending. Normal appends
 and trade-file compaction reuse saved running totals without replaying old trades.
 Checkpoints retain the original requested start even when its first trades were
 initially missing. Repairs preserve the candle schedule, and trades before that
-start only invalidate adaptive candles when they overlap the required warmup.
+start only invalidate adaptive candles when they affect a required warmup or
+establish the history needed to make a skipped day eligible. Explicit retries keep
+their requested start; a gap preventing the full repair leaves the request pending.
 Use the trade collector for repairs so this handoff is recorded; editing stored
 files or database rows directly does not request a rebuild.
 
