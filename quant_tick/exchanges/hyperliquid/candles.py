@@ -8,6 +8,7 @@ from quant_tick.lib import (
     candles_to_data_frame,
     get_current_time,
     iter_missing,
+    parse_datetime,
     parse_fixed_resolution_minutes,
 )
 
@@ -90,8 +91,8 @@ def fill_quicknode_candles(
     if not available() or interval in ("3d", "1w", "1M"):
         return frame
     frequency = get_hyperliquid_frequency(interval)
-    start = pd.Timestamp(timestamp_from).ceil(f"{frequency}min")
-    end = min(pd.Timestamp(timestamp_to), pd.Timestamp(get_current_time())).floor(
+    start = parse_datetime(timestamp_from).ceil(f"{frequency}min")
+    end = min(parse_datetime(timestamp_to), parse_datetime(get_current_time())).floor(
         f"{frequency}min"
     )
     frames = [frame] if not frame.empty else []
@@ -102,7 +103,7 @@ def fill_quicknode_candles(
         first = history_start()
         if first is None:
             break
-        fetch_from = max(fetch_from, first.ceil(f"{frequency}min"))
+        fetch_from = max(fetch_from, parse_datetime(first).ceil(f"{frequency}min"))
         if fetch_from >= fetch_to:
             continue
         fallback = (

@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from django.core.management import call_command
@@ -218,6 +219,71 @@ class HyperliquidCandleTest(SimpleTestCase):
 
 
 class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
+    def test_hyperliquid_fallback_and_retry_preserve_offset_request_instants(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        end = start + pd.Timedelta("4h")
+        for zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+            with self.subTest(zone=zone):
+                symbol = self.get_hyperliquid_symbol()
+                frame = self.get_candle_data(start).set_index("timestamp")
+                ExchangeCandleData.write(symbol, 240, start, end, frame)
+                lower, upper = start.tz_convert(zone), end.tz_convert(zone)
+                with (
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                        return_value=upper,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                        return_value=[],
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.available",
+                        return_value=True,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.history_start",
+                        return_value=lower,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.quicknode_candles",
+                        return_value=frame.copy(),
+                    ) as fallback,
+                ):
+                    result = hyperliquid_candles("BTC", lower, upper, resolution=240)
+                    self.assertEqual(list(result.index), [start])
+                    fallback.assert_called_once_with("BTC", start, end, resolution=240)
+                    fallback.reset_mock()
+                    exchange_candles(symbol, lower, upper, resolution=240, retry=True)
+                    fallback.assert_called_once_with("BTC", start, end, resolution=240)
+                saved = ExchangeCandleData.objects.get(symbol=symbol)
+                self.assertEqual(saved.timestamp, start)
+                self.assertEqual(saved.close, Decimal("1.5"))
+
+    def test_native_collection_includes_the_repeated_daylight_saving_hour(self):
+        zone = ZoneInfo("America/New_York")
+        lower = datetime(2026, 11, 1, 1, tzinfo=zone, fold=0)
+        upper = datetime(2026, 11, 1, 1, tzinfo=zone, fold=1)
+        start = pd.Timestamp("2026-11-01T05:00Z")
+        end = start + pd.Timedelta("1h")
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                symbol = self.get_symbol(exchange=Exchange.COINBASE)
+                with patch(
+                    "quant_tick.exchanges.api.coinbase_candles",
+                    return_value=self.get_candle_data(start),
+                ) as request:
+                    exchange_candles(symbol, lower, upper, resolution=60, retry=retry)
+                request.assert_called_once_with(
+                    symbol.api_symbol,
+                    timestamp_from=start,
+                    timestamp_to=end,
+                    resolution=60,
+                )
+                self.assertEqual(
+                    ExchangeCandleData.objects.get(symbol=symbol).timestamp, start
+                )
+
     def test_retry_preserves_candles_aging_out_during_native_request(self):
         before = pd.Timestamp("2026-12-03T12:00:59Z")
         after = before + pd.Timedelta("1s")
