@@ -1536,6 +1536,58 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 self.assertEqual(self.state(candle), self.state(fresh))
                 self.assertEqual(len(self.state(candle)), days - (2 if callback else 1))
 
+                # Retracting the last candle must retain processed coverage so
+                # restoring its warmup still triggers the ordinary repair path.
+                self.assertTrue(CandleCache.objects.filter(candle=candle).exists())
+                write(symbol, DAY, day, ticks([120], start=DAY))
+                at = DAY + days * day
+                write(symbol, at, day, ticks([105], start=at))
+                candle.refresh_from_db()
+                self.assertEqual(candle.rebuild_from, DAY)
+                candle.candles(at, at + day, max_gap=gap)
+                fresh.candles(DAY + day, at + day, retry=True, max_gap=gap)
+                self.assertEqual(self.state(candle), self.state(fresh))
+
+    def test_unverified_empty_warmup_preserves_saved_candles_and_repair(self):
+        day = 24 * HOUR
+        for verified in (False, None):
+            with self.subTest(verified=verified):
+                symbol, candle = self.model(
+                    AdaptiveCandle,
+                    sample_type="notional",
+                    moving_average_number_of_days=1,
+                    target_candles_per_day=24,
+                    cache_reset=1440,
+                )
+                for i in range(3):
+                    at = DAY + i * day
+                    write(symbol, at, day, ticks([100 + i], start=at))
+                candle.candles(
+                    DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP
+                )
+                saved = self.state(candle)
+                reference = pd.DataFrame(
+                    {"notional": 0, "volume": 0, "trades": 0},
+                    index=pd.date_range(
+                        DAY, periods=1440, freq="min", name="timestamp"
+                    ),
+                )
+                if verified is False:
+                    reference.loc[DAY] = [1, 100, 1]
+                else:
+                    reference = reference.iloc[:0]
+                (warmup,) = TradeData.write(
+                    symbol, DAY, DAY + day, reference, raw_trades=ticks([100]).iloc[:0]
+                )
+                self.assertIs(warmup.ok, verified)
+                with self.assertRaisesRegex(ValueError, "unavailable warmup"):
+                    candle.candles(
+                        DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP
+                    )
+                candle.refresh_from_db()
+                self.assertEqual(candle.rebuild_from, DAY)
+                self.assertEqual(self.state(candle), saved)
+
     def test_unrelated_skipped_warmup_does_not_block_a_later_strict_correction(self):
         day = 24 * HOUR
         symbol, candle = self.model(

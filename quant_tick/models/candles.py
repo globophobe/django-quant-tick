@@ -645,11 +645,34 @@ class Candle(AbstractCodeName, PolymorphicModel):
         processed_until = min_ts_from
         prepared_count = 0
 
-        def skipped(ts_from, ts_to, trade_data):
+        def save_partition(ts_from, ts_to, data):
+            nonlocal prepared_count, revision, source_from
+            if history_from is not None:
+                cache_data["history_from"] = history_from
+            if prepared is not None:
+                pickle.dump((ts_from, ts_to, cache_data, data), prepared)
+                prepared_count += 1
+            else:
+                with TradeData.storage_transaction(self.symbol, assert_lease_owned):
+                    self._lock_write(
+                        revision, source_ids, source_from, ts_to, watermark
+                    )
+                    self.write_cache(ts_from, ts_to, cache_data)
+                    self.write_data(ts_from, ts_to, data)
+                    revision = self._cache_revision()
+                    source_from = ts_to
+                    source_ids.clear()
+                    self._warmup_history.clear()
+
+        def skipped(ts_from, ts_to, trade_data, quiet):
             nonlocal processed_until
             source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
                 minutes=trade_data.frequency
             )
+            if quiet:
+                # Quiet days still need a checkpoint: a later warmup repair can
+                # make them eligible even when no published candles remain.
+                save_partition(ts_from, ts_to, [])
             processed_until = ts_to
 
         for ts_from, ts_to, trade_data in self.iter_all(
@@ -679,24 +702,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 cache_data,
                 trade_candle=trade_candle,
             )
-            if history_from is not None:
-                cache_data["history_from"] = history_from
-            if prepared is not None:
-                pickle.dump(
-                    (ts_from, ts_to, cache_data, boundary_data + data), prepared
-                )
-                prepared_count += 1
-            else:
-                with TradeData.storage_transaction(self.symbol, assert_lease_owned):
-                    self._lock_write(
-                        revision, source_ids, source_from, ts_to, watermark
-                    )
-                    self.write_cache(ts_from, ts_to, cache_data)
-                    self.write_data(ts_from, ts_to, boundary_data + data)
-                    revision = self._cache_revision()
-                    source_from = ts_to
-                    source_ids.clear()
-                    self._warmup_history.clear()
+            save_partition(ts_from, ts_to, boundary_data + data)
             ts = ts_to.replace(tzinfo=None)
             logger.info(f"Candle {self}: {ts}")
             processed_until = ts_to
@@ -884,29 +890,33 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 if td_from < td_to:
                     if self.can_aggregate(td_from, td_to, max_gap=max_gap):
                         yield td_from, td_to, obj
-                    elif (
-                        require_all
-                        and not self.can_skip_aggregation(td_from, max_gap=max_gap)
-                        and (
-                            CandleData.objects.filter(
-                                candle=self, timestamp__gte=td_from, timestamp__lt=td_to
-                            ).exists()
-                            or self.get_overlapping_cache_ids(td_from, td_to)
-                            or (
-                                self.rebuild_from is not None
-                                and td_to > self.rebuild_from
-                                and max_gap < MAX_CALLBACK_CANDLE_GAP
-                                and self.can_aggregate(
-                                    td_from, td_to, max_gap=MAX_CALLBACK_CANDLE_GAP
+                    else:
+                        quiet = self.can_skip_aggregation(td_from, max_gap=max_gap)
+                        if (
+                            require_all
+                            and not quiet
+                            and (
+                                CandleData.objects.filter(
+                                    candle=self,
+                                    timestamp__gte=td_from,
+                                    timestamp__lt=td_to,
+                                ).exists()
+                                or self.get_overlapping_cache_ids(td_from, td_to)
+                                or (
+                                    self.rebuild_from is not None
+                                    and td_to > self.rebuild_from
+                                    and max_gap < MAX_CALLBACK_CANDLE_GAP
+                                    and self.can_aggregate(
+                                        td_from, td_to, max_gap=MAX_CALLBACK_CANDLE_GAP
+                                    )
                                 )
                             )
-                        )
-                    ):
-                        raise ValueError(
-                            "Candle retry cannot aggregate a partition with unavailable warmup"
-                        )
-                    elif on_skipped is not None:
-                        on_skipped(td_from, td_to, obj)
+                        ):
+                            raise ValueError(
+                                "Candle retry cannot aggregate a partition with unavailable warmup"
+                            )
+                        if on_skipped is not None:
+                            on_skipped(td_from, td_to, obj, quiet)
                 expected_from = obj_to
 
     def get_data_frame(

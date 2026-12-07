@@ -22,6 +22,8 @@ class AdaptiveCandle(ConstantCandle):
     candles per day, each candle closes at 10,000 volume.
     Historical trade repairs rewind the series so the daily targets are computed
     again from repaired inputs. Ordinary resumes reuse the saved current target.
+    Quiet callback warmups must be verified before retracting existing candles;
+    their checkpoints remain so another source repair can make the day eligible.
     """
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
@@ -180,6 +182,9 @@ class AdaptiveCandle(ConstantCandle):
             max_gap > timedelta(0)
             and self.has_moving_average_history(timestamp)
             and self.get_moving_average_value(timestamp) <= 0
+            and not self.get_trade_data_for_moving_average(timestamp)
+            .exclude(ok=True)
+            .exists()
         )
 
     def should_aggregate_candle(self, data: dict) -> bool:
