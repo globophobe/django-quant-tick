@@ -22,8 +22,9 @@ class AdaptiveCandle(ConstantCandle):
     candles per day, each candle closes at 10,000 volume.
     Historical trade repairs rewind the series so the daily targets are computed
     again from repaired inputs. Ordinary resumes reuse the saved current target.
-    Quiet callback warmups must be verified before retracting existing candles;
-    their checkpoints remain so another source repair can make the day eligible.
+    Commands and callbacks require a positive threshold. Repairs require verified
+    warmup partitions before replacing saved output. Verified quiet warmups retain
+    a checkpoint so a later source repair can make the day eligible.
     """
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
@@ -129,11 +130,19 @@ class AdaptiveCandle(ConstantCandle):
         """Require the configured warmup, with complete coverage by default.
 
         Callbacks permit gaps up to max_gap within the averaging window, while
-        requiring history reaching its start and a positive observed threshold.
+        requiring history reaching its start. Failed verification is unavailable;
+        a repair also needs verification for previously unchecked warmup inputs.
         The average still divides observed activity by the configured days.
         """
         days = self.json_data["moving_average_number_of_days"]
         trade_data = self.get_trade_data_for_moving_average(timestamp)
+        invalid = (
+            trade_data.exclude(ok=True)
+            if self.rebuild_from is not None
+            else trade_data.filter(ok=False)
+        )
+        if invalid.exists():
+            return False
         if max_gap > timedelta(0):
             window_end = get_min_time(timestamp, "1d")
             window_start = window_end - timedelta(days=days)
@@ -157,9 +166,7 @@ class AdaptiveCandle(ConstantCandle):
                 covered_until = max(
                     covered_until, row_from + timedelta(minutes=frequency)
                 )
-            if window_end - covered_until > max_gap:
-                return False
-            return self.get_moving_average_value(timestamp) > 0
+            return window_end - covered_until <= max_gap
         minutes = trade_data.aggregate(minutes=Sum("frequency"))["minutes"] or 0
         return minutes >= Frequency.DAY * days
 
@@ -170,17 +177,18 @@ class AdaptiveCandle(ConstantCandle):
         *,
         max_gap: timedelta = timedelta(0),
     ) -> bool:
-        """Require enough daily history to compute the adaptive threshold."""
+        """Require usable daily history and a positive adaptive threshold."""
         can_agg = super().can_aggregate(timestamp_from, timestamp_to, max_gap=max_gap)
-        return can_agg and self.has_moving_average_history(
-            timestamp_from, max_gap=max_gap
+        return (
+            can_agg
+            and self.has_moving_average_history(timestamp_from, max_gap=max_gap)
+            and self.get_moving_average_value(timestamp_from) > 0
         )
 
     def can_skip_aggregation(self, timestamp, *, max_gap):
-        """A verified quiet warmup deliberately emits no callback candles."""
+        """A verified quiet warmup deliberately emits no adaptive candles."""
         return (
-            max_gap > timedelta(0)
-            and self.has_moving_average_history(timestamp)
+            self.has_moving_average_history(timestamp)
             and self.get_moving_average_value(timestamp) <= 0
             and not self.get_trade_data_for_moving_average(timestamp)
             .exclude(ok=True)

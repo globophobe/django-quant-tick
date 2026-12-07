@@ -1534,7 +1534,10 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 candle.refresh_from_db()
                 self.assertIsNone(candle.rebuild_from)
                 self.assertEqual(self.state(candle), self.state(fresh))
-                self.assertEqual(len(self.state(candle)), days - (2 if callback else 1))
+                self.assertEqual(len(self.state(candle)), days - 2)
+                # A preceding quiet callback must not change command output.
+                collect_derived(candle, DAY + day, DAY + days * day)
+                self.assertEqual(self.state(candle), self.state(fresh))
 
                 # Retracting the last candle must retain processed coverage so
                 # restoring its warmup still triggers the ordinary repair path.
@@ -1548,24 +1551,29 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 fresh.candles(DAY + day, at + day, retry=True, max_gap=gap)
                 self.assertEqual(self.state(candle), self.state(fresh))
 
-    def test_unverified_empty_warmup_preserves_saved_candles_and_repair(self):
+    def test_unverified_warmup_preserves_saved_candles_and_repair(self):
         day = 24 * HOUR
-        for verified in (False, None):
-            with self.subTest(verified=verified):
+        for days, count, verified in (
+            (1, 0, False),
+            (1, 2, False),
+            (7, 2, False),
+            (7, 2, None),
+        ):
+            with self.subTest(days=days, count=count, verified=verified):
                 symbol, candle = self.model(
                     AdaptiveCandle,
                     sample_type="notional",
-                    moving_average_number_of_days=1,
-                    target_candles_per_day=24,
+                    moving_average_number_of_days=days,
+                    target_candles_per_day=2,
                     cache_reset=1440,
                 )
-                for i in range(3):
+                for i in range(days + 2):
                     at = DAY + i * day
-                    write(symbol, at, day, ticks([100 + i], start=at))
-                candle.candles(
-                    DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP
-                )
+                    write(symbol, at, day, ticks([100 + i] * 8, start=at))
+                start, end = DAY + days * day, DAY + (days + 2) * day
+                candle.candles(start, end, max_gap=MAX_CALLBACK_CANDLE_GAP)
                 saved = self.state(candle)
+                caches = list(CandleCache.objects.filter(candle=candle).values())
                 reference = pd.DataFrame(
                     {"notional": 0, "volume": 0, "trades": 0},
                     index=pd.date_range(
@@ -1573,20 +1581,36 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                     ),
                 )
                 if verified is False:
-                    reference.loc[DAY] = [1, 100, 1]
+                    reference.loc[DAY] = [8, 800, 8]
                 else:
                     reference = reference.iloc[:0]
                 (warmup,) = TradeData.write(
-                    symbol, DAY, DAY + day, reference, raw_trades=ticks([100]).iloc[:0]
+                    symbol,
+                    DAY,
+                    DAY + day,
+                    reference,
+                    raw_trades=ticks([100] * 8).iloc[:count],
                 )
                 self.assertIs(warmup.ok, verified)
                 with self.assertRaisesRegex(ValueError, "unavailable warmup"):
-                    candle.candles(
-                        DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP
-                    )
+                    candle.candles(start, end, max_gap=MAX_CALLBACK_CANDLE_GAP)
+                with self.assertRaisesRegex(ValueError, "unavailable warmup"):
+                    collect_derived(candle, start, end)
                 candle.refresh_from_db()
                 self.assertEqual(candle.rebuild_from, DAY)
                 self.assertEqual(self.state(candle), saved)
+                self.assertEqual(
+                    list(CandleCache.objects.filter(candle=candle).values()), caches
+                )
+                write(symbol, DAY, day, ticks([100] * 4))
+                collect_derived(candle, start, end)
+                candle.refresh_from_db()
+                self.assertIsNone(candle.rebuild_from)
+                fresh = AdaptiveCandle.objects.create(
+                    symbol=symbol, json_data=candle.json_data
+                )
+                collect_derived(fresh, start, end)
+                self.assertEqual(self.state(candle), self.state(fresh))
 
     def test_unrelated_skipped_warmup_does_not_block_a_later_strict_correction(self):
         day = 24 * HOUR

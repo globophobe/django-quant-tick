@@ -255,6 +255,7 @@ class CandleVolumeBracketsTest(BaseWriteTradeDataTest, TestCase):
             symbol=symbol,
             timestamp=start - pd.Timedelta(days=1),
             frequency=Frequency.DAY,
+            ok=True,
             json_data={"candle": {"notional": total_notional}},
         )
         for lower, upper, trades in (

@@ -80,6 +80,7 @@ class AdaptiveNotionalCandleTest(
             timestamp=get_min_time(self.timestamp_from, value="1d")
             - pd.Timedelta("1d"),
             frequency=Frequency.DAY,
+            ok=True,
             json_data={"candle": {"notional": 1}},
         )
 
@@ -125,6 +126,7 @@ class AdaptiveNotionalCandleTest(
                     symbol=self.symbol,
                     timestamp=history.timestamp + pd.Timedelta(hours=hour),
                     frequency=Frequency.HOUR,
+                    ok=True,
                     json_data={"candle": {"notional": 0}},
                 )
                 for hour in range(1, 24)
@@ -213,8 +215,10 @@ class AdaptiveNotionalCandleTest(
                 history.json_data = {"candle": {"notional": notional}}
                 history.save(update_fields=["timestamp", "frequency", "json_data"])
                 self.assertFalse(
-                    self.candle.has_moving_average_history(
-                        self.timestamp_from, max_gap=timedelta(hours=1)
+                    self.candle.can_aggregate(
+                        self.timestamp_from,
+                        self.one_hour_from_now,
+                        max_gap=timedelta(hours=1),
                     )
                 )
 
