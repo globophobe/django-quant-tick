@@ -298,7 +298,13 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
             Exchange.HYPERLIQUID,
         ):
             for retry in (False, True):
-                with self.subTest(exchange=exchange, retry=retry):
+                with (
+                    self.subTest(exchange=exchange, retry=retry),
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                        return_value=START + 10 * 24 * HOUR,
+                    ),
+                ):
                     self.candles(exchange).delete()
                     self.market.set_candles(START, 2, 7 * 24 * HOUR)
                     self.collect(

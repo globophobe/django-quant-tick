@@ -71,8 +71,10 @@ def hyperliquid_candles(
     """Prefer native bars, filling absent completed intervals from QuickNode.
 
     Provider errors propagate; they are not evidence of absent history.
-    Native observations always win overlaps. Frame coverage_start records where
-    absent bars can be removed, accounting for retention at request completion.
+    Completed native observations win overlaps, including a returned predecessor
+    that opens before the request. An unfinished native close is retained as a
+    refresh deadline on its fallback. Coverage bounds record actual availability
+    and completion; requesting future history cannot certify it as fetched.
     """
     frame = native_hyperliquid_candles(
         api_symbol, timestamp_from, timestamp_to, resolution
@@ -94,7 +96,9 @@ def fill_quicknode_candles(
     frequency = get_hyperliquid_frequency(interval)
     start = parse_datetime(timestamp_from).ceil(f"{frequency}min")
     completed_until = min(
-        parse_datetime(timestamp_to), parse_datetime(get_current_time())
+        parse_datetime(timestamp_to),
+        parse_datetime(get_current_time()),
+        parse_datetime(frame.attrs.get("coverage_end", timestamp_to)),
     )
     end = completed_until.floor(f"{frequency}min")
     # An unfinished native bar cannot replace a completed fallback interval.
@@ -106,11 +110,8 @@ def fill_quicknode_candles(
     sources = {at: "native" for at in frame.index}
     coverage_start = frame.attrs.get("coverage_start", timestamp_from)
     # A shifted native interval overlaps two aligned fallback buckets.
-    occupied = (
-        frame.index.floor(f"{frequency}min").union(frame.index.ceil(f"{frequency}min"))
-        if not frame.empty
-        else []
-    )
+    native = pd.DatetimeIndex([*frame.index, *frame.attrs.get("native_overlaps", [])])
+    occupied = native.floor(f"{frequency}min").union(native.ceil(f"{frequency}min"))
     for fetch_from, fetch_to in iter_missing(
         start, end, occupied, value=f"{frequency}min"
     ):
@@ -140,7 +141,9 @@ def fill_quicknode_candles(
             sources.update({at: "quicknode" for at in fallback.index})
     # Each provider is ordered; interleave their disjoint intervals chronologically.
     result = pd.concat(frames).sort_index() if frames else frame
+    result.attrs.update(frame.attrs)
     result.attrs["coverage_start"] = coverage_start
+    result.attrs["coverage_end"] = completed_until
     result.attrs["candle_sources"] = sources
     return result
 
@@ -167,6 +170,8 @@ def native_hyperliquid_candles(
     """Fetch direct venue candles within its most recent 5,000-bar history."""
     interval = get_hyperliquid_interval(resolution)
     interval_ms = INTERVAL_MILLIS[interval]
+    timestamp_from = parse_datetime(timestamp_from)
+    timestamp_to = min(parse_datetime(timestamp_to), parse_datetime(get_current_time()))
     start_ms = to_millis(timestamp_from)
     end_ms = to_millis(timestamp_to)
     if interval != "1M":
@@ -223,6 +228,8 @@ def native_hyperliquid_candles(
         empty.attrs["coverage_start"] = pd.Timestamp(
             coverage_start, unit="ms", tz="UTC"
         )
+        empty.attrs["native_coverage_start"] = empty.attrs["coverage_start"]
+        empty.attrs["coverage_end"] = timestamp_to
         return empty
 
     df = DataFrame(
@@ -240,11 +247,33 @@ def native_hyperliquid_candles(
             "trades": [_trade_count(item.get("n")) for item in rows],
         }
     )
+    closes = df.timestamp + (
+        pd.DateOffset(months=1)
+        if interval == "1M"
+        else pd.Timedelta(milliseconds=interval_ms)
+    )
+    complete = closes <= timestamp_to
     frame = candles_to_data_frame(
         timestamp_from,
         timestamp_to,
-        df.to_dict("records"),
+        df.loc[complete].to_dict("records"),
         reverse=False,
     )
     frame.attrs["coverage_start"] = pd.Timestamp(coverage_start, unit="ms", tz="UTC")
+    frame.attrs["native_coverage_start"] = frame.attrs["coverage_start"]
+    frame.attrs["coverage_end"] = timestamp_to
+    frame.attrs["native_overlaps"] = list(
+        df.timestamp[
+            complete & (df.timestamp < timestamp_from) & (closes > timestamp_from)
+        ]
+    )
+    pending = {}
+    if interval != "1M":
+        step = pd.Timedelta(milliseconds=interval_ms)
+        for opening, closing in zip(
+            df.timestamp[~complete], closes[~complete], strict=True
+        ):
+            for bucket in {opening.floor(step), opening.ceil(step)}:
+                pending[bucket] = min(closing, pending.get(bucket, closing))
+    frame.attrs["native_pending_until"] = pending
     return frame

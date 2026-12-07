@@ -502,6 +502,8 @@ def exchange_candles(
     Newly requested prefixes and interior gaps need not follow a fixed time grid.
     Gap reads only update returned observations. Explicit retries replace their
     covered window, respecting each native candle's own closing boundary.
+    A Hyperliquid fallback with a known unfinished native replacement is refreshed
+    once that native close is included. Fetch markers stop at provider coverage.
     DQT-resampled intervals use their fixed grid and exclude unfinished buckets.
     """
     resolution = resolution or symbol.exchange_candle_resolution
@@ -530,7 +532,10 @@ def exchange_candles(
                 timestamp_from - interval,
                 timestamp_to,
             ).values_list(
-                "timestamp", "json_data___fetched_from", "json_data___fetched_until"
+                "timestamp",
+                "json_data___fetched_from",
+                "json_data___fetched_until",
+                "json_data___native_pending_until",
             )
         )
         # Plan coverage at the API's minute resolution, retaining native timestamps
@@ -542,12 +547,12 @@ def exchange_candles(
         latest_opening = timestamp_to - interval
         inspected = [
             (parse_datetime(lower), parse_datetime(upper) - interval)
-            for _, lower, upper in existing
+            for _, lower, upper, _ in existing
             if lower and upper
         ]
         next_opening = None
         native_openings = {}
-        for timestamp, _, _ in sorted(existing):
+        for timestamp, _, _, pending_native in sorted(existing):
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
             )
@@ -576,6 +581,8 @@ def exchange_candles(
                 if next_opening is None:
                     next_opening = opening
                 continue
+            if pending_native and parse_datetime(pending_native) <= timestamp_to:
+                gaps.append((timestamp, parse_datetime(pending_native)))
             last_opening = opening
             covered_until = max(covered_until, opening + interval)
         inspected_until = max(timestamp_from, last_opening or timestamp_from)
@@ -605,7 +612,7 @@ def exchange_candles(
             # candle. Its close is not proof that this last possible open was read.
             gaps.append((min(covered_until, latest_opening), timestamp_to))
         windows = []
-        for ts_from, ts_to in gaps:
+        for ts_from, ts_to in sorted(gaps):
             ts_from = max(timestamp_from, ts_from - interval)
             ts_from = max(
                 timestamp_from, min(ts_from, native_openings.get(ts_from, ts_from))
@@ -625,7 +632,9 @@ def exchange_candles(
             resolution=resolution,
         )
         data_frame.attrs["fetched_from"] = ts_from
-        data_frame.attrs["fetched_until"] = ts_to
+        data_frame.attrs["fetched_until"] = min(
+            ts_to, parse_datetime(data_frame.attrs.get("coverage_end", ts_to))
+        )
         ExchangeCandleData.write(
             symbol,
             frequency,
