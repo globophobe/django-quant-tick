@@ -424,6 +424,63 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
             [(start, 121, 1)],
         )
 
+    def test_empty_retry_uses_retained_native_close_as_an_instant(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        minute = pd.Timedelta("1min")
+        closing = start + minute + pd.Timedelta("2s")
+        market = self.history_market(start)
+        market.fallback = False
+        for milliseconds in (-500, 0, 500, 1000):
+            with self.subTest(milliseconds=milliseconds):
+                symbol = self.get_hyperliquid_symbol()
+                market.bars = [(start, 111)]
+                market.closes = {start: closing}
+                expected = [(start, 111, 1)]
+                self.assertEqual(
+                    self.read_history(symbol, start, closing, retry=True, resolution=1),
+                    expected,
+                )
+                self.read_history(
+                    symbol, start + minute, start + 2 * minute, retry=True, resolution=1
+                )
+                market.bars = []
+                self.assertEqual(
+                    self.read_history(
+                        symbol,
+                        start,
+                        closing + pd.Timedelta(milliseconds=milliseconds),
+                        retry=True,
+                        resolution=1,
+                    ),
+                    expected if milliseconds < 0 else [],
+                )
+
+    def test_completed_native_hours_do_not_create_a_gap_at_an_early_close(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        hour = pd.Timedelta("1h")
+        market = self.history_market(start)
+        for seconds in (29, 31):
+            with self.subTest(seconds=seconds):
+                symbol = self.get_hyperliquid_symbol()
+                market.now = start + 6 * hour
+                market.bars = [(start, 101), (start + hour, 111)]
+                market.closes = {start: start + hour - pd.Timedelta(seconds=seconds)}
+                market.fills = [(start + hour / 2, 101), (start + 1.5 * hour, 111)]
+                expected = self.read_history(symbol, start, start + 2 * hour)
+                self.assertEqual(expected, [(start, 101, 1), (start + hour, 111, 1)])
+                for expired in (False, True):
+                    if expired:
+                        market.now = start + 5020 * hour
+                        market.bars = []
+                    market.native.reset_mock()
+                    market.paid.reset_mock()
+                    for _ in range(2):
+                        self.assertEqual(
+                            self.read_history(symbol, start, start + 2 * hour), expected
+                        )
+                    market.native.assert_not_called()
+                    market.paid.assert_not_called()
+
     def test_native_reported_close_removes_an_adjacent_fallback(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
         hour, second = pd.Timedelta("1h"), pd.Timedelta("1s")

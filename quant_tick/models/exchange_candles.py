@@ -1,9 +1,12 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pandas as pd
 from django.db import models, transaction
 from django.db.models import Q, QuerySet
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast
+from django.db.models.lookups import GreaterThan, GreaterThanOrEqual, LessThanOrEqual
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
@@ -23,6 +26,24 @@ from .base import (
     get_model_json_data,
 )
 from .symbols import Symbol
+
+
+def native_close_after(timestamp):
+    """Use the UTC text index to narrow candidates, then compare actual instants.
+
+    Stored closes use either Z or +00:00. The whole-second prefix admits both
+    spellings and fractional seconds; only the typed comparison decides coverage.
+    """
+    timestamp = parse_datetime(timestamp)
+    close = KeyTextTransform("_native_close", "json_data")
+    return Q(
+        GreaterThanOrEqual(close, timestamp.strftime("%Y-%m-%dT%H:%M:%S")),
+        GreaterThan(
+            Cast(close, models.DateTimeField()),
+            Cast(models.Value(timestamp), models.DateTimeField()),
+        ),
+        json_data__has_key="_native_close",
+    )
 
 
 class ExchangeCandleDataQuerySet(QuerySet):
@@ -115,7 +136,13 @@ class ExchangeCandleData(models.Model):
         completed = Q(timestamp__lte=timestamp_to - interval)
         if symbol.exchange == Exchange.HYPERLIQUID:
             completed = (completed & Q(json_data___native_close__isnull=True)) | Q(
-                json_data___native_close__lte=timestamp_to.isoformat()
+                LessThanOrEqual(
+                    Cast(
+                        KeyTextTransform("_native_close", "json_data"),
+                        models.DateTimeField(),
+                    ),
+                    Cast(models.Value(timestamp_to), models.DateTimeField()),
+                )
             )
         if offset_minutes is not None:
             completed = Q(
@@ -144,7 +171,7 @@ class ExchangeCandleData(models.Model):
                 },
             )
             if timestamp in native_closes:
-                json_data["_native_close"] = closing.isoformat()
+                json_data["_native_close"] = closing.astimezone(UTC).isoformat()
             rows.append(
                 cls(
                     symbol=symbol,
@@ -353,8 +380,8 @@ class ExchangeCandleData(models.Model):
         for lower, upper in bounds:
             near |= Q(timestamp__gte=lower, timestamp__lte=upper)
             near |= Q(
+                native_close_after(lower + interval),
                 timestamp__lt=upper,
-                json_data___native_close__gt=(lower + interval).isoformat(),
             )
         existing = (
             cls.objects.filter(near, symbol=symbol, frequency=frequency)
@@ -443,4 +470,13 @@ class ExchangeCandleData(models.Model):
         db_table = "quant_tick_exchange_candle_data"
         ordering = ("timestamp",)
         unique_together = (("symbol", "timestamp", "frequency"),)
+        indexes = (
+            models.Index(
+                "symbol",
+                "frequency",
+                KeyTextTransform("_native_close", "json_data"),
+                condition=Q(json_data__has_key="_native_close"),
+                name="exchange_candle_native_close",
+            ),
+        )
         verbose_name = verbose_name_plural = _("exchange candle data")

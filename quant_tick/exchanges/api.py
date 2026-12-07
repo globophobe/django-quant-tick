@@ -13,6 +13,7 @@ from quant_tick.lib import (
     parse_fixed_resolution_minutes,
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
+from quant_tick.models.exchange_candles import native_close_after
 
 from .binance import binance_candles, binance_trades
 from .binance_futures import (
@@ -531,7 +532,7 @@ def exchange_candles(
     if not retry:
         nearby = Q(timestamp__gte=timestamp_from - interval)
         if symbol.exchange == Exchange.HYPERLIQUID:
-            nearby |= Q(json_data___native_close__gt=timestamp_from.isoformat())
+            nearby |= native_close_after(timestamp_from)
         existing = list(
             ExchangeCandleData.objects.filter(
                 nearby,
@@ -597,8 +598,10 @@ def exchange_candles(
                 gaps.append((timestamp, parse_datetime(pending_native)))
                 context_from = min(context_from, timestamp)
             last_opening = opening
+            # An early native close still accounts for this interval's opening.
             covered_until = max(
                 covered_until,
+                opening + interval,
                 (closing + timedelta(seconds=30)).replace(second=0, microsecond=0)
                 if native_close
                 else opening + interval,
