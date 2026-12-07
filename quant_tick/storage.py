@@ -89,10 +89,12 @@ def convert_candle_cache_to_daily(
                 frequency=Frequency.DAY,
             )
             daily_cache.json_data = dict(current[-1].json_data)
-            daily_cache.json_data["history_from"] = min(
-                parse_datetime(row.json_data.get("history_from", row.timestamp))
-                for row in current
-            )
+            starts = [row.json_data.get("history_from") for row in current]
+            if all(starts):
+                daily_cache.json_data["history_from"] = min(map(parse_datetime, starts))
+            else:
+                # A legacy checkpoint's timestamp is not its requested start.
+                daily_cache.json_data.pop("history_from", None)
             daily_cache.save()
             target_cache.delete()
         logger.info(_("Converted {date} to daily").format(date=daily_ts_from.date()))

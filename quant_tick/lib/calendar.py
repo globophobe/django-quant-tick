@@ -145,7 +145,7 @@ def get_complete_interval_end(
     minutes = parse_fixed_resolution_minutes(value)
     offset = pd.Timedelta(minutes=offset_minutes)
     return to_pydatetime(
-        (pd.Timestamp(timestamp_to) - offset).floor(f"{minutes}min") + offset
+        (parse_datetime(timestamp_to) - offset).floor(f"{minutes}min") + offset
     )
 
 
@@ -188,8 +188,8 @@ def parse_period_from_to(
         date_to = tomorrow
     time_to = time.fromisoformat(time_to) if time_to else time.min
     # UTC, please.
-    timestamp_from = datetime.combine(date_from, time_from).replace(tzinfo=UTC)
-    timestamp_to = datetime.combine(date_to, time_to).replace(tzinfo=UTC)
+    timestamp_from = to_utc_datetime(datetime.combine(date_from, time_from))
+    timestamp_to = to_utc_datetime(datetime.combine(date_to, time_to))
     # Sane defaults.
     timestamp_to = get_min_time(now, "1min") if timestamp_to >= now else timestamp_to
     timestamp_from = min(timestamp_from, timestamp_to)

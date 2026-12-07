@@ -2332,5 +2332,5 @@ class CandleCacheStorageTest(BaseSymbolTest, TestCase):
                 CandleCache.objects.get(
                     candle=self.candle, timestamp=start, frequency=1440
                 ).json_data,
-                {"sample_value": 24, "history_from": start},
+                {"sample_value": 24},
             )

@@ -6,8 +6,9 @@ from django.db.models import QuerySet, Sum
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import Frequency
-from quant_tick.lib import get_min_time
+from quant_tick.lib import get_min_time, parse_datetime
 
+from ..candles import CandleCache
 from ..trades import TradeData
 from .constant_candles import ConstantCandle
 
@@ -25,6 +26,45 @@ class AdaptiveCandle(ConstantCandle):
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
         return {"date": timestamp.date(), "target_value": None, "sample_value": 0}
+
+    def get_repair_start(self, timestamp, *, max_gap):
+        """Skip unavailable warmup before the first saved adaptive partition.
+
+        Legacy caches do not distinguish a later command start from skipped
+        initial days. Inspect available candidate days without traversing gaps;
+        existing candle history still requires a complete, successful rebuild.
+        """
+        first = (
+            CandleCache.objects.filter(candle=self)
+            .order_by("timestamp")
+            .values_list("timestamp", flat=True)
+            .first()
+        )
+        start = max(
+            [timestamp]
+            + [
+                parse_datetime(value)
+                for value in (self.date_from, self.symbol.date_from)
+                if value is not None
+            ]
+        )
+        if first is None or start >= first:
+            return start
+        seen = set()
+        for lower in (
+            TradeData.objects.overlapping(self.symbol, start, first, (1, 60, 1440))
+            .order_by("timestamp")
+            .values_list("timestamp", flat=True)
+            .iterator()
+        ):
+            day = get_min_time(lower, "1d")
+            candidate = max(day, start)
+            if day in seen:
+                continue
+            seen.add(day)
+            if self.has_moving_average_history(candidate, max_gap=max_gap):
+                return candidate
+        return first
 
     def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
         start = super().get_source_timestamp_from(timestamp, data)
@@ -86,14 +126,15 @@ class AdaptiveCandle(ConstantCandle):
         if max_gap > timedelta(0):
             window_end = get_min_time(timestamp, "1d")
             window_start = window_end - timedelta(days=days)
-            available = TradeData.objects.filter(
-                symbol=self.symbol, timestamp__lte=window_start
-            ).exists()
+            anchor = self.get_history_anchor()
+            available = anchor is not None and anchor[1] <= window_start
             # The existence check can depend on a partition older than the average.
             # Retain it only until the prepared write has rechecked its inputs.
             checks = getattr(self, "_warmup_history", None)
             if checks is not None:
                 checks.setdefault(window_start, available)
+            if available and getattr(self, "_source_ids", None) is not None:
+                self._source_ids[anchor[0]] = window_start
             if not available:
                 return False
             covered_until = window_start

@@ -69,11 +69,20 @@ class GetNexttimeTest(SimpleTestCase):
 
 class GetCompleteIntervalEndTest(SimpleTestCase):
     def test_get_complete_interval_end_uses_full_interval(self):
-        timestamp = datetime(2026, 4, 25, 10, 53, tzinfo=UTC)
-
-        result = get_complete_interval_end(timestamp, "90m")
-
-        self.assertEqual(result, datetime(2026, 4, 25, 10, 30, tzinfo=UTC))
+        for source, interval, offset, expected in (
+            ("2026-04-25T10:53Z", "90m", 0, "2026-04-25T10:30Z"),
+            ("2026-01-05T01:30Z", "2h", 0, "2026-01-05T00:00Z"),
+            ("2026-01-05T02:00Z", "2h", 0, "2026-01-05T02:00Z"),
+            ("2026-01-05T01:30Z", "1w", 4 * 1440, "2026-01-05T00:00Z"),
+        ):
+            for zone in ("UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"):
+                with self.subTest(source=source, zone=zone, interval=interval):
+                    result = get_complete_interval_end(
+                        pd.Timestamp(source).tz_convert(zone),
+                        interval,
+                        offset_minutes=offset,
+                    )
+                    self.assertEqual(result, pd.Timestamp(expected))
 
 
 class GetRangeTest(SimpleTestCase):

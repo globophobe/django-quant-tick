@@ -22,6 +22,55 @@ from ..base import BaseSymbolTest
 
 
 class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
+    def test_resampled_retry_preserves_unfinished_candles_with_explicit_offsets(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        rows = [
+            [
+                int((start + pd.Timedelta(hours=i)).timestamp() * 1000),
+                "100",
+                "100",
+                "101",
+                "99",
+                "1",
+            ]
+            for i in (1, 0)
+        ]
+
+        def response(get_url, url, *, timestamp_from, pagination_id):
+            limit = int(parse_qs(urlparse(url).query)["limit"][0])
+            return [row for row in rows if row[0] <= pagination_id][:limit]
+
+        for zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+            with (
+                self.subTest(zone=zone),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.get_bitfinex_api_response",
+                    side_effect=response,
+                ),
+                patch("quant_tick.exchanges.bitfinex.candles.throttle_api_requests"),
+                patch(
+                    "quant_tick.exchanges.bitfinex.candles.MIN_ELAPSED_PER_REQUEST", 0
+                ),
+            ):
+                symbol = self.get_symbol(
+                    exchange=Exchange.BITFINEX, api_symbol="tBTCUSD"
+                )
+                end = (start + pd.Timedelta(hours=2)).tz_convert(zone)
+                exchange_candles(symbol, start.tz_convert(zone), end, resolution=120)
+                saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
+                self.assertEqual(len(saved), 1)
+                exchange_candles(
+                    symbol,
+                    start.tz_convert(zone),
+                    (start + pd.Timedelta(minutes=90)).tz_convert(zone),
+                    resolution=120,
+                    retry=True,
+                )
+                self.assertEqual(
+                    list(ExchangeCandleData.objects.filter(symbol=symbol).values()),
+                    saved,
+                )
+
     def test_gap_repairs_preserve_neighbors_and_find_shifted_native_opens(self):
         start = pd.Timestamp("2026-01-05T09:00Z")
         end = start + pd.Timedelta(minutes=6)
