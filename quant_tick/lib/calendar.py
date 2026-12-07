@@ -45,12 +45,14 @@ def get_previous_time(timestamp: datetime, value: str) -> datetime:
 def has_timestamps(
     timestamp_from: datetime, timestamp_to: datetime, existing: list[datetime]
 ) -> bool:
+    timestamp_from = parse_datetime(timestamp_from)
+    timestamp_to = parse_datetime(timestamp_to)
     delta = timestamp_to - timestamp_from
     expected = int(delta.total_seconds() / 60)
     actual = len(
         {
             timestamp
-            for timestamp in existing
+            for timestamp in pd.to_datetime(existing, utc=True)
             if timestamp_from <= timestamp < timestamp_to
         }
     )

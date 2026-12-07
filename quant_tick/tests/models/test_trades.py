@@ -44,16 +44,33 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                     symbol = self.get_symbol(
                         api_symbol=f"dst-{minutes}-{utc}", save_raw=True
                     )
+                    lower = self.timestamp_from if utc else start
+                    upper = end.astimezone(UTC) if utc else end
+                    self.assertFalse(
+                        TradeData.objects.has_timestamps(symbol, lower, upper)
+                    )
+                    self.assertTrue(
+                        TradeData.validate(
+                            symbol,
+                            lower,
+                            upper,
+                            self.get_exchange_candles("10"),
+                            raw_trades=self.get_raw_validation_data("dst"),
+                        )
+                    )
                     rows = TradeData.write(
                         symbol,
-                        self.timestamp_from if utc else start,
-                        end.astimezone(UTC) if utc else end,
+                        lower,
+                        upper,
                         self.get_exchange_candles("10"),
                         raw_trades=self.get_raw_validation_data("dst"),
                     )
                     self.assertEqual(sum(row.frequency for row in rows), minutes)
                     self.assertEqual(len(rows), partitions)
                     self.assertTrue(rows[0].ok)
+                    self.assertTrue(
+                        TradeData.objects.has_timestamps(symbol, lower, upper)
+                    )
                     self.assertEqual(
                         rows[0].get_data_frame(FileData.RAW).price.tolist(), [100]
                     )

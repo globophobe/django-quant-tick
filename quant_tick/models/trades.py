@@ -280,6 +280,8 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
     ) -> bool | None:
         """Validate trades against exchange candles without writing TradeData."""
+        timestamp_from = parse_datetime(timestamp_from)
+        timestamp_to = parse_datetime(timestamp_to)
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raise ValueError(
                 "Either raw_trades, aggregated_trades, or filtered_trades is required."

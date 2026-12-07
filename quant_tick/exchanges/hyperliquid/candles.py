@@ -77,6 +77,7 @@ def hyperliquid_candles(
     frame = native_hyperliquid_candles(
         api_symbol, timestamp_from, timestamp_to, resolution
     )
+    frame.attrs["candle_sources"] = {at: "native" for at in frame.index}
     if not allow_quicknode:
         return frame
     return fill_quicknode_candles(
@@ -92,10 +93,17 @@ def fill_quicknode_candles(
         return frame
     frequency = get_hyperliquid_frequency(interval)
     start = parse_datetime(timestamp_from).ceil(f"{frequency}min")
-    end = min(parse_datetime(timestamp_to), parse_datetime(get_current_time())).floor(
-        f"{frequency}min"
+    completed_until = min(
+        parse_datetime(timestamp_to), parse_datetime(get_current_time())
     )
+    end = completed_until.floor(f"{frequency}min")
+    # An unfinished native bar cannot replace a completed fallback interval.
+    if not frame.empty:
+        frame = frame.loc[
+            frame.index + pd.Timedelta(minutes=frequency) <= completed_until
+        ]
     frames = [frame] if not frame.empty else []
+    sources = {at: "native" for at in frame.index}
     coverage_start = frame.attrs.get("coverage_start", timestamp_from)
     # A shifted native interval overlaps two aligned fallback buckets.
     occupied = (
@@ -129,9 +137,11 @@ def fill_quicknode_candles(
         ]
         if not fallback.empty:
             frames.append(fallback)
+            sources.update({at: "quicknode" for at in fallback.index})
     # Each provider is ordered; interleave their disjoint intervals chronologically.
     result = pd.concat(frames).sort_index() if frames else frame
     result.attrs["coverage_start"] = coverage_start
+    result.attrs["candle_sources"] = sources
     return result
 
 

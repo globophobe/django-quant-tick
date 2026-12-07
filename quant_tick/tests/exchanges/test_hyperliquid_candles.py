@@ -225,6 +225,125 @@ class HyperliquidCandleTest(SimpleTestCase):
 
 
 class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
+    def test_overlapping_retries_keep_one_native_or_fallback_interval(self):
+        start = pd.Timestamp("2026-04-25T00:00Z")
+        hour = pd.Timedelta("1h")
+        opening = start + pd.Timedelta("2s")
+        native = {
+            "t": opening.value // 1_000_000,
+            "o": "1",
+            "h": "2",
+            "l": "0.5",
+            "c": "1.5",
+            "v": "10",
+            "n": 1,
+        }
+        fallback = self.get_candle_data(start + hour).assign(volume=15, trades=1)
+        fallback = fallback.set_index("timestamp")
+        for native_first in (False, True):
+            for legacy in (False, True):
+                with self.subTest(native_first=native_first, legacy=legacy):
+                    symbol = self.get_hyperliquid_symbol()
+                    windows = [
+                        (start, opening + hour),
+                        (start + hour, start + 2 * hour),
+                    ]
+                    if not native_first:
+                        windows.reverse()
+                    with (
+                        patch(
+                            "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                            return_value=start + 3 * hour,
+                        ),
+                        patch(
+                            "quant_tick.exchanges.hyperliquid.candles.available",
+                            return_value=True,
+                        ),
+                        patch(
+                            "quant_tick.exchanges.hyperliquid.candles.history_start",
+                            return_value=start,
+                        ),
+                        patch(
+                            "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                            side_effect=lambda coin, interval, lower, upper: (
+                                [native]
+                                if native["t"] + 3_600_000 > lower
+                                and native["t"] <= upper
+                                else []
+                            ),
+                        ),
+                        patch(
+                            "quant_tick.exchanges.hyperliquid.candles.quicknode_candles",
+                            side_effect=lambda coin, lower, upper, **kw: fallback.loc[
+                                (fallback.index >= lower) & (fallback.index < upper)
+                            ],
+                        ),
+                    ):
+                        for lower, upper in windows:
+                            exchange_candles(
+                                symbol, lower, upper, resolution=60, retry=True
+                            )
+                            if legacy:
+                                for row in ExchangeCandleData.objects.filter(
+                                    symbol=symbol
+                                ):
+                                    row.json_data.pop("_candle_source", None)
+                                    row.save(update_fields=["json_data"])
+                    saved = ExchangeCandleData.objects.get(symbol=symbol)
+                    self.assertEqual(saved.timestamp, opening)
+                    self.assertEqual(saved.notional, 10)
+                    self.assertEqual(saved.json_data["trades"], 1)
+                    self.assertNotIn("_candle_source", saved.to_row())
+                    symbol.delete()
+
+    def test_unfinished_native_bar_does_not_remove_completed_fallback(self):
+        start = pd.Timestamp("2026-04-25T00:00Z")
+        hour = pd.Timedelta("1h")
+        fallback = self.get_candle_data(start).assign(volume=15, trades=1)
+        fallback = fallback.set_index("timestamp")
+        symbol = self.get_hyperliquid_symbol()
+        with (
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.get_current_time",
+                return_value=start + 2 * hour,
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.available", return_value=True
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.history_start",
+                return_value=start,
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.quicknode_candles",
+                return_value=fallback,
+            ) as paid,
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                side_effect=[
+                    [],
+                    [
+                        {
+                            "t": (start + pd.Timedelta("2s")).value // 1_000_000,
+                            "o": "1",
+                            "h": "2",
+                            "l": "0.5",
+                            "c": "1.5",
+                            "v": "10",
+                            "n": 1,
+                        }
+                    ],
+                ],
+            ),
+        ):
+            for _ in range(2):
+                exchange_candles(symbol, start, start + hour, resolution=60, retry=True)
+        self.assertEqual(paid.call_count, 2)
+        saved = ExchangeCandleData.objects.get(symbol=symbol)
+        self.assertEqual(saved.timestamp, start)
+        self.assertEqual(saved.notional, 10)
+        self.assertEqual(saved.json_data["trades"], 1)
+
     def test_hyperliquid_fallback_and_retry_preserve_offset_request_instants(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
         end = start + pd.Timedelta("4h")

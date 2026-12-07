@@ -1,17 +1,45 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 from django.test import TestCase
 
 from quant_tick.constants import Exchange, SymbolType
+from quant_tick.exchanges.api import exchange_candles
 from quant_tick.models import ExchangeCandleData
 
 from ..base import BaseSymbolTest
 
 
 class ExchangeCandleDataTest(BaseSymbolTest, TestCase):
+    def test_local_fetch_metadata_survives_the_repeated_hour(self):
+        zone = ZoneInfo("America/New_York")
+        start = datetime(2026, 11, 1, 1, tzinfo=zone, fold=0)
+        end = datetime(2026, 11, 1, 1, tzinfo=zone, fold=1)
+        for utc in (False, True):
+            with self.subTest(utc=utc):
+                symbol = self.get_symbol(api_symbol=f"fold-{utc}")
+                lower = start.astimezone(UTC) if utc else start
+                upper = end.astimezone(UTC) if utc else end
+                frame = pd.DataFrame(
+                    [{"open": 100, "high": 100, "low": 100, "close": 100}],
+                    index=pd.DatetimeIndex([start.astimezone(UTC)], name="timestamp"),
+                )
+                frame.attrs.update(fetched_from=lower, fetched_until=upper)
+                ExchangeCandleData.write(symbol, 60, lower, upper, frame)
+                row = ExchangeCandleData.objects.get(symbol=symbol)
+                self.assertEqual(
+                    pd.Timestamp(row.json_data["_fetched_from"]), start.astimezone(UTC)
+                )
+                self.assertEqual(
+                    pd.Timestamp(row.json_data["_fetched_until"]), end.astimezone(UTC)
+                )
+                with patch("quant_tick.exchanges.api.exchange_candles_api") as fetch:
+                    exchange_candles(symbol, lower, upper, resolution=60)
+                fetch.assert_not_called()
+
     def test_direct_retry_uses_elapsed_time_across_dst_changes(self):
         lord_howe = ZoneInfo("Australia/Lord_Howe")
         new_york = ZoneInfo("America/New_York")
