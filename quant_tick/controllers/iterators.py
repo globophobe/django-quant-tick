@@ -9,12 +9,13 @@ from quant_tick.lib import (
     has_timestamps,
     iter_missing,
     iter_timeframe,
+    parse_datetime,
 )
 from quant_tick.models import Symbol, TradeData
 
 
 class TradeDataIterator:
-    """Trade data iterator for fetching from APIs."""
+    """Fetch missing complete UTC minutes, including partial request edges."""
 
     def __init__(self, symbol: Symbol) -> None:
         self.symbol = symbol
@@ -46,6 +47,10 @@ class TradeDataIterator:
         retry: TradeDataRetry = False,
     ) -> Generator[tuple[datetime, datetime, list[datetime]], None, None]:
         """Iterate day partitions that still need TradeData."""
+        if parse_datetime(timestamp_from) >= parse_datetime(timestamp_to):
+            return
+        timestamp_from = parse_datetime(timestamp_from).floor("min")
+        timestamp_to = parse_datetime(timestamp_to).ceil("min")
         # Trade data iterates from present to past.
         for ts_from, ts_to in iter_timeframe(
             timestamp_from, timestamp_to, value="1d", reverse=True
@@ -65,6 +70,10 @@ class TradeDataIterator:
         partition_existing: list[datetime],
     ) -> Generator[tuple[datetime, datetime], None, None]:
         """Iterate missing hour partitions, then missing minute windows inside them."""
+        if parse_datetime(timestamp_from) >= parse_datetime(timestamp_to):
+            return
+        timestamp_from = parse_datetime(timestamp_from).floor("min")
+        timestamp_to = parse_datetime(timestamp_to).ceil("min")
         for ts_from, ts_to in iter_timeframe(
             timestamp_from, timestamp_to, value="1h", reverse=True
         ):
@@ -79,7 +88,7 @@ class TradeDataIterator:
                 ):
                     max_ts_to = self.get_max_timestamp_to()
                     end = min(end_time, max_ts_to)
-                    if start_time != end:
+                    if start_time < end:
                         yield start_time, end
 
     def get_existing(

@@ -348,24 +348,85 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
     def test_vanished_provisional_native_retires_its_refresh_deadline(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
         market = self.history_market(start)
+        end = start + pd.Timedelta("1min2s")
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                symbol = self.get_hyperliquid_symbol()
+                market.bars = [(start + pd.Timedelta("2s"), 111)]
+                market.fills = [(start + pd.Timedelta("1s"), 99)]
+                market.now = start + pd.Timedelta("1min")
+                self.read_history(symbol, start, market.now, resolution=1)
+                market.bars = []
+                market.fills = []
+                market.now = end + (pd.Timedelta("10d") if expired else pd.Timedelta(0))
+                self.assertEqual(
+                    self.read_history(symbol, start, end, resolution=1),
+                    [(start, 99, 1)],
+                )
+                self.assertNotIn(
+                    "_native_pending_until",
+                    ExchangeCandleData.objects.get(symbol=symbol).json_data,
+                )
+                market.native.reset_mock()
+                market.paid.reset_mock()
+                self.read_history(symbol, start, end, resolution=1)
+                market.native.assert_not_called()
+                market.paid.assert_not_called()
+
+    def test_native_close_corrections_replace_rows_and_bound_ordinary_collection(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        hour, second = pd.Timedelta("1h"), pd.Timedelta("1s")
+        market = self.history_market(start)
+        for opening_shift, closing_shift in ((0, -2), (2, 0)):
+            with self.subTest(opening=opening_shift, closing=closing_shift):
+                symbol = self.get_hyperliquid_symbol()
+                opening = start + opening_shift * second
+                closing = start + hour + closing_shift * second
+                market.bars = [(opening, 111)]
+                market.closes = {opening: closing}
+                expected = [(opening, 111, 1)]
+                self.assertEqual(self.read_history(symbol, start, closing), expected)
+                self.assertEqual(
+                    ExchangeCandleData.objects.get(symbol=symbol).coverage_end(),
+                    closing,
+                )
+                market.native.reset_mock()
+                market.paid.reset_mock()
+                self.assertEqual(self.read_history(symbol, start, closing), expected)
+                market.native.assert_not_called()
+                market.paid.assert_not_called()
+
         symbol = self.get_hyperliquid_symbol()
-        market.bars = [(start + pd.Timedelta("2s"), 111)]
-        market.fills = [(start + pd.Timedelta("1s"), 99)]
-        market.now = start + pd.Timedelta("1h")
-        self.read_history(symbol, start, market.now)
-        market.bars = []
-        market.fills = []
-        market.now += pd.Timedelta("1min")
-        self.assertEqual(self.read_history(symbol, start, market.now), [(start, 99, 1)])
-        self.assertNotIn(
-            "_native_pending_until",
-            ExchangeCandleData.objects.get(symbol=symbol).json_data,
+        market.bars = [(start, 101)]
+        market.closes = {start: start + hour + 2 * second}
+        self.read_history(symbol, start, start + 2 * hour, retry=True)
+        market.bars = [(start, 121)]
+        market.closes = {start: start + hour}
+        self.assertEqual(
+            self.read_history(symbol, start, start + hour, retry=True),
+            [(start, 121, 1)],
         )
-        market.native.reset_mock()
-        market.paid.reset_mock()
-        self.read_history(symbol, start, market.now)
-        market.native.assert_not_called()
-        market.paid.assert_not_called()
+
+    def test_native_reported_close_removes_an_adjacent_fallback(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        hour, second = pd.Timedelta("1h"), pd.Timedelta("1s")
+        market = self.history_market(start)
+        for native_first in (False, True):
+            with self.subTest(native_first=native_first):
+                symbol = self.get_hyperliquid_symbol()
+                market.bars = [(start, 111)] if native_first else []
+                market.closes = {start: start + hour + 2 * second}
+                market.fills = [(start + hour + second, 99)]
+                if native_first:
+                    self.read_history(symbol, start, start + 2 * hour, retry=True)
+                self.read_history(symbol, start + hour, start + 2 * hour, retry=True)
+                market.bars = [(start, 111)]
+                self.assertEqual(
+                    self.read_history(
+                        symbol, start, start + hour + 2 * second, retry=True
+                    ),
+                    [(start, 111, 1)],
+                )
 
     def test_reported_native_close_controls_fallback_and_storage_completion(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
@@ -707,7 +768,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
     def test_retry_preserves_candles_aging_out_during_native_request(self):
         before = pd.Timestamp("2026-12-03T12:00:59Z")
         after = before + pd.Timedelta("1s")
-        cutoff = before.floor("min") - pd.Timedelta(minutes=5000)
+        cutoff = before.floor("min") - pd.Timedelta(minutes=4999)
         end = cutoff + pd.Timedelta("3min")
         for returned_edge in (False, True):
             with self.subTest(returned_edge=returned_edge):
@@ -768,7 +829,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
     @patch.dict(os.environ, {"QUICKNODE_API_KEY": ""})
     def test_retry_preserves_history_before_provider_coverage(self):
         now = pd.Timestamp("2026-12-02T12:00:00Z")
-        cutoff = now - pd.Timedelta(hours=5000)
+        cutoff = now - pd.Timedelta(hours=4999)
         start, end = cutoff - pd.Timedelta(hours=2), cutoff + pd.Timedelta(hours=2)
 
         def retry(symbol, until):
@@ -806,7 +867,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                         "quant_tick.exchanges.hyperliquid.candles.quicknode_candles"
                     ) as paid,
                 ):
-                    retry(symbol, cutoff)
+                    retry(symbol, cutoff - pd.Timedelta(hours=1))
                     native.assert_not_called()
                     paid.assert_not_called()
                     self.assertEqual(
@@ -882,6 +943,33 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                     ),
                     expected,
                 )
+
+    def test_current_native_bar_counts_towards_the_retention_limit(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        minute, second = pd.Timedelta("1min"), pd.Timedelta("1s")
+        market = self.history_market(start)
+        for current in (4999, 5000, 5001):
+            for paid in (False, True):
+                with self.subTest(current=current, paid=paid):
+                    symbol = self.get_hyperliquid_symbol()
+                    market.now = start + 2 * minute
+                    market.bars = [(start, 101), (start + minute, 102)]
+                    market.fills = []
+                    self.read_history(
+                        symbol, start, market.now, retry=True, resolution=1
+                    )
+                    market.now = start + current * minute + 30 * second
+                    market.bars = [
+                        (start + i * minute, 101 + i)
+                        for i in range(current - 4999, current + 1)
+                    ]
+                    market.fills = [(start + second, 88)] if paid else []
+                    self.assertEqual(
+                        self.read_history(
+                            symbol, start, start + 2 * minute, retry=True, resolution=1
+                        ),
+                        [(start, 101, 1), (start + minute, 102, 1)],
+                    )
 
     def get_candle_data(self, *timestamps: datetime) -> pd.DataFrame:
         return pd.DataFrame(

@@ -10,6 +10,7 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange
 from quant_tick.lib import (
     get_complete_interval_end,
+    get_overlapping_opens,
     normalize_timestamp_data_frame,
     parse_datetime,
     to_decimal_or_none,
@@ -159,6 +160,14 @@ class ExchangeCandleData(models.Model):
                 )
             )
 
+        if native_closes:
+            # A returned correction can shorten the old row's recorded close.
+            completed |= Q(
+                timestamp__in=[
+                    row.timestamp for row in rows if row.timestamp in native_closes
+                ]
+            )
+
         with transaction.atomic():
             if assert_lease_owned is not None:
                 assert_lease_owned()
@@ -245,7 +254,6 @@ class ExchangeCandleData(models.Model):
                 pending = data_frame.attrs.get("native_pending_until", {})
                 returned = {row.timestamp for row in rows}
                 for row in existing.filter(
-                    timestamp__gte=native_start,
                     json_data__has_key="_native_pending_until",
                 ).exclude(pk__in=superseded):
                     if (
@@ -333,14 +341,17 @@ class ExchangeCandleData(models.Model):
         interval = pd.Timedelta(minutes=frequency)
         bounds = []
         for at in sorted({row.timestamp for row in rows} | set(native_overlaps)):
-            lower, upper = at - interval, at + interval
+            lower, upper = (
+                at - interval,
+                max(at + interval, native_closes.get(at, at + interval)),
+            )
             if bounds and lower <= bounds[-1][1]:
                 bounds[-1] = bounds[-1][0], max(upper, bounds[-1][1])
             else:
                 bounds.append((lower, upper))
         near = Q(timestamp__in=native_overlaps)
         for lower, upper in bounds:
-            near |= Q(timestamp__gt=lower, timestamp__lt=upper)
+            near |= Q(timestamp__gte=lower, timestamp__lte=upper)
         existing = (
             cls.objects.filter(near, symbol=symbol, frequency=frequency)
             .exclude(pk__in=replacing.values("pk"))
@@ -348,15 +359,7 @@ class ExchangeCandleData(models.Model):
         )
 
         def buckets(at, closing=None):
-            at = parse_datetime(at)
-            closing = parse_datetime(closing) if closing is not None else at + interval
-            return set(
-                pd.date_range(
-                    at.floor(interval),
-                    (closing - pd.Timedelta(nanoseconds=1)).floor(interval),
-                    freq=interval,
-                )
-            )
+            return set(get_overlapping_opens(at, closing or at + interval, frequency))
 
         native = {
             bucket
@@ -394,6 +397,8 @@ class ExchangeCandleData(models.Model):
         return rows, preserved, superseded, retained
 
     def coverage_end(self) -> datetime:
+        if closing := self.json_data.get("_native_close"):
+            return parse_datetime(closing)
         return self.timestamp + pd.Timedelta(f"{self.frequency}min")
 
     def to_row(

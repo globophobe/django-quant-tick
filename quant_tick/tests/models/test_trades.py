@@ -42,6 +42,35 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                 self.assertEqual(
                     TradeData.objects.has_timestamps(symbol, lower, upper), covered
                 )
+        TradeData.objects.create(
+            symbol=symbol, timestamp=day - pd.Timedelta("1d"), frequency=1440, ok=True
+        )
+        for offset in ("1ns", "1us"):
+            with self.subTest(offset=offset):
+                self.assertTrue(
+                    TradeData.objects.has_timestamps(
+                        symbol, day - pd.Timedelta("30s"), day + pd.Timedelta(offset)
+                    )
+                )
+                self.assertTrue(
+                    TradeData.objects.has_timestamps(
+                        symbol, day - pd.Timedelta(offset), day + pd.Timedelta("30s")
+                    )
+                )
+
+    def test_trade_retry_fetches_the_missing_leading_partial_minute(self):
+        day = pd.Timestamp("2026-01-05T00:00Z")
+        symbol = self.get_symbol()
+        TradeData.objects.create(symbol=symbol, timestamp=day, frequency=1440, ok=True)
+        for seconds in (0, 30):
+            with self.subTest(seconds=seconds):
+                lower = day - pd.Timedelta(seconds=60 - seconds)
+                upper = day + pd.Timedelta("30s")
+                self.assertFalse(TradeData.objects.has_timestamps(symbol, lower, upper))
+                self.assertEqual(
+                    list(TradeDataIterator(symbol).iter_all(lower, upper, retry=True)),
+                    [(day - pd.Timedelta("1min"), day)],
+                )
 
     def test_direct_iterator_recognizes_hourly_coverage_across_spring_dst(self):
         start = pd.Timestamp("2026-03-08T07:00Z")

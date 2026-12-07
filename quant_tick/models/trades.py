@@ -61,9 +61,11 @@ class TradeDataQuerySet(QuerySet):
     ) -> QuerySet:
         """Return rows whose coverage overlaps the requested range."""
         if not hasattr(timestamp_from, "resolve_expression"):
-            timestamp_from = parse_datetime(timestamp_from)
+            timestamp_from = parse_datetime(timestamp_from).floor("us").to_pydatetime()
         if not hasattr(timestamp_to, "resolve_expression"):
-            timestamp_to = parse_datetime(timestamp_to)
+            # PostgreSQL stores microseconds. Round query bounds outward so
+            # submicrosecond requests still select the boundary partitions.
+            timestamp_to = parse_datetime(timestamp_to).ceil("us").to_pydatetime()
         frequencies = frequency if isinstance(frequency, tuple) else (frequency,)
         query = Q()
         for item in frequencies:

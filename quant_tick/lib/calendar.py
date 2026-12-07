@@ -47,14 +47,36 @@ def has_timestamps(
 ) -> bool:
     timestamp_from = parse_datetime(timestamp_from)
     timestamp_to = parse_datetime(timestamp_to)
-    covered_until = timestamp_from
-    for timestamp in sorted(set(pd.to_datetime(existing, utc=True))):
-        if covered_until >= timestamp_to:
-            return True
-        if timestamp > covered_until:
-            return False
-        covered_until = max(covered_until, timestamp + pd.Timedelta(minutes=1))
-    return covered_until >= timestamp_to
+    if timestamp_from >= timestamp_to:
+        return True
+    timestamps = (
+        pd.DatetimeIndex(pd.to_datetime(existing, utc=True))
+        .as_unit("ns")
+        .unique()
+        .sort_values()
+    )
+    if timestamps.empty:
+        return False
+    start = timestamps.searchsorted(timestamp_from, side="right") - 1
+    if start < 0:
+        return False
+    timestamps = timestamps[start : timestamps.searchsorted(timestamp_to)]
+    minute = pd.Timedelta(minutes=1)
+    return bool(
+        len(timestamps)
+        and timestamps[-1] + minute >= timestamp_to
+        and (timestamps[1:] - timestamps[:-1] <= minute).all()
+    )
+
+
+def get_overlapping_opens(opening, closing, frequency):
+    """Yield aligned bucket opens overlapping an exclusive native interval."""
+    duration = frequency * 60_000_000_000
+    start = pd.Timestamp(opening).value // duration * duration
+    return (
+        pd.Timestamp(value, tz="UTC")
+        for value in range(start, pd.Timestamp(closing).value, duration)
+    )
 
 
 def timestamp_to_inclusive(
@@ -215,9 +237,10 @@ def get_existing(values: list) -> list[datetime]:
     for item in values:
         timestamp = item["timestamp"]
         frequency = item["frequency"]
-        result += [
-            timestamp + pd.Timedelta(f"{index}min") for index in range(frequency)
-        ]
+        if frequency == 1:
+            result.append(timestamp)
+        else:
+            result.extend(pd.date_range(timestamp, periods=frequency, freq="min"))
     return sorted(result)
 
 

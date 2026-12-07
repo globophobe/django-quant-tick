@@ -7,6 +7,7 @@ from pandas import DataFrame
 from quant_tick.lib import (
     candles_to_data_frame,
     get_current_time,
+    get_overlapping_opens,
     iter_missing,
     parse_datetime,
     parse_fixed_resolution_minutes,
@@ -94,6 +95,7 @@ def fill_quicknode_candles(
     if not available() or interval in ("3d", "1w", "1M"):
         return frame
     frequency = get_hyperliquid_frequency(interval)
+    duration = pd.Timedelta(minutes=frequency)
     start = parse_datetime(timestamp_from).ceil(f"{frequency}min")
     completed_until = min(
         parse_datetime(timestamp_to),
@@ -104,12 +106,11 @@ def fill_quicknode_candles(
     # An unfinished native bar cannot replace a completed fallback interval.
     if not frame.empty:
         closes = frame.attrs.get("native_closes", {})
-        frame = frame.loc[
-            [
-                closes.get(at, at + pd.Timedelta(minutes=frequency)) <= completed_until
-                for at in frame.index
-            ]
+        complete = [
+            closes.get(at, at + duration) <= completed_until for at in frame.index
         ]
+        if not all(complete):
+            frame = frame.loc[complete]
     frames = [frame] if not frame.empty else []
     sources = {at: "native" for at in frame.index}
     coverage_start = frame.attrs.get("coverage_start", timestamp_from)
@@ -120,11 +121,17 @@ def fill_quicknode_candles(
         [
             bucket
             for at in native
-            for bucket in native_candle_buckets(at, frequency, closes.get(at))
+            for bucket in get_overlapping_opens(
+                at, closes.get(at, at + duration), frequency
+            )
         ]
     )
     for fetch_from, fetch_to in iter_missing(
-        start, end, occupied, value=f"{frequency}min"
+        start,
+        end,
+        occupied,
+        value=duration,
+        timestamps=pd.date_range(start, end, freq=duration),
     ):
         first = history_start()
         if first is None:
@@ -151,7 +158,13 @@ def fill_quicknode_candles(
             frames.append(fallback)
             sources.update({at: "quicknode" for at in fallback.index})
     # Each provider is ordered; interleave their disjoint intervals chronologically.
-    result = pd.concat(frames).sort_index() if frames else frame
+    result = (
+        pd.concat(frames).sort_index()
+        if len(frames) > 1
+        else frames[0]
+        if frames
+        else frame
+    )
     result.attrs.update(frame.attrs)
     result.attrs["coverage_start"] = coverage_start
     result.attrs["coverage_end"] = completed_until
@@ -160,23 +173,13 @@ def fill_quicknode_candles(
 
 
 def _native_retention_start(interval_ms):
-    start = to_millis(get_current_time()) - interval_ms * CANDLE_MAX_RESULTS
+    # The current, unfinished candle occupies one of the venue's 5,000 slots.
+    start = to_millis(get_current_time()) - interval_ms * (CANDLE_MAX_RESULTS - 1)
     return start - start % interval_ms
 
 
 def hyperliquid_candle_end(timestamp):
     return min(parse_datetime(timestamp), parse_datetime(get_current_time()))
-
-
-def native_candle_buckets(opening, frequency, closing=None):
-    opening = parse_datetime(opening)
-    interval = pd.Timedelta(minutes=frequency)
-    closing = parse_datetime(closing) if closing is not None else opening + interval
-    return pd.date_range(
-        opening.floor(interval),
-        (closing - pd.Timedelta(nanoseconds=1)).floor(interval),
-        freq=interval,
-    )
 
 
 def _native_close(item, interval):
@@ -218,7 +221,9 @@ def native_hyperliquid_candles(
     start_ms = to_millis(timestamp_from)
     end_ms = to_millis(timestamp_to)
     if interval != "1M":
-        start_ms = max(start_ms, _native_retention_start(interval_ms))
+        # Request one boundary bar as overlap, but do not infer that its absence
+        # is authoritative: retention includes the currently open candle.
+        start_ms = max(start_ms, _native_retention_start(interval_ms) - interval_ms)
     cursor = start_ms
     chunk_ms = interval_ms * CANDLE_MAX_RESULTS
     rows = []

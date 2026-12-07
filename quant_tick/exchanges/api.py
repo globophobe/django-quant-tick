@@ -539,6 +539,7 @@ def exchange_candles(
                 "json_data___fetched_from",
                 "json_data___fetched_until",
                 "json_data___native_pending_until",
+                "json_data___native_close",
             )
         )
         # Plan coverage at the API's minute resolution, retaining native timestamps
@@ -551,12 +552,15 @@ def exchange_candles(
         latest_opening = timestamp_to - interval
         inspected = [
             (parse_datetime(lower), parse_datetime(upper) - interval)
-            for _, lower, upper, _ in existing
+            for _, lower, upper, _, _ in existing
             if lower and upper
         ]
         next_opening = None
         native_openings = {}
-        for timestamp, _, _, pending_native in sorted(existing):
+        for timestamp, _, _, pending_native, native_close in sorted(existing):
+            closing = (
+                parse_datetime(native_close) if native_close else timestamp + interval
+            )
             opening = (timestamp + timedelta(seconds=30)).replace(
                 second=0, microsecond=0
             )
@@ -581,7 +585,7 @@ def exchange_candles(
                         min(opening + interval, timestamp_to),
                     )
                 )
-            if timestamp > latest_opening:
+            if closing > timestamp_to:
                 if next_opening is None:
                     next_opening = opening
                 continue
@@ -589,7 +593,9 @@ def exchange_candles(
                 gaps.append((timestamp, parse_datetime(pending_native)))
                 context_from = min(context_from, timestamp)
             last_opening = opening
-            covered_until = max(covered_until, opening + interval)
+            covered_until = max(
+                covered_until, closing if native_close else opening + interval
+            )
         inspected_until = max(timestamp_from, last_opening or timestamp_from)
         tail_inspected = last_opening is not None and last_opening >= latest_opening
         for lower, upper in sorted(inspected):
@@ -616,6 +622,13 @@ def exchange_candles(
             # The last stored interval can overlap a differently phased completed
             # candle. Its close is not proof that this last possible open was read.
             gaps.append((min(covered_until, latest_opening), timestamp_to))
+        if (
+            symbol.exchange == Exchange.HYPERLIQUID
+            and not existing
+            and timestamp_from > latest_opening
+        ):
+            # Native T may complete a bar before its nominal interval ends.
+            gaps.append((timestamp_from, timestamp_to))
         windows = []
         for ts_from, ts_to in sorted(gaps):
             ts_from = max(context_from, ts_from - interval)
