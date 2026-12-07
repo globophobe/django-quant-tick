@@ -9,7 +9,7 @@ from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import F, Max, OuterRef, Q, Subquery, Sum
+from django.db.models import Count, F, Max, OuterRef, Q, Subquery, Sum
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
@@ -341,6 +341,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             finally:
                 self.__dict__.pop("_source_ids", None)
                 self.__dict__.pop("_warmup_history", None)
+                self.__dict__.pop("_moving_average_values", None)
                 self.__dict__.pop("_history_anchor", None)
                 self.__dict__.pop("_window_anchor", None)
         if resume_to is not None and self.rebuild_from is None:
@@ -433,7 +434,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 return False
             key = lower, upper, sample_type
             if key not in activity:
-                activity[key] = TradeData.objects.filter(
+                totals = TradeData.objects.filter(
                     symbol=symbol, timestamp__gte=lower, timestamp__lt=upper
                 ).aggregate(
                     total=Sum(
@@ -443,8 +444,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
                             ),
                             BigDecimalField("total"),
                         )
-                    )
-                )["total"] or Decimal(0)
+                    ),
+                    unverified=Count("pk", filter=Q(ok=False) | Q(ok__isnull=True)),
+                )
+                activity[key] = (
+                    Decimal(0)
+                    if totals["unverified"]
+                    else totals["total"] or Decimal(0)
+                )
             return activity[key] > 0
 
         for pk, date_from, config, history_from, first_timestamp in candidates:
@@ -607,6 +614,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             history_from = min(history_from, timestamp_from)
         source_ids = self._source_ids = {}
         self._warmup_history = {}
+        self._moving_average_values = {}
         self._history_anchor = self.get_history_anchor()
         # Include warmup examined while selecting a repair start, even if that
         # day is skipped. A concurrent backfill can make it eligible.
@@ -835,7 +843,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
     ) -> Generator[tuple[datetime, datetime, TradeData], None, None]:
         """Yield eligible slices until a gap exceeds max_gap.
 
-        A retry preserves existing output when affected warmup is unavailable.
+        Repairs require verified source partitions before replacing saved output.
+        A retry also preserves output when affected warmup is unavailable.
         An unrelated skipped day or a verified quiet callback warmup may produce
         no candles; report that inspected slice to the caller's completion check.
         """
@@ -850,7 +859,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     (1, 60, 1440),
                 )
                 .order_by("timestamp")
-                .only("timestamp", "frequency", *list(FileData))
+                .only("timestamp", "frequency", "ok", *list(FileData))
             )
             expected_from = timestamp_from
             for obj in queryset.iterator(chunk_size=100):
@@ -888,6 +897,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 td_from = max(obj_from, expected_from)
                 td_to = min(obj_to, ts_to, max_ts_to)
                 if td_from < td_to:
+                    if (
+                        require_all
+                        and self.rebuild_from is not None
+                        and obj.ok is not True
+                    ):
+                        raise ValueError(
+                            "Candle repair cannot aggregate an unverified trade partition"
+                        )
                     if self.can_aggregate(td_from, td_to, max_gap=max_gap):
                         yield td_from, td_to, obj
                     else:

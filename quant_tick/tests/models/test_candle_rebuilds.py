@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 from django.core.management import call_command
 from django.db import connection, transaction
+from django.db.models.query import ValuesIterable
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
@@ -1551,15 +1552,18 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 fresh.candles(DAY + day, at + day, retry=True, max_gap=gap)
                 self.assertEqual(self.state(candle), self.state(fresh))
 
-    def test_unverified_warmup_preserves_saved_candles_and_repair(self):
+    def test_unverified_sources_preserve_saved_candles_and_repair(self):
         day = 24 * HOUR
-        for days, count, verified in (
-            (1, 0, False),
-            (1, 2, False),
-            (7, 2, False),
-            (7, 2, None),
+        for days, offset, count, verified in (
+            (1, 0, 0, False),
+            (1, 0, 2, False),
+            (7, 0, 2, False),
+            (7, 0, 2, None),
+            (7, 7, 0, False),
+            (7, 7, 2, False),
+            (7, 7, 2, None),
         ):
-            with self.subTest(days=days, count=count, verified=verified):
+            with self.subTest(days=days, offset=offset, count=count, verified=verified):
                 symbol, candle = self.model(
                     AdaptiveCandle,
                     sample_type="notional",
@@ -1571,38 +1575,40 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                     at = DAY + i * day
                     write(symbol, at, day, ticks([100 + i] * 8, start=at))
                 start, end = DAY + days * day, DAY + (days + 2) * day
+                if offset == days:
+                    end -= day
                 candle.candles(start, end, max_gap=MAX_CALLBACK_CANDLE_GAP)
                 saved = self.state(candle)
                 caches = list(CandleCache.objects.filter(candle=candle).values())
+                at = DAY + offset * day
                 reference = pd.DataFrame(
                     {"notional": 0, "volume": 0, "trades": 0},
-                    index=pd.date_range(
-                        DAY, periods=1440, freq="min", name="timestamp"
-                    ),
+                    index=pd.date_range(at, periods=1440, freq="min", name="timestamp"),
                 )
                 if verified is False:
-                    reference.loc[DAY] = [8, 800, 8]
+                    reference.loc[at] = [8, 800, 8]
                 else:
                     reference = reference.iloc[:0]
-                (warmup,) = TradeData.write(
+                (source,) = TradeData.write(
                     symbol,
-                    DAY,
-                    DAY + day,
+                    at,
+                    at + day,
                     reference,
-                    raw_trades=ticks([100] * 8).iloc[:count],
+                    raw_trades=ticks([100] * 8, start=at).iloc[:count],
                 )
-                self.assertIs(warmup.ok, verified)
-                with self.assertRaisesRegex(ValueError, "unavailable warmup"):
+                self.assertIs(source.ok, verified)
+                error = "unavailable warmup|unverified trade partition"
+                with self.assertRaisesRegex(ValueError, error):
                     candle.candles(start, end, max_gap=MAX_CALLBACK_CANDLE_GAP)
-                with self.assertRaisesRegex(ValueError, "unavailable warmup"):
+                with self.assertRaisesRegex(ValueError, error):
                     collect_derived(candle, start, end)
                 candle.refresh_from_db()
-                self.assertEqual(candle.rebuild_from, DAY)
+                self.assertEqual(candle.rebuild_from, at)
                 self.assertEqual(self.state(candle), saved)
                 self.assertEqual(
                     list(CandleCache.objects.filter(candle=candle).values()), caches
                 )
-                write(symbol, DAY, day, ticks([100] * 4))
+                write(symbol, at, day, ticks([100] * 4, start=at))
                 collect_derived(candle, start, end)
                 candle.refresh_from_db()
                 self.assertIsNone(candle.rebuild_from)
@@ -1692,8 +1698,14 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
 
     def test_older_insert_cannot_enable_an_unusable_adaptive_warmup(self):
         day = 24 * HOUR
-        for first_hour, quiet in ((0, False), (12, False), (24, False), (1, True)):
-            with self.subTest(first_hour=first_hour, quiet=quiet):
+        for first_hour, quiet, failed in (
+            (0, False, False),
+            (12, False, False),
+            (24, False, False),
+            (1, True, False),
+            (1, False, True),
+        ):
+            with self.subTest(first_hour=first_hour, quiet=quiet, failed=failed):
                 symbol = self.get_symbol(api_symbol=f"warmup-{first_hour}-{quiet}")
                 candle = AdaptiveCandle.objects.create(
                     symbol=symbol,
@@ -1714,7 +1726,17 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                         frame = ticks([100], start=at)
                         if quiet and hour < 24:
                             frame = frame.iloc[:0]
-                        write(symbol, at, HOUR, frame)
+                        if failed and hour == 3:
+                            reference = pd.DataFrame(
+                                {"notional": [8], "volume": [800], "trades": [8]},
+                                index=pd.DatetimeIndex([at], name="timestamp"),
+                            )
+                            (part,) = TradeData.write(
+                                symbol, at, at + HOUR, reference, raw_trades=frame
+                            )
+                            self.assertIs(part.ok, False)
+                        else:
+                            write(symbol, at, HOUR, frame)
                 for at in (DAY + day, DAY + 2 * day):
                     write(symbol, at, day, ticks([100] * 24, start=at))
                 self.callback(symbol, DAY + 2 * day)
@@ -1731,6 +1753,42 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 self.assertEqual(
                     last.timestamp + last.frequency * MINUTE, DAY + 3 * day
                 )
+
+    def test_daily_adaptive_average_is_loaded_once_for_minute_partitions(self):
+        symbol, candle = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=7,
+            target_candles_per_day=24,
+        )
+        target = DAY + 7 * 24 * HOUR
+        for i in range(168):
+            at = DAY + i * HOUR
+            write(symbol, at, HOUR, ticks([100], start=at))
+        for i in range(30):
+            at = target + i * MINUTE
+            write(symbol, at, MINUTE, ticks([101], start=at))
+        loaded = []
+        read = ValuesIterable.__iter__
+
+        def count(iterator):
+            queryset = iterator.queryset
+            if queryset.model is TradeData and tuple(queryset.query.values_select) == (
+                "pk",
+                "timestamp",
+                "frequency",
+                "json_data",
+            ):
+                rows = list(read(iterator))
+                loaded.append(len(rows))
+                yield from rows
+            else:
+                yield from read(iterator)
+
+        with patch.object(ValuesIterable, "__iter__", count):
+            collect_derived(candle, target, target + 30 * MINUTE)
+        self.assertEqual(loaded, [168])
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 30)
 
     def test_replacing_pre_warmup_history_does_not_rebuild_adaptive_candles(self):
         day = 24 * HOUR
@@ -1930,7 +1988,14 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
             [DAY, DAY + 5 * MINUTE, DAY + 10 * MINUTE],
         )
         at = DAY + 5 * MINUTE
-        write(sym, at, MINUTE, ticks([0], start=at).iloc[:0])
+        (quiet,) = TradeData.write(
+            sym,
+            at,
+            at + MINUTE,
+            pd.DataFrame([{"timestamp": at, "notional": 0, "volume": 0, "trades": 0}]),
+            raw_trades=ticks([0], start=at).iloc[:0],
+        )
+        self.assertIs(quiet.ok, True)
         collect_derived(candle, DAY, DAY + 15 * MINUTE, retry=True)
         self.assertEqual(list(candle.get_candle_data()), result)
 

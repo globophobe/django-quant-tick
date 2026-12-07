@@ -23,8 +23,8 @@ class AdaptiveCandle(ConstantCandle):
     Historical trade repairs rewind the series so the daily targets are computed
     again from repaired inputs. Ordinary resumes reuse the saved current target.
     Commands and callbacks require a positive threshold. Repairs require verified
-    warmup partitions before replacing saved output. Verified quiet warmups retain
-    a checkpoint so a later source repair can make the day eligible.
+    warmup and target partitions before replacing saved output. Verified quiet
+    warmups retain a checkpoint so a later source repair can make the day eligible.
     """
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
@@ -105,7 +105,15 @@ class AdaptiveCandle(ConstantCandle):
         )
 
     def get_moving_average_value(self, timestamp: datetime) -> Decimal:
-        """Get the current adaptive threshold."""
+        """Reuse a day's average within this run, rechecking its sources at each write."""
+        cached = getattr(self, "_moving_average_values", None)
+        day = get_min_time(timestamp, "1d")
+        source_ids = getattr(self, "_source_ids", None)
+        if cached is not None and day in cached:
+            value, sources = cached[day]
+            if source_ids is not None:
+                source_ids.update(sources)
+            return value
         days = self.json_data["moving_average_number_of_days"]
         trade_data = (
             self.get_trade_data_for_moving_average(timestamp)
@@ -114,15 +122,18 @@ class AdaptiveCandle(ConstantCandle):
         )
         sample_type = self.json_data["sample_type"]
         total = Decimal(0)
-        source_ids = getattr(self, "_source_ids", None)
+        sources = {}
         for row in trade_data:
-            if source_ids is not None:
-                source_ids[row["pk"]] = row["timestamp"] + timedelta(
-                    minutes=row["frequency"]
-                )
+            sources[row["pk"]] = row["timestamp"] + timedelta(minutes=row["frequency"])
             if row["json_data"] is not None:
                 total += row["json_data"]["candle"][sample_type]
-        return total / days / self.json_data["target_candles_per_day"]
+        value = total / days / self.json_data["target_candles_per_day"]
+        if cached is not None:
+            cached.clear()
+            cached[day] = value, sources
+        if source_ids is not None:
+            source_ids.update(sources)
+        return value
 
     def has_moving_average_history(
         self, timestamp: datetime, *, max_gap: timedelta = timedelta(0)
