@@ -86,9 +86,15 @@ class AdaptiveCandle(ConstantCandle):
         if max_gap > timedelta(0):
             window_end = get_min_time(timestamp, "1d")
             window_start = window_end - timedelta(days=days)
-            if not TradeData.objects.filter(
+            available = TradeData.objects.filter(
                 symbol=self.symbol, timestamp__lte=window_start
-            ).exists():
+            ).exists()
+            # The existence check can depend on a partition older than the average.
+            # Retain it only until the prepared write has rechecked its inputs.
+            checks = getattr(self, "_warmup_history", None)
+            if checks is not None:
+                checks.setdefault(window_start, available)
+            if not available:
                 return False
             covered_until = window_start
             for row_from, frequency in trade_data.order_by("timestamp").values_list(

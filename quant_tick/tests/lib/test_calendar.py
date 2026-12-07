@@ -15,6 +15,8 @@ from quant_tick.lib import (
     iter_window,
     parse_datetime,
     parse_period_from_to,
+    to_pydatetime,
+    to_utc_datetime,
 )
 
 
@@ -34,6 +36,18 @@ class ParseDatetimeTest(SimpleTestCase):
 
 
 class GetMinTimeTest(SimpleTestCase):
+    def test_offset_inputs_use_utc_calendar_boundaries(self):
+        expected = pd.Timestamp("2026-01-05T00:01:00.123456Z")
+        for zone in ("UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"):
+            with self.subTest(zone=zone):
+                value = expected.tz_convert(zone)
+                self.assertEqual(to_pydatetime(value), expected.to_pydatetime())
+                self.assertEqual(to_utc_datetime(value), expected.to_pydatetime())
+                for interval in ("1min", "1h", "1d"):
+                    self.assertEqual(
+                        get_min_time(value, interval), expected.floor(interval)
+                    )
+
     def test_get_min_time_1d(self):
         now = get_current_time()
         min_time = get_min_time(now, value="1d")

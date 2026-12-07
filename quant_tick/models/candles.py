@@ -190,8 +190,20 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def get_collection_range(self, timestamp_from, timestamp_to, retry):
         return timestamp_from, timestamp_to
 
+    @staticmethod
+    def _legacy_history_from(config, date_from, symbol_date_from, first_timestamp):
+        """Old adaptive caches may start after days skipped for missing warmup."""
+        dates = [
+            parse_datetime(value)
+            for value in (date_from, symbol_date_from)
+            if value is not None
+        ]
+        if config.get("moving_average_number_of_days") and dates:
+            return max(dates)
+        return first_timestamp
+
     def get_history_from(self, timestamp_from, retry):
-        """Retain history bounds; deployed older caches start at their first row."""
+        """Retain requested bounds, including configured adaptive days skipped before upgrade."""
         first = (
             CandleCache.objects.filter(candle=self)
             .order_by("timestamp")
@@ -200,7 +212,16 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if first is not None:
             saved = first["json_data__history_from"]
-            saved = first["timestamp"] if saved is None else parse_datetime(saved)
+            saved = (
+                self._legacy_history_from(
+                    self.json_data,
+                    self.date_from,
+                    self.symbol.date_from,
+                    first["timestamp"],
+                )
+                if saved is None
+                else parse_datetime(saved)
+            )
             timestamp_from = min(timestamp_from, saved) if retry else saved
         return max(
             [timestamp_from]
@@ -238,10 +259,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
         consumes earlier trades, separately from candle labels and the first
         available partition. Adaptive warmup precedes it.
         Content-preserving trade compaction does not invalidate running totals.
-        Reads stay outside the symbol lock; source IDs and the pending repair
-        marker are rechecked under it before committing each prepared write.
+        Reads stay outside the symbol lock; source IDs, warmup eligibility and the
+        pending repair marker are rechecked under it before each prepared write.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
+        timestamp_from = parse_datetime(timestamp_from)
+        timestamp_to = parse_datetime(timestamp_to)
         with TradeData.storage_transaction(self.symbol, assert_lease_owned):
             state = Candle.objects.non_polymorphic().select_for_update().get(pk=self.pk)
             self.rebuild_from = state.rebuild_from
@@ -301,6 +324,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 )
             finally:
                 self.__dict__.pop("_source_ids", None)
+                self.__dict__.pop("_warmup_history", None)
                 self.__dict__.pop("_window_anchor", None)
         if resume_to is not None and self.rebuild_from is None:
             self.candles(
@@ -312,7 +336,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
     @classmethod
     def invalidate_from(cls, symbol, timestamp, timestamp_to):
-        """Persist repairs with the trade write, under its symbol lock.
+        """Persist repairs before the trade write, under its symbol lock.
 
         New append-only data has no preceding checkpoint to invalidate. Every
         historical insert/replacement is conservatively treated as changed,
@@ -350,9 +374,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
         )
         ids = []
+        warmup_history = {}
         for pk, date_from, config, history_from, first_timestamp in candidates:
             if history_from is None:
-                history_from = first_timestamp
+                history_from = cls._legacy_history_from(
+                    config, date_from, symbol.date_from, first_timestamp
+                )
             bounds = [
                 parse_datetime(value)
                 for value in (date_from, symbol.date_from, history_from)
@@ -363,13 +390,15 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 days = config.get("moving_average_number_of_days", 0)
                 if days:
                     start = get_min_time(start, "1d") - timedelta(days=days)
-                if timestamp_to <= start and (
-                    not days
-                    or TradeData.objects.filter(symbol=symbol, timestamp__lte=start)
-                    .exclude(timestamp__gte=timestamp, timestamp__lt=timestamp_to)
-                    .exists()
-                ):
-                    continue
+                if timestamp_to <= start:
+                    if not days:
+                        continue
+                    if start not in warmup_history:
+                        warmup_history[start] = TradeData.objects.filter(
+                            symbol=symbol, timestamp__lte=start
+                        ).exists()
+                    if warmup_history[start]:
+                        continue
             ids.append(pk)
         cls.objects.non_polymorphic().filter(pk__in=ids).update(rebuild_from=timestamp)
 
@@ -403,6 +432,18 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
 
     def _source_changed(self, source_ids, source_from, source_to, watermark):
+        if self._warmup_history:
+            first = (
+                TradeData.objects.filter(symbol=self.symbol)
+                .order_by("timestamp")
+                .values_list("timestamp", flat=True)
+                .first()
+            )
+            if any(
+                (first is not None and first <= start) != available
+                for start, available in self._warmup_history.items()
+            ):
+                return True
         ids = list(source_ids)
         for start in range(0, len(ids), 1000):
             chunk = ids[start : start + 1000]
@@ -480,7 +521,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if repair_only:
             timestamp_to = repair_until
+        if retry:
+            history_from = min(history_from, timestamp_from)
         source_ids = self._source_ids = {}
+        self._warmup_history = {}
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,
             timestamp_to,
@@ -490,7 +534,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if min_ts_from >= max_ts_to:
             return
-        history_from = min(history_from, min_ts_from)
+        history_from = max(
+            [min(history_from, min_ts_from)]
+            + [
+                parse_datetime(value)
+                for value in (self.date_from, self.symbol.date_from)
+                if value is not None
+            ]
+        )
         source_from = min(
             timestamp_from,
             self.get_source_timestamp_from(min_ts_from, cache_data),
@@ -540,6 +591,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     revision = self._cache_revision()
                     source_from = ts_to
                     source_ids.clear()
+                    self._warmup_history.clear()
             ts = ts_to.replace(tzinfo=None)
             logger.info(f"Candle {self}: {ts}")
             processed_until = ts_to

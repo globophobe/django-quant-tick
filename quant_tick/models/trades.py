@@ -372,6 +372,11 @@ class TradeData(AbstractDataStorage):
         obj = TradeData(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
+                # Warmup eligibility depends on history before this replacement.
+                # The repair request rolls back with any failed trade write.
+                apps.get_model("quant_tick", "Candle").invalidate_from(
+                    symbol, timestamp_from, timestamp_to
+                )
                 cls.objects.cleanup(
                     symbol,
                     timestamp_from,
@@ -384,9 +389,6 @@ class TradeData(AbstractDataStorage):
                     raw_trades=raw_trades,
                     aggregated_trades=aggregated_trades,
                     filtered_trades=filtered_trades,
-                )
-                apps.get_model("quant_tick", "Candle").invalidate_from(
-                    symbol, timestamp_from, timestamp_to
                 )
                 return saved
         except Exception:

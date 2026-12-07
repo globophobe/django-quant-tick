@@ -14,17 +14,12 @@ def parse_datetime(value: str, unit: str = "ns") -> datetime:
 
 
 def to_pydatetime(timestamp: Timestamp) -> datetime:
-    return timestamp.replace(nanosecond=0).to_pydatetime().replace(tzinfo=UTC)
+    return parse_datetime(timestamp).replace(nanosecond=0).to_pydatetime()
 
 
 def to_utc_datetime(value: object) -> datetime:
     """Normalize pandas/native timestamp values to UTC datetime."""
-    timestamp = pd.Timestamp(value)
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.tz_localize(UTC)
-    else:
-        timestamp = timestamp.tz_convert(UTC)
-    return to_pydatetime(timestamp)
+    return to_pydatetime(pd.Timestamp(value))
 
 
 def get_current_time(tzinfo: datetime_tzinfo = UTC) -> datetime:
@@ -35,7 +30,7 @@ def get_min_time(timestamp: datetime, value: str) -> datetime:
     """Floor a timestamp to the requested interval."""
     match = re.match(r"\d+(\w+)", value)
     step = match.group(1)
-    ts = pd.to_datetime(timestamp).floor(f"1{step}")
+    ts = parse_datetime(timestamp).floor(f"1{step}")
     return to_pydatetime(ts)
 
 
