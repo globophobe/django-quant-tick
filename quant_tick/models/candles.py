@@ -263,6 +263,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         history before attempting a later append. Failed or interrupted rebuilds
         retain both the request and the saved candle data. Callbacks may skip
         short missing partitions; later inserts mark those periods for rebuilding.
+        A stricter command must retain a repair if it cannot rebuild a day that
+        the callback can process. Legacy repairs select that same connected
+        prefix, while explicit retries also retain their requested earlier bound.
         New checkpoints retain the requested history start, widened when a retry
         consumes earlier trades, separately from candle labels and the first
         available partition. Adaptive warmup precedes it. Legacy adaptive caches
@@ -274,6 +277,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         parse_volume_brackets(self.json_data.get("volume_brackets"))
         timestamp_from = parse_datetime(timestamp_from)
         timestamp_to = parse_datetime(timestamp_to)
+        requested_from = timestamp_from
         with TradeData.storage_transaction(self.symbol, assert_lease_owned):
             state = Candle.objects.non_polymorphic().select_for_update().get(pk=self.pk)
             self.rebuild_from = state.rebuild_from
@@ -332,6 +336,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     repair_until=repair_until,
                     repair_only=repair_only,
                     history_from=history_from,
+                    requested_from=requested_from,
                 )
             finally:
                 self.__dict__.pop("_source_ids", None)
@@ -591,6 +596,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         repair_until,
         repair_only,
         history_from,
+        requested_from,
     ):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
@@ -605,8 +611,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         # Include warmup examined while selecting a repair start, even if that
         # day is skipped. A concurrent backfill can make it eligible.
         source_from = self.get_source_timestamp_from(timestamp_from, {})
-        if repair_only and history_from is None:
-            timestamp_from = self.get_repair_start(timestamp_from, max_gap=max_gap)
+        if repair_until is not None and history_from is None:
+            start = self.get_repair_start(
+                timestamp_from, max_gap=max(max_gap, MAX_CALLBACK_CANDLE_GAP)
+            )
+            timestamp_from = start if repair_only else min(requested_from, start)
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,
             timestamp_to,
@@ -862,6 +871,13 @@ class Candle(AbstractCodeName, PolymorphicModel):
                             candle=self, timestamp__gte=td_from, timestamp__lt=td_to
                         ).exists()
                         or self.get_overlapping_cache_ids(td_from, td_to)
+                        or (
+                            self.rebuild_from is not None
+                            and max_gap < MAX_CALLBACK_CANDLE_GAP
+                            and self.can_aggregate(
+                                td_from, td_to, max_gap=MAX_CALLBACK_CANDLE_GAP
+                            )
+                        )
                     ):
                         raise ValueError(
                             "Candle retry cannot aggregate a partition with unavailable warmup"

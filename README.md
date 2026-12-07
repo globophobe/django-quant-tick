@@ -39,6 +39,8 @@ initially missing. Repairs preserve the candle schedule, and trades before that
 start only invalidate adaptive candles when they affect a required warmup or
 establish the history needed to make a skipped day eligible. Explicit retries keep
 their requested start; a gap preventing the full repair leaves the request pending.
+A strict command also leaves the repair pending when the callback's gap allowance
+would make an affected adaptive day eligible but the command cannot rebuild it.
 Use the trade collector for repairs so this handoff is recorded; editing stored
 files or database rows directly does not request a rebuild.
 

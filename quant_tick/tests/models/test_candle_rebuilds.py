@@ -1244,6 +1244,12 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 write(symbol, at, HOUR, ticks([100], start=at))
                 candle.refresh_from_db()
                 self.assertEqual(candle.rebuild_from, at)
+                before = self.state(candle)
+                with self.assertRaisesRegex(ValueError, "Candle retry"):
+                    collect_derived(candle, eligible + day, eligible + 2 * day)
+                candle.refresh_from_db()
+                self.assertEqual(candle.rebuild_from, at)
+                self.assertEqual(self.state(candle), before)
                 self.callback(symbol, eligible + 2 * day)
                 fresh = AdaptiveCandle.objects.create(
                     symbol=symbol, date_from=DAY.date(), json_data=candle.json_data
@@ -1434,6 +1440,49 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         self.assertEqual(
             [row[0] for row in self.state(candle)], [start + i * day for i in range(5)]
         )
+
+    def test_recent_legacy_retry_uses_the_repairable_prefix(self):
+        day = 24 * HOUR
+        symbol, candle = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=24,
+            cache_reset=1440,
+        )
+        candle.date_from = (DAY - 8 * day).date()
+        candle.save(update_fields=["date_from"])
+        for hour in range(1, 24):
+            at = DAY + hour * HOUR
+            write(symbol, at, HOUR, ticks([100], start=at))
+        for i in (1, 2):
+            at = DAY + i * day
+            write(symbol, at, day, ticks([100 + i], start=at))
+        candle.candles(DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP)
+        self.assertEqual(len(self.state(candle)), 1)
+        cache = CandleCache.objects.get(candle=candle)
+        # State saved by the deployed d65fd8c for these inputs.
+        cache.json_data = {
+            "date": (DAY + 2 * day).date(),
+            "target_value": Decimal(1) / 24,
+            "sample_value": 0,
+        }
+        cache.save(update_fields=["json_data"])
+        old = DAY - 40 * day
+        write(symbol, old, HOUR, ticks([75], start=old))
+        candle.candles(
+            DAY + 2 * day, DAY + 3 * day, retry=True, max_gap=MAX_CALLBACK_CANDLE_GAP
+        )
+        candle.refresh_from_db()
+        fresh = AdaptiveCandle.objects.create(
+            symbol=symbol,
+            date_from=candle.date_from,
+            json_data=candle.json_data,
+        )
+        fresh.candles(DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP)
+        self.assertIsNone(candle.rebuild_from)
+        self.assertEqual(self.state(candle), self.state(fresh))
+        self.assertEqual(len(self.state(candle)), 2)
 
     def test_irrelevant_legacy_write_does_not_scan_partition_history(self):
         day = 24 * HOUR
