@@ -418,6 +418,87 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+    def test_repair_rechecks_warmup_for_a_skipped_initial_day(self):
+        day = 24 * HOUR
+        for route in ("command", "callback"):
+            with self.subTest(route=route):
+                symbol = self.get_symbol(api_symbol=route)
+                candle = AdaptiveCandle.objects.create(
+                    symbol=symbol,
+                    date_from=DAY.date(),
+                    json_data={
+                        "source_data": FileData.RAW,
+                        "sample_type": "notional",
+                        "moving_average_number_of_days": 1,
+                        "target_candles_per_day": 1,
+                    },
+                )
+                missing = [DAY - day + h * HOUR for h in (12, 13)]
+                for h in range(72):
+                    at = DAY - day + h * HOUR
+                    if at not in missing:
+                        write(symbol, at, HOUR, ticks([100], start=at))
+                collect_derived(candle, DAY, DAY + 2 * day)
+                saved = list(CandleData.objects.filter(candle=candle).values())
+                self.assertEqual(len(saved), 1)
+                write(symbol, DAY - day, HOUR, ticks([101], start=DAY - day))
+                original = AdaptiveCandle.get_cache_data
+                inserted = False
+
+                def complete_warmup(
+                    instance,
+                    timestamp,
+                    data,
+                    missing=missing,
+                    symbol=symbol,
+                    original=original,
+                ):
+                    nonlocal inserted
+                    if not inserted:
+                        self.assertFalse(connection.in_atomic_block)
+                        self.assertEqual(timestamp, DAY + day)
+                        for at in missing:
+                            write(symbol, at, HOUR, ticks([100], start=at))
+                        inserted = True
+                    return original(instance, timestamp, data)
+
+                with (
+                    patch.object(AdaptiveCandle, "get_cache_data", complete_warmup),
+                    self.assertRaisesRegex(RuntimeError, "Trade source changed"),
+                ):
+                    if route == "command":
+                        collect_derived(candle, DAY, DAY + 2 * day)
+                    else:
+                        with patch(
+                            "quant_tick.services.aggregate_candles.get_current_time",
+                            return_value=DAY + 2 * day,
+                        ):
+                            aggregate_candle_data(
+                                [
+                                    {
+                                        "exchange": symbol.exchange,
+                                        "api_symbol": symbol.api_symbol,
+                                    }
+                                ]
+                            )
+                self.assertTrue(inserted)
+                candle.refresh_from_db()
+                self.assertEqual(candle.rebuild_from, DAY - day)
+                self.assertEqual(
+                    list(CandleData.objects.filter(candle=candle).values()), saved
+                )
+                collect_derived(candle, DAY, DAY + 2 * day)
+                candle.refresh_from_db()
+                self.assertIsNone(candle.rebuild_from)
+                self.assertEqual(
+                    list(
+                        CandleData.objects.filter(candle=candle).values_list(
+                            "timestamp", flat=True
+                        )
+                    ),
+                    [DAY, DAY + day],
+                )
+
     def test_retry_rechecks_returning_source_after_clamped_end(self):
         symbol = self.get_symbol(save_raw=True)
         candle = ConstantCandle.objects.create(
@@ -809,23 +890,39 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 self.assertEqual(self.state(candle), [(DAY, 5, 999, 999, 104)])
 
     def test_daily_compaction_preserves_an_extended_history_start(self):
-        symbol, candle = self.model(TimeBasedCandle, window="1h")
-        end = DAY + 24 * HOUR
-        for i in range(24):
-            at = DAY + i * HOUR
-            write(symbol, at, HOUR, ticks([100 + i], start=at))
-        collect_derived(candle, DAY + HOUR, end)
-        collect_derived(candle, DAY, DAY + HOUR, retry=True)
-        storage.convert_candle_cache_to_daily(candle)
-        self.assertEqual(CandleCache.objects.get(candle=candle).frequency, 1440)
-        write(symbol, DAY, HOUR, ticks([999]))
-        self.callback(symbol, end)
-        fresh = TimeBasedCandle.objects.create(
-            symbol=symbol, json_data=candle.json_data
-        )
-        collect_derived(fresh, DAY, end)
-        self.assertEqual(self.state(candle), self.state(fresh))
-        self.assertEqual(self.state(candle)[0][4], 999)
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                symbol = self.get_symbol(api_symbol=f"compaction-{legacy}")
+                candle = TimeBasedCandle.objects.create(
+                    symbol=symbol,
+                    json_data={"source_data": FileData.RAW, "window": "1h"},
+                )
+                end = DAY + 25 * HOUR
+                for i in range(25):
+                    at = DAY + i * HOUR
+                    write(symbol, at, HOUR, ticks([100 + i], start=at))
+                collect_derived(candle, DAY + HOUR, end)
+                if legacy:
+                    for row in CandleCache.objects.filter(candle=candle):
+                        row.json_data.pop("history_from", None)
+                        row.save(update_fields=["json_data"])
+                collect_derived(candle, DAY - HOUR, DAY + HOUR, retry=True)
+                storage.convert_candle_cache_to_daily(candle)
+                self.assertEqual(
+                    CandleCache.objects.get(candle=candle, timestamp=DAY).frequency,
+                    1440,
+                )
+                write(symbol, DAY - HOUR, HOUR, ticks([999], start=DAY - HOUR))
+                candle.refresh_from_db()
+                self.assertEqual(candle.rebuild_from, DAY - HOUR)
+                self.callback(symbol, end)
+                fresh = TimeBasedCandle.objects.create(
+                    symbol=symbol, json_data=candle.json_data
+                )
+                collect_derived(fresh, DAY - HOUR, end)
+                self.assertEqual(self.state(candle), self.state(fresh))
+                self.assertEqual(len(self.state(candle)), 26)
+                self.assertEqual(self.state(candle)[0][4], 999)
 
     def test_non_utc_api_command_and_callback_preserve_collection_and_repair(self):
         for kind, config in (
@@ -1150,15 +1247,21 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
 
     def test_deployed_adaptive_cache_preserves_skipped_days_through_compaction(self):
         day = 24 * HOUR
-        for configured, compact in (
-            (True, None),
-            (True, "before"),
-            (True, "after"),
-            (False, None),
-            (False, "after"),
+        for configured, compact, retry in (
+            (True, None, None),
+            (True, "before", None),
+            (True, "after", None),
+            (False, None, None),
+            (False, "after", None),
+            (True, None, "before"),
+            (True, None, "after"),
+            (False, "before", "before"),
+            (False, "after", "after"),
         ):
-            with self.subTest(configured=configured, compact=compact):
-                symbol = self.get_symbol(api_symbol=f"legacy-{configured}-{compact}")
+            with self.subTest(configured=configured, compact=compact, retry=retry):
+                symbol = self.get_symbol(
+                    api_symbol=f"legacy-{configured}-{compact}-{retry}"
+                )
                 candle = AdaptiveCandle.objects.create(
                     symbol=symbol,
                     date_from=DAY.date() if configured else None,
@@ -1186,11 +1289,15 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                     row.save(update_fields=["json_data"])
                 if compact == "before":
                     storage.convert_candle_cache_to_daily(candle)
+                if retry == "before":
+                    collect_derived(candle, DAY + day, DAY + 2 * day, retry=True)
                 write(symbol, missing, HOUR, ticks([100], start=missing))
                 candle.refresh_from_db()
                 self.assertEqual(candle.rebuild_from, missing)
                 if compact == "after":
                     storage.convert_candle_cache_to_daily(candle)
+                if retry == "after":
+                    collect_derived(candle, DAY + day, DAY + 2 * day, retry=True)
                 self.callback(symbol, DAY + 2 * day)
                 candle.refresh_from_db()
                 self.assertIsNone(candle.rebuild_from)
@@ -1212,6 +1319,7 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
             },
         )
         old = DAY - 3 * day
+        write(symbol, old - day, day, ticks([50] * 24, start=old - day))
         write(symbol, old, day, ticks([50] * 24, start=old))
         for at in (DAY, DAY + day, DAY + 2 * day):
             write(symbol, at, day, ticks([100] * 24, start=at))
@@ -1233,28 +1341,39 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
 
     def test_older_insert_cannot_enable_a_completely_missing_adaptive_warmup(self):
         day = 24 * HOUR
-        symbol = self.get_symbol()
-        candle = AdaptiveCandle.objects.create(
-            symbol=symbol,
-            date_from=(DAY - 4 * day).date(),
-            json_data={
-                "source_data": FileData.RAW,
-                "sample_type": "notional",
-                "moving_average_number_of_days": 1,
-                "target_candles_per_day": 1,
-            },
-        )
-        for at in (DAY, DAY + day, DAY + 2 * day):
-            write(symbol, at, day, ticks([100] * 24, start=at))
-        self.callback(symbol, DAY + 2 * day)
-        old = DAY - 40 * day
-        write(symbol, old, HOUR, ticks([50], start=old))
-        candle.refresh_from_db()
-        self.assertIsNone(candle.rebuild_from)
-        collect_derived(candle, DAY + 2 * day, DAY + 3 * day)
-        self.assertEqual(
-            [row[0] for row in self.state(candle)], [DAY + day, DAY + 2 * day]
-        )
+        for first_hour in (12, 24):
+            with self.subTest(first_hour=first_hour):
+                symbol = self.get_symbol(api_symbol=f"warmup-{first_hour}")
+                candle = AdaptiveCandle.objects.create(
+                    symbol=symbol,
+                    date_from=DAY.date(),
+                    json_data={
+                        "source_data": FileData.RAW,
+                        "sample_type": "notional",
+                        "moving_average_number_of_days": 1,
+                        "target_candles_per_day": 1,
+                    },
+                )
+                for hour in range(first_hour, 48):
+                    if hour != 36:
+                        at = DAY - day + hour * HOUR
+                        write(symbol, at, HOUR, ticks([100], start=at))
+                for at in (DAY + day, DAY + 2 * day):
+                    write(symbol, at, day, ticks([100] * 24, start=at))
+                self.callback(symbol, DAY + 2 * day)
+                before = self.state(candle)
+                self.assertTrue(before)
+                old = DAY - 40 * day
+                write(symbol, old, HOUR, ticks([50], start=old))
+                candle.refresh_from_db()
+                self.assertIsNone(candle.rebuild_from)
+                collect_derived(candle, DAY + 2 * day, DAY + 3 * day)
+                self.assertEqual(self.state(candle)[: len(before)], before)
+                self.assertGreater(len(self.state(candle)), len(before))
+                last = CandleCache.objects.filter(candle=candle).latest("timestamp")
+                self.assertEqual(
+                    last.timestamp + last.frequency * MINUTE, DAY + 3 * day
+                )
 
     def test_replacing_pre_warmup_history_does_not_rebuild_adaptive_candles(self):
         day = 24 * HOUR

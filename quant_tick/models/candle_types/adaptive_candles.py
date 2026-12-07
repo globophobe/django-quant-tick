@@ -31,8 +31,8 @@ class AdaptiveCandle(ConstantCandle):
         """Skip unavailable warmup before the first saved adaptive partition.
 
         Legacy caches do not distinguish a later command start from skipped
-        initial days. Inspect available candidate days without traversing gaps;
-        existing candle history still requires a complete, successful rebuild.
+        initial days. Consider only the available prefix connected to the saved
+        series; disconnected older history cannot extend its original request.
         """
         first = (
             CandleCache.objects.filter(candle=self)
@@ -50,15 +50,22 @@ class AdaptiveCandle(ConstantCandle):
         )
         if first is None or start >= first:
             return start
-        seen = set()
-        for lower in (
+        connected = first
+        rows = []
+        for lower, frequency in (
             TradeData.objects.overlapping(self.symbol, start, first, (1, 60, 1440))
-            .order_by("timestamp")
-            .values_list("timestamp", flat=True)
+            .order_by("-timestamp")
+            .values_list("timestamp", "frequency")
             .iterator()
         ):
+            if lower + timedelta(minutes=frequency) < connected - max_gap:
+                break
+            connected = min(connected, lower)
+            rows.append(lower)
+        seen = set()
+        for lower in reversed(rows):
             day = get_min_time(lower, "1d")
-            candidate = max(day, start)
+            candidate = max(day, start, connected)
             if day in seen:
                 continue
             seen.add(day)

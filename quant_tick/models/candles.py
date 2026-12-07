@@ -15,7 +15,7 @@ from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 from polymorphic.models import PolymorphicModel
 
-from quant_tick.constants import FileData
+from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP, FileData
 from quant_tick.lib import (
     aggregate_candle,
     filter_by_timestamp,
@@ -214,9 +214,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 else parse_datetime(saved)
             )
             if saved is None:
-                if not retry:
-                    return None
-                saved = first["timestamp"]
+                # A clipped retry cannot establish the original requested start.
+                return None
             timestamp_from = min(timestamp_from, saved) if retry else saved
         return max(
             [timestamp_from]
@@ -266,7 +265,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         New checkpoints retain the requested history start, widened when a retry
         consumes earlier trades, separately from candle labels and the first
         available partition. Adaptive warmup precedes it. Legacy adaptive caches
-        leave this bound unknown until an explicit retry establishes it.
+        retain their unknown start across clipped retries.
         Content-preserving trade compaction does not invalidate running totals.
         Reads stay outside the symbol lock; source IDs, warmup eligibility and the
         pending repair marker are rechecked under it before each prepared write.
@@ -412,12 +411,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
                             .first()
                         )
                         history_read = True
-                    # Earlier history can enable only the warmup whose opening
-                    # day already has data. It cannot fill an empty prefix.
+                    # An older anchor cannot fill a leading gap beyond the
+                    # callback's tolerance or a completely missing warmup.
                     if (
                         first_trade is None
                         or first_trade <= start
                         or first_trade == get_min_time(first_trade, "1d")
+                        or first_trade - get_min_time(first_trade, "1d")
+                        > MAX_CALLBACK_CANDLE_GAP
                         or timestamp > get_min_time(first_trade, "1d")
                     ):
                         continue
@@ -546,7 +547,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         source_ids = self._source_ids = {}
         self._warmup_history = {}
         self._history_anchor = self.get_history_anchor()
-        source_from = timestamp_from
+        # Include warmup examined while selecting a repair start, even if that
+        # day is skipped. A concurrent backfill can make it eligible.
+        source_from = self.get_source_timestamp_from(timestamp_from, {})
         if repair_until is not None:
             timestamp_from = self.get_repair_start(timestamp_from, max_gap=max_gap)
         min_ts_from, max_ts_to, cache_data = self.initialize(

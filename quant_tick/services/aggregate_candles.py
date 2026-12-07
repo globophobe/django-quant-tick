@@ -1,9 +1,9 @@
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from django.db.models import QuerySet
 
-from quant_tick.constants import TaskType
+from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP, TaskType
 from quant_tick.lib import get_current_time, get_min_time
 from quant_tick.lib.task_errors import is_transient_task_error
 from quant_tick.models import Candle, Symbol, TaskState
@@ -17,7 +17,6 @@ from quant_tick.services.task_lease import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMESTAMP_FROM = datetime(2009, 1, 3, tzinfo=UTC)
-MAX_CALLBACK_CANDLE_GAP = timedelta(hours=1)
 
 
 class AggregateCandleService:
