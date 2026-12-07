@@ -317,7 +317,7 @@ class ExchangeCandleData(models.Model):
                         for row in [*rows, *retained]
                         if lower <= row.timestamp <= upper
                         or row.pk is not None
-                        and row.timestamp < lower < row.timestamp + interval
+                        and row.timestamp < lower < row.coverage_end()
                     ]
                     if not eligible:
                         continue
@@ -352,10 +352,14 @@ class ExchangeCandleData(models.Model):
         near = Q(timestamp__in=native_overlaps)
         for lower, upper in bounds:
             near |= Q(timestamp__gte=lower, timestamp__lte=upper)
+            near |= Q(
+                timestamp__lt=upper,
+                json_data___native_close__gt=(lower + interval).isoformat(),
+            )
         existing = (
             cls.objects.filter(near, symbol=symbol, frequency=frequency)
             .exclude(pk__in=replacing.values("pk"))
-            .only("pk", "timestamp", "volume", "json_data")
+            .only("pk", "timestamp", "frequency", "volume", "json_data")
         )
 
         def buckets(at, closing=None):

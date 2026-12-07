@@ -2,6 +2,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from django.db import transaction
+from django.db.models import Q
 from pandas import DataFrame
 
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
@@ -528,12 +529,15 @@ def exchange_candles(
         return
     windows = [(timestamp_from, timestamp_to)]
     if not retry:
+        nearby = Q(timestamp__gte=timestamp_from - interval)
+        if symbol.exchange == Exchange.HYPERLIQUID:
+            nearby |= Q(json_data___native_close__gt=timestamp_from.isoformat())
         existing = list(
-            ExchangeCandleData.objects.in_range(
-                symbol,
-                frequency,
-                timestamp_from - interval,
-                timestamp_to,
+            ExchangeCandleData.objects.filter(
+                nearby,
+                symbol=symbol,
+                frequency=frequency,
+                timestamp__lt=timestamp_to,
             ).values_list(
                 "timestamp",
                 "json_data___fetched_from",
@@ -594,7 +598,10 @@ def exchange_candles(
                 context_from = min(context_from, timestamp)
             last_opening = opening
             covered_until = max(
-                covered_until, closing if native_close else opening + interval
+                covered_until,
+                (closing + timedelta(seconds=30)).replace(second=0, microsecond=0)
+                if native_close
+                else opening + interval,
             )
         inspected_until = max(timestamp_from, last_opening or timestamp_from)
         tail_inspected = last_opening is not None and last_opening >= latest_opening
@@ -624,8 +631,13 @@ def exchange_candles(
             gaps.append((min(covered_until, latest_opening), timestamp_to))
         if (
             symbol.exchange == Exchange.HYPERLIQUID
-            and not existing
             and timestamp_from > latest_opening
+            and covered_until < timestamp_to
+            and not tail_inspected
+            and not any(
+                lower <= timestamp_from and upper + interval >= timestamp_to
+                for lower, upper in inspected
+            )
         ):
             # Native T may complete a bar before its nominal interval ends.
             gaps.append((timestamp_from, timestamp_to))

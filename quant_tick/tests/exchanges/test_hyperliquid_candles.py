@@ -380,19 +380,36 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         for opening_shift, closing_shift in ((0, -2), (2, 0)):
             with self.subTest(opening=opening_shift, closing=closing_shift):
                 symbol = self.get_hyperliquid_symbol()
+                market.bars = [(start - hour, 101)]
+                market.closes = {}
+                self.read_history(symbol, start - hour, start)
                 opening = start + opening_shift * second
                 closing = start + hour + closing_shift * second
                 market.bars = [(opening, 111)]
                 market.closes = {opening: closing}
-                expected = [(opening, 111, 1)]
+                expected = [(start - hour, 101, 1), (opening, 111, 1)]
                 self.assertEqual(self.read_history(symbol, start, closing), expected)
                 self.assertEqual(
-                    ExchangeCandleData.objects.get(symbol=symbol).coverage_end(),
+                    ExchangeCandleData.objects.get(
+                        symbol=symbol, timestamp=opening
+                    ).coverage_end(),
                     closing,
                 )
                 market.native.reset_mock()
                 market.paid.reset_mock()
                 self.assertEqual(self.read_history(symbol, start, closing), expected)
+                market.native.assert_not_called()
+                market.paid.assert_not_called()
+                market.bars.append((start + hour, 121))
+                expected.append((start + hour, 121, 1))
+                self.assertEqual(
+                    self.read_history(symbol, start, start + 2 * hour), expected
+                )
+                market.native.reset_mock()
+                market.paid.reset_mock()
+                self.assertEqual(
+                    self.read_history(symbol, start, start + 2 * hour), expected
+                )
                 market.native.assert_not_called()
                 market.paid.assert_not_called()
 
@@ -514,6 +531,50 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
             )
         market.native.assert_not_called()
         market.paid.assert_not_called()
+
+    def test_retained_native_close_bounds_fallback_and_retains_fetch_marker(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        minute, second = pd.Timedelta("1min"), pd.Timedelta("1s")
+        market = self.history_market(start)
+        for shift in (-1, 0, 1):
+            with self.subTest(opening_shift=shift):
+                symbol = self.get_hyperliquid_symbol()
+                opening = start + shift * second
+                closing = start + minute + 2 * second
+                market.now = start + pd.Timedelta("6h")
+                market.bars = [(opening, 111)]
+                market.closes = {opening: closing}
+                market.fills = [(start + minute + second, 111)]
+                expected = [(opening, 111, 1)]
+                self.assertEqual(
+                    self.read_history(
+                        symbol, start - minute, closing, retry=True, resolution=1
+                    ),
+                    expected,
+                )
+                market.now += pd.Timedelta("10d")
+                market.bars = []
+                self.assertEqual(
+                    self.read_history(
+                        symbol,
+                        start + minute,
+                        start + 2 * minute,
+                        retry=True,
+                        resolution=1,
+                    ),
+                    expected,
+                )
+                market.native.reset_mock()
+                market.paid.reset_mock()
+                for _ in range(2):
+                    self.assertEqual(
+                        self.read_history(
+                            symbol, start + minute, start + 2 * minute, resolution=1
+                        ),
+                        expected,
+                    )
+                market.native.assert_not_called()
+                market.paid.assert_not_called()
 
     def test_future_requests_only_save_and_mark_completed_history(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
