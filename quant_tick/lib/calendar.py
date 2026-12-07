@@ -47,16 +47,14 @@ def has_timestamps(
 ) -> bool:
     timestamp_from = parse_datetime(timestamp_from)
     timestamp_to = parse_datetime(timestamp_to)
-    delta = timestamp_to - timestamp_from
-    expected = int(delta.total_seconds() / 60)
-    actual = len(
-        {
-            timestamp
-            for timestamp in pd.to_datetime(existing, utc=True)
-            if timestamp_from <= timestamp < timestamp_to
-        }
-    )
-    return actual == expected
+    covered_until = timestamp_from
+    for timestamp in sorted(set(pd.to_datetime(existing, utc=True))):
+        if covered_until >= timestamp_to:
+            return True
+        if timestamp > covered_until:
+            return False
+        covered_until = max(covered_until, timestamp + pd.Timedelta(minutes=1))
+    return covered_until >= timestamp_to
 
 
 def timestamp_to_inclusive(

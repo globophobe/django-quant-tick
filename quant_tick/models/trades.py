@@ -60,6 +60,10 @@ class TradeDataQuerySet(QuerySet):
         frequency: Frequency | tuple[Frequency, ...],
     ) -> QuerySet:
         """Return rows whose coverage overlaps the requested range."""
+        if not hasattr(timestamp_from, "resolve_expression"):
+            timestamp_from = parse_datetime(timestamp_from)
+        if not hasattr(timestamp_to, "resolve_expression"):
+            timestamp_to = parse_datetime(timestamp_to)
         frequencies = frequency if isinstance(frequency, tuple) else (frequency,)
         query = Q()
         for item in frequencies:

@@ -33,9 +33,27 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         for bounds in ((start, end), (lower, upper)):
             self.assertTrue(TradeData.objects.has_timestamps(symbol, *bounds))
         self.assertEqual(list(TradeDataIterator(symbol).iter_all(lower, upper)), [])
-        self.assertFalse(
-            TradeData.objects.has_timestamps(symbol, day - pd.Timedelta("1min"), upper)
-        )
+        for lower, upper, covered in (
+            (day - pd.Timedelta("1min"), day + pd.Timedelta("1min"), False),
+            (day - pd.Timedelta("30s"), day + pd.Timedelta("30s"), False),
+            (day + pd.Timedelta("1h59s"), day + pd.Timedelta("1h61s"), True),
+        ):
+            with self.subTest(lower=lower, upper=upper):
+                self.assertEqual(
+                    TradeData.objects.has_timestamps(symbol, lower, upper), covered
+                )
+
+    def test_direct_iterator_recognizes_hourly_coverage_across_spring_dst(self):
+        start = pd.Timestamp("2026-03-08T07:00Z")
+        symbol = self.get_symbol()
+        TradeData.objects.create(symbol=symbol, timestamp=start, frequency=60, ok=True)
+        lower, upper = start + pd.Timedelta("15min"), start + pd.Timedelta("30min")
+        zone = ZoneInfo("America/New_York")
+        for bounds in (
+            (lower, upper),
+            tuple(at.tz_convert(zone).to_pydatetime() for at in (lower, upper)),
+        ):
+            self.assertEqual(list(TradeDataIterator(symbol).iter_all(*bounds)), [])
 
     def test_write_partition_duration_uses_utc_across_dst(self):
         lord_howe = ZoneInfo("Australia/Lord_Howe")
