@@ -250,7 +250,7 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
-        """Write trades, validate them, and mark affected candle series for rebuilding.
+        """Write trades, validate them, and invalidate affected candle checkpoints.
 
         Historical inserts and replacements invalidate processed candle history
         in the same transaction, regardless of the previous validation status.
@@ -410,7 +410,7 @@ class TradeData(AbstractDataStorage):
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
                 # Warmup eligibility depends on history before this replacement.
-                # The repair request rolls back with any failed trade write.
+                # Cache invalidation rolls back with any failed trade write.
                 apps.get_model("quant_tick", "Candle").invalidate_from(
                     symbol, timestamp_from, timestamp_to
                 )

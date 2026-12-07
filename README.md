@@ -1,10 +1,10 @@
 # What?
 
-Django Quant Tick aggregates candlesticks from high frequency tick data.
+This project aggregates candlesticks from high frequency tick data.
 
 # Why?
 
-Tick data is preferable for analyzing financial markets. Candlesticks aggregated by `django-quant-tick` are equally informationally dense. Such candles can be useful for analyzing financial markets. As an example, refer to ["Low-Frequency Traders in a High-Frequency World: A Survival Guide"](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2150876) and ["The Volume Clock: Insights into the High Frequency Paradigm"](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2034858). Lopez de Prado recommends volume candlesticks, however they are are computationally expensive to generate.
+Tick data is preferable for analyzing financial markets. Candlesticks aggregated by this project are equally informationally dense. Such candles can be useful for analyzing financial markets. As an example, refer to ["Low-Frequency Traders in a High-Frequency World: A Survival Guide"](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2150876) and ["The Volume Clock: Insights into the High Frequency Paradigm"](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2034858). Lopez de Prado recommends volume candlesticks, however they are are computationally expensive to generate.
 
 Tick data may be downloaded raw, or optionally aggregated. Aggregation can save disk space, and may increase information. There are 2 complementary aggregations. The first is by equal symbol, timestamp, nanoseconds and tick rule. The second is by filtering significant trades, for example at least $1000.
 
@@ -28,26 +28,25 @@ Candles are aggregated at 1 minute intervals, and validated with the exchange's 
 Collection and candle generation are best effort. Failed or unavailable trade
 validation remains recorded for diagnostics and later retries; it does not block
 candle generation or rebuilding from the available trades. Later trade corrections
-rebuild those candles again. Actual read/write failures still preserve saved output.
+rebuild those candles again. Failed trade writes roll back their cache invalidation; explicit candle retries
+prepare their replacement before deleting saved output.
 
-Trade collection and retries record a pending rebuild on each candle series that
-has already processed the affected period, including previously missing or
-unverified partitions. The next candle command or scheduled callback rebuilds the
-affected candles through the saved tail, rewinding far enough to restore their
-running totals. An explicit retry also preserves the tail needed by a
-pending repair. Automatic repairs commit that history before attempting new
-appends, so a later data gap does not block the correction. Existing candles remain
-until replacement succeeds; failures leave the rebuild pending. Normal appends
-and trade-file compaction reuse saved running totals without replaying old trades.
-Checkpoints retain the original requested start even when its first trades were
-initially missing. Repairs preserve the candle schedule, and trades before that
-start only invalidate adaptive candles when they affect a required warmup or
-establish the history needed to make a skipped day eligible. Explicit retries keep
-their requested start; a gap preventing the full repair leaves the request pending.
-A strict command also leaves the repair pending when the callback's gap allowance
-would make an affected adaptive day eligible but the command cannot rebuild it.
-Use the trade collector for repairs so this handoff is recorded; editing stored
-files or database rows directly does not request a rebuild.
+Trade inserts and replacements directly discard affected candle output and cached
+progress in the same database transaction. The preceding usable checkpoint remains;
+the next command or callback resumes normal generation from there using stored
+trades. If the first checkpoint is affected, an empty initial checkpoint preserves
+the series start. There is no persistent rebuild request or separate repair mode.
+
+Recent automatic trade retries keep their existing one-hour fetch window. Historical
+commands use their requested dates; invalidation adds no historical venue requests.
+Adaptive candles retain their configured moving-average lookback. Yearly
+`cache_reset` starts a fresh running candle on January 1 without rebuilding the
+previous year. Adaptive thresholds can still use preceding-year summaries within
+that existing lookback.
+
+Use the trade collector for repairs. Editing stored files or database rows directly
+requires an explicit candle retry. User-configured symbol and candle settings stay
+fixed after creation in the supported workflow.
 
 [Notes](https://github.com/globophobe/django-quant-tick/blob/main/NOTES.md).
 
@@ -85,7 +84,7 @@ Deployment
 
 For deployment, there are Dockerfiles. As well, there are invoke tasks for deployment to Google Cloud Run. Just as easily, the demo could be deployed to a VPS or AWS.
 
-If using Google Cloud, it is recommended to use the Cloud SQL Auth proxy, and run the management commands to collect data from your local machine. Django Quant Tick will upload the trade data to the cloud.
+If using Google Cloud, it is recommended to use the Cloud SQL Auth proxy, and run the management commands to collect data from your local machine. This project will upload the trade data to the cloud.
 
 ```
 cd demo

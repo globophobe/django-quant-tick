@@ -31,11 +31,10 @@ class AdaptiveCandle(ConstantCandle):
         return {"date": timestamp.date(), "target_value": None, "sample_value": 0}
 
     def get_repair_start(self, timestamp, *, max_gap):
-        """Skip unavailable warmup before the first saved adaptive partition.
+        """Rewind unknown legacy bounds through their connected source prefix.
 
-        Legacy caches do not distinguish a later command start from skipped
-        initial days. Consider only the available prefix connected to the saved
-        series; disconnected older history cannot extend its original request.
+        The normal collector decides warmup eligibility after the trade write.
+        Disconnected older history cannot extend the original request.
         """
         first = (
             CandleCache.objects.filter(candle=self)
@@ -53,30 +52,9 @@ class AdaptiveCandle(ConstantCandle):
         )
         if first is None or start >= first:
             return start
-        connected = first
-        rows = []
-        for lower, frequency in (
-            TradeData.objects.overlapping(self.symbol, start, first, (1, 60, 1440))
-            .order_by("-timestamp")
-            .values_list("timestamp", "frequency")
-            .iterator()
-        ):
-            if lower + timedelta(minutes=frequency) < connected - max_gap:
-                break
-            connected = min(connected, lower)
-            rows.append(lower)
-        seen = set()
-        for lower in reversed(rows):
-            day = get_min_time(lower, "1d")
-            candidate = max(day, start, connected)
-            if day in seen:
-                continue
-            seen.add(day)
-            if self.has_moving_average_history(
-                candidate
-            ) or self.has_moving_average_history(candidate, max_gap=max_gap):
-                return candidate
-        return first
+        return TradeData.objects.connected_start(
+            self.symbol, start, first, max_gap=max_gap
+        )
 
     def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
         start = super().get_source_timestamp_from(timestamp, data)

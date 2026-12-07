@@ -9,7 +9,7 @@ from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import F, Max, OuterRef, Q, Subquery, Sum
+from django.db.models import F, OuterRef, Subquery, Sum
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
@@ -53,7 +53,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
     date_to = models.DateField(_("date to"), null=True)
     json_data = JSONField(_("json data"), default=dict)
     is_active = models.BooleanField(_("active"), default=True)
-    rebuild_from = models.DateTimeField(_("rebuild from"), null=True, blank=True)
 
     def initialize(
         self,
@@ -109,13 +108,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
             if retry:
                 ts_from = self.get_retry_timestamp_from(ts_from, cache_end)
             else:
-                # Gap: requested start is after cache end
-                if ts_from > cache_end:
-                    ts_from = ts_to  # Force no processing
-                else:
-                    ts_from = cache_end
+                ts_from = cache_end
             data = candle_cache.json_data
-            if retry and data.get("next"):
+            if retry and (data.get("next") or candle_cache.frequency == 0):
                 ts_from = min(ts_from, cache_end)
             data.pop("sources", None)
             data.pop("targets", None)
@@ -255,70 +250,25 @@ class Candle(AbstractCodeName, PolymorphicModel):
         *,
         max_gap: timedelta = timedelta(0),
     ) -> None:
-        """Resume running totals or rebuild after a persisted trade repair.
+        """Resume the last usable checkpoint using available trades.
 
-        Trade writes mark every series that has processed the affected time.
-        A marked series rebuilds through its previous checkpoint before clearing
-        the request in the replacement transaction. Automatic repairs finish that
-        history before attempting a later append. Failed or interrupted rebuilds
-        retain both the request and the saved candle data. Trade validation status
-        is diagnostic: repairs and appends both use the available trades. Callbacks
-        may skip short missing partitions; later inserts mark them for rebuilding.
-        A stricter command must retain a repair if it cannot rebuild a day that
-        the callback can process. Legacy repairs select that same connected
-        prefix, while explicit retries also retain their requested earlier bound.
-        New checkpoints retain the requested history start, widened when a retry
-        consumes earlier trades, separately from candle labels and the first
-        available partition. Adaptive warmup precedes it. Legacy adaptive caches
-        retain their unknown start across clipped retries.
-        Content-preserving trade compaction does not invalidate running totals.
-        Reads stay outside the symbol lock; source IDs, warmup eligibility and the
-        pending repair marker are rechecked under it before each prepared write.
+        Trade writes discard affected checkpoints and generated rows atomically.
+        Collection then resumes through the same path as an ordinary append;
+        validation status does not change eligibility. Explicit retries prepare
+        their replacement before deleting rows. Callbacks retain their normal
+        gap allowance. Reads stay outside the symbol lock, with source rows and
+        the cache revision checked again before writing.
         """
         parse_volume_brackets(self.json_data.get("volume_brackets"))
         timestamp_from = parse_datetime(timestamp_from)
         timestamp_to = parse_datetime(timestamp_to)
-        requested_from = timestamp_from
         with TradeData.storage_transaction(self.symbol, assert_lease_owned):
-            state = Candle.objects.non_polymorphic().select_for_update().get(pk=self.pk)
-            self.rebuild_from = state.rebuild_from
             history_from = self.get_history_from(timestamp_from, retry)
             revision = self._cache_revision()
             watermark = (
                 TradeData.objects.order_by("-pk").values_list("pk", flat=True).first()
                 or 0
             )
-            repair_until = None
-            repair_only = False
-            resume_to = None
-            if self.rebuild_from is not None and (
-                retry or self.rebuild_from < timestamp_to
-            ):
-                coverage = (
-                    CandleCache.objects.filter(candle=self)
-                    .annotate(
-                        covered_until=F("timestamp")
-                        + models.ExpressionWrapper(
-                            Cast("frequency", models.IntegerField())
-                            * timedelta(minutes=1),
-                            output_field=models.DurationField(),
-                        )
-                    )
-                    .aggregate(last=Max("covered_until"))
-                )
-                start = self.rebuild_from
-                if history_from is not None:
-                    start = max(start, history_from)
-                timestamp_from = min(timestamp_from, start) if retry else start
-                # A repaired threshold can move every later candle boundary.
-                repair_until = coverage["last"] or timestamp_to
-                repair_only = not retry
-                if repair_only:
-                    resume_to = timestamp_to if timestamp_to > repair_until else None
-                    timestamp_to = repair_until
-                else:
-                    timestamp_to = max(timestamp_to, repair_until)
-                retry = True
         with (
             SpooledTemporaryFile(max_size=1024 * 1024)
             if retry
@@ -334,10 +284,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     prepared=prepared,
                     revision=revision,
                     watermark=watermark,
-                    repair_until=repair_until,
-                    repair_only=repair_only,
                     history_from=history_from,
-                    requested_from=requested_from,
                 )
             finally:
                 self.__dict__.pop("_source_ids", None)
@@ -345,17 +292,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 self.__dict__.pop("_moving_average_values", None)
                 self.__dict__.pop("_history_anchor", None)
                 self.__dict__.pop("_window_anchor", None)
-        if resume_to is not None and self.rebuild_from is None:
-            self.candles(
-                repair_until,
-                resume_to,
-                assert_lease_owned=assert_lease_owned,
-                max_gap=max_gap,
-            )
 
     @classmethod
     def invalidate_from(cls, symbol, timestamp, timestamp_to):
-        """Persist repairs before the trade write, under its symbol lock.
+        """Roll back affected candle caches before writing trades, under the symbol lock.
 
         New append-only data has no preceding checkpoint to invalidate. Every
         historical insert/replacement is conservatively treated as changed,
@@ -386,7 +326,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             cls.objects.non_polymorphic()
             .alias(processed_until=Subquery(latest))
             .filter(symbol=symbol, processed_until__gt=timestamp)
-            .filter(Q(rebuild_from__isnull=True) | Q(rebuild_from__gt=timestamp))
             .annotate(
                 history_from=Subquery(first.values("json_data__history_from")[:1]),
                 first_timestamp=Subquery(first.values("timestamp")[:1]),
@@ -486,7 +425,43 @@ class Candle(AbstractCodeName, PolymorphicModel):
             ):
                 continue
             ids.append(pk)
-        cls.objects.non_polymorphic().filter(pk__in=ids).update(rebuild_from=timestamp)
+        for candle in cls.objects.filter(pk__in=ids).select_related("symbol"):
+            candle.rollback_cache(timestamp)
+
+    def rollback_cache(self, timestamp):
+        """Retain the checkpoint before changed inputs and discard its dependent tail."""
+        Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
+        first = CandleCache.objects.filter(candle=self).order_by("timestamp").first()
+        if first is None:
+            return
+        history_from = self.get_history_from(first.timestamp, False)
+        start = (
+            history_from
+            if history_from is not None
+            else self.get_repair_start(timestamp, max_gap=MAX_CALLBACK_CANDLE_GAP)
+        )
+        anchor = self.get_history_anchor()
+        if anchor is not None:
+            start = max(start, min(timestamp, anchor[1]))
+        timestamp = max(timestamp, start)
+        previous = self.get_candle_cache(timestamp, timestamp, retry=True)
+        if previous:
+            restart = previous.timestamp + timedelta(minutes=previous.frequency)
+            data = previous.json_data
+        else:
+            restart = start
+            # Retain the initial state and original phase when no earlier
+            # checkpoint survives, including a compacted first day.
+            data = self.get_initial_cache(start)
+            if history_from is not None:
+                data["history_from"] = history_from
+        delete_from = self.get_retry_timestamp_delete_from(restart, data)
+        if "window" in self.json_data:
+            delete_from = self.get_window_start(delete_from)
+        self.delete_cache_from_boundary(restart)
+        CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
+        if previous is None:
+            self.write_cache(start, start, data)
 
     def _cache_revision(self):
         return (
@@ -497,17 +472,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
 
     def _lock_write(self, revision, source_ids, source_from, source_to, watermark):
-        """Check caches and immutable source rows with the symbol lock held."""
-        state = (
-            Candle.objects.non_polymorphic()
-            .select_for_update()
-            .only("rebuild_from")
-            .get(pk=self.pk)
-        )
-        if state.rebuild_from != self.rebuild_from:
-            raise RuntimeError(
-                "Trade source changed during aggregation; retry collection"
-            )
+        """Check inputs under the symbol lock and share compaction's candle lock."""
+        Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
         if self._cache_revision() != revision:
             raise RuntimeError(
                 "Candle state changed during aggregation; retry collection"
@@ -596,30 +562,18 @@ class Candle(AbstractCodeName, PolymorphicModel):
         prepared,
         revision,
         watermark,
-        repair_until,
-        repair_only,
         history_from,
-        requested_from,
     ):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
         )
-        if repair_only:
-            timestamp_to = repair_until
         if retry and history_from is not None:
             history_from = min(history_from, timestamp_from)
         source_ids = self._source_ids = {}
         self._warmup_history = {}
         self._moving_average_values = {}
         self._history_anchor = self.get_history_anchor()
-        # Include warmup examined while selecting a repair start, even if that
-        # day is skipped. A concurrent backfill can make it eligible.
         source_from = self.get_source_timestamp_from(timestamp_from, {})
-        if repair_until is not None and history_from is None:
-            start = self.get_repair_start(
-                timestamp_from, max_gap=max(max_gap, MAX_CALLBACK_CANDLE_GAP)
-            )
-            timestamp_from = start if repair_only else min(requested_from, start)
         min_ts_from, max_ts_to, cache_data = self.initialize(
             timestamp_from,
             timestamp_to,
@@ -714,10 +668,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             raise ValueError(
                 "Candle retry stopped before all requested trade partitions were read"
             )
-        if repair_until is not None and processed_until < repair_until:
-            raise ValueError(
-                "Candle repair cannot rebuild through the saved checkpoint"
-            )
         if prepared is not None:
             prepared.seek(0)
             with TradeData.storage_transaction(self.symbol, assert_lease_owned):
@@ -731,11 +681,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     ts_from, ts_to, cache_data, data = pickle.load(prepared)
                     self.write_cache(ts_from, ts_to, cache_data)
                     self.write_data(ts_from, ts_to, data)
-                if repair_until is not None:
-                    Candle.objects.non_polymorphic().filter(pk=self.pk).update(
-                        rebuild_from=None
-                    )
-                    self.rebuild_from = None
 
     def get_retry_timestamp_delete_from(
         self, timestamp_from: datetime, cache_data: dict | None
@@ -799,7 +744,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
             cache_end = candle_cache.timestamp + pd.Timedelta(
                 f"{candle_cache.frequency}min"
             )
-            if cache_end > timestamp_from:
+            if cache_end > timestamp_from or (
+                candle_cache.frequency == 0 and candle_cache.timestamp >= timestamp_from
+            ):
                 cache_ids.append(candle_cache.id)
         return cache_ids
 
@@ -907,14 +854,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
                                     timestamp__lt=td_to,
                                 ).exists()
                                 or self.get_overlapping_cache_ids(td_from, td_to)
-                                or (
-                                    self.rebuild_from is not None
-                                    and td_to > self.rebuild_from
-                                    and max_gap < MAX_CALLBACK_CANDLE_GAP
-                                    and self.can_aggregate(
-                                        td_from, td_to, max_gap=MAX_CALLBACK_CANDLE_GAP
-                                    )
-                                )
                             )
                         ):
                             raise ValueError(

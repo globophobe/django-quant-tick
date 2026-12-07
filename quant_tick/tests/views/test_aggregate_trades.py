@@ -206,8 +206,7 @@ class AggregateTradeViewTest(TestCase):
                     self.get_url(), {"time_ago": "7d", "api_symbol": "test-1"}
                 )
             candle.refresh_from_db()
-            self.assertEqual(candle.rebuild_from, start)
-            self.assertEqual(CandleData.objects.get(candle=candle).close, 100)
+            self.assertFalse(CandleData.objects.filter(candle=candle).exists())
             self.assertTrue(TradeData.objects.get(symbol=symbol).ok)
             # No failed row remains and no new trade write is needed on retry.
             mock_api.side_effect = None
@@ -218,7 +217,6 @@ class AggregateTradeViewTest(TestCase):
 
         self.assertEqual(response.status_code, 200)
         candle.refresh_from_db()
-        self.assertIsNone(candle.rebuild_from)
         self.assertEqual(CandleData.objects.get(candle=candle).close, 125)
 
     def test_get_skips_when_task_is_backed_off(self, mock_api):
