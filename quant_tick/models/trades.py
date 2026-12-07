@@ -126,14 +126,13 @@ class TradeDataQuerySet(QuerySet):
         self, symbol: Symbol, timestamp_from: datetime, timestamp_to: datetime
     ) -> bool:
         """Whether the symbol has complete TradeData coverage for the range."""
-        trade_data = (
-            TradeData.objects.filter(
-                symbol=symbol,
-                timestamp__gte=timestamp_from,
-                timestamp__lt=timestamp_to,
-            )
-            .only("timestamp", "frequency")
-            .values("timestamp", "frequency")
+        timestamp_from = parse_datetime(timestamp_from)
+        timestamp_to = parse_datetime(timestamp_to)
+        trade_data = self.overlapping(
+            symbol,
+            timestamp_from,
+            timestamp_to,
+            (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
         )
         existing = get_existing(trade_data.values("timestamp", "frequency"))
         return has_timestamps(timestamp_from, timestamp_to, existing)

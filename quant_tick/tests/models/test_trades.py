@@ -13,6 +13,7 @@ from django.test import TestCase
 from storages.backends.gcloud import GoogleCloudStorage
 
 from quant_tick.constants import Exchange, FileData, Frequency, SymbolType
+from quant_tick.controllers.iterators import TradeDataIterator
 from quant_tick.lib import get_min_time
 from quant_tick.models import TradeData
 from quant_tick.storage import clean_unlinked_trade_data_files
@@ -21,6 +22,21 @@ from ..base import BaseWriteTradeDataTest
 
 
 class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
+    def test_compacted_partition_covers_a_slice_across_the_dst_fold(self):
+        zone = ZoneInfo("America/New_York")
+        start = datetime(2026, 11, 1, 1, 15, fold=0, tzinfo=zone)
+        end = datetime(2026, 11, 1, 1, 15, fold=1, tzinfo=zone)
+        lower, upper = start.astimezone(UTC), end.astimezone(UTC)
+        symbol = self.get_symbol()
+        day = pd.Timestamp(lower).normalize()
+        TradeData.objects.create(symbol=symbol, timestamp=day, frequency=1440, ok=True)
+        for bounds in ((start, end), (lower, upper)):
+            self.assertTrue(TradeData.objects.has_timestamps(symbol, *bounds))
+        self.assertEqual(list(TradeDataIterator(symbol).iter_all(lower, upper)), [])
+        self.assertFalse(
+            TradeData.objects.has_timestamps(symbol, day - pd.Timedelta("1min"), upper)
+        )
+
     def test_write_partition_duration_uses_utc_across_dst(self):
         lord_howe = ZoneInfo("Australia/Lord_Howe")
         new_york = ZoneInfo("America/New_York")
