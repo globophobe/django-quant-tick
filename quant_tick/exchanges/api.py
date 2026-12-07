@@ -242,14 +242,17 @@ def candles_api(
     timestamp_to: datetime,
     resolution: str | int | None = None,
 ) -> DataFrame:
-    """Dispatch candle fetching to the exchange-specific adapter."""
+    """Dispatch candle fetching with UTC bounds for elapsed-time comparisons."""
     exchange = symbol.exchange
     if exchange not in EXCHANGE_CANDLE_SUPPORTED_EXCHANGES:
         raise NotImplementedError(
             f"Exchange candle collection is not implemented for {exchange}."
         )
     api_symbol = symbol.api_symbol
-    kwargs = {"timestamp_from": timestamp_from, "timestamp_to": timestamp_to}
+    kwargs = {
+        "timestamp_from": parse_datetime(timestamp_from),
+        "timestamp_to": parse_datetime(timestamp_to),
+    }
     if resolution is not None:
         kwargs["resolution"] = resolution
     if exchange == Exchange.BINANCE:

@@ -88,10 +88,14 @@ class ExchangeCandleData(models.Model):
         pre-retention observation cannot bridge two separately inspected ranges.
         Markers remain readable when a subsequent query ends before the last row.
         Gap reads leave absent observations retryable; the marker does not certify
-        holes between stored candles.
+        holes between stored candles. Completion uses elapsed UTC time, including
+        when callers supply local bounds across daylight-saving changes.
         """
+        timestamp_from = parse_datetime(timestamp_from)
+        timestamp_to = parse_datetime(timestamp_to)
         coverage_start = max(
-            timestamp_from, data_frame.attrs.get("coverage_start", timestamp_from)
+            timestamp_from,
+            parse_datetime(data_frame.attrs.get("coverage_start", timestamp_from)),
         )
         rows = []
         interval = pd.Timedelta(f"{frequency}min")

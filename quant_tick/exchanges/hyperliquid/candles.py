@@ -97,8 +97,14 @@ def fill_quicknode_candles(
     )
     frames = [frame] if not frame.empty else []
     coverage_start = frame.attrs.get("coverage_start", timestamp_from)
+    # A shifted native interval overlaps two aligned fallback buckets.
+    occupied = (
+        frame.index.floor(f"{frequency}min").union(frame.index.ceil(f"{frequency}min"))
+        if not frame.empty
+        else []
+    )
     for fetch_from, fetch_to in iter_missing(
-        start, end, list(frame.index), value=f"{frequency}min"
+        start, end, occupied, value=f"{frequency}min"
     ):
         first = history_start()
         if first is None:
@@ -119,7 +125,7 @@ def fill_quicknode_candles(
         fallback = fallback.loc[
             (fallback.index >= fetch_from)
             & (fallback.index < fetch_to)
-            & ~fallback.index.isin(frame.index)
+            & ~fallback.index.isin(occupied)
         ]
         if not fallback.empty:
             frames.append(fallback)

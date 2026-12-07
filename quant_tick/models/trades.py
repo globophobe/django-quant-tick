@@ -23,6 +23,7 @@ from quant_tick.lib import (
     get_min_time,
     has_timestamps,
     iter_window,
+    parse_datetime,
     validate_aggregated_candles,
     validate_totals,
     volume_filter_with_time_window,
@@ -221,6 +222,7 @@ class TradeData(AbstractDataStorage):
         Historical inserts and replacements invalidate processed candle history
         in the same transaction, regardless of the previous validation status.
         Content-preserving storage compaction uses its separate writer.
+        Durations and partition boundaries use elapsed UTC time.
         """
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raise ValueError(
@@ -228,8 +230,8 @@ class TradeData(AbstractDataStorage):
             )
         return cls._write_range(
             symbol,
-            timestamp_from,
-            timestamp_to,
+            parse_datetime(timestamp_from),
+            parse_datetime(timestamp_to),
             candles,
             raw_trades=raw_trades,
             aggregated_trades=aggregated_trades,

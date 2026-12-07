@@ -1,8 +1,10 @@
 import os
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from django.core.files.storage import InMemoryStorage
@@ -19,6 +21,43 @@ from ..base import BaseWriteTradeDataTest
 
 
 class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
+    def test_write_partition_duration_uses_utc_across_dst(self):
+        lord_howe = ZoneInfo("Australia/Lord_Howe")
+        new_york = ZoneInfo("America/New_York")
+        for start, end, minutes, partitions in (
+            (
+                datetime(2026, 10, 4, 1, 30, tzinfo=lord_howe),
+                datetime(2026, 10, 4, 2, 30, tzinfo=lord_howe),
+                30,
+                30,
+            ),
+            (
+                datetime(2026, 11, 1, 1, tzinfo=new_york, fold=0),
+                datetime(2026, 11, 1, 1, tzinfo=new_york, fold=1),
+                60,
+                1,
+            ),
+        ):
+            self.timestamp_from = start.astimezone(UTC)
+            for utc in (False, True):
+                with self.subTest(start=start, utc=utc):
+                    symbol = self.get_symbol(
+                        api_symbol=f"dst-{minutes}-{utc}", save_raw=True
+                    )
+                    rows = TradeData.write(
+                        symbol,
+                        self.timestamp_from if utc else start,
+                        end.astimezone(UTC) if utc else end,
+                        self.get_exchange_candles("10"),
+                        raw_trades=self.get_raw_validation_data("dst"),
+                    )
+                    self.assertEqual(sum(row.frequency for row in rows), minutes)
+                    self.assertEqual(len(rows), partitions)
+                    self.assertTrue(rows[0].ok)
+                    self.assertEqual(
+                        rows[0].get_data_frame(FileData.RAW).price.tolist(), [100]
+                    )
+
     def setUp(self):
         super().setUp()
         self.timestamp_to = self.timestamp_from + pd.Timedelta("1min")

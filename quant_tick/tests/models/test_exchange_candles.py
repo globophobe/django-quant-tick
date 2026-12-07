@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from django.test import TestCase
@@ -11,6 +12,52 @@ from ..base import BaseSymbolTest
 
 
 class ExchangeCandleDataTest(BaseSymbolTest, TestCase):
+    def test_direct_retry_uses_elapsed_time_across_dst_changes(self):
+        lord_howe = ZoneInfo("Australia/Lord_Howe")
+        new_york = ZoneInfo("America/New_York")
+        for start, end, expected in (
+            (
+                datetime(2026, 10, 4, 1, 30, tzinfo=lord_howe),
+                datetime(2026, 10, 4, 2, 30, tzinfo=lord_howe),
+                1,
+            ),
+            (
+                datetime(2026, 11, 1, 1, tzinfo=new_york, fold=0),
+                datetime(2026, 11, 1, 1, tzinfo=new_york, fold=1),
+                0,
+            ),
+        ):
+            for utc in (False, True):
+                with self.subTest(start=start, utc=utc):
+                    symbol = self.get_symbol()
+                    opening = start.astimezone(UTC)
+                    frame = pd.DataFrame(
+                        [
+                            {
+                                "timestamp": opening,
+                                "open": 100,
+                                "high": 100,
+                                "low": 100,
+                                "close": 100,
+                            }
+                        ]
+                    )
+                    ExchangeCandleData.write(
+                        symbol, 60, opening, opening + pd.Timedelta("1h"), frame
+                    )
+                    ExchangeCandleData.write(
+                        symbol,
+                        60,
+                        opening if utc else start,
+                        end.astimezone(UTC) if utc else end,
+                        frame.iloc[:0],
+                    )
+                    self.assertEqual(
+                        ExchangeCandleData.objects.filter(symbol=symbol).count(),
+                        expected,
+                    )
+                    symbol.delete()
+
     def test_write_replaces_exchange_candles_for_frequency(self):
         symbol = self.get_symbol(
             exchange=Exchange.HYPERLIQUID,
