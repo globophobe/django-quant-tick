@@ -22,8 +22,8 @@ class AdaptiveCandle(ConstantCandle):
     candles per day, each candle closes at 10,000 volume.
     Historical trade repairs rewind the series so the daily targets are computed
     again from repaired inputs. Ordinary resumes reuse the saved current target.
-    Commands and callbacks require a positive threshold. Repairs require verified
-    warmup and target partitions before replacing saved output. Verified quiet
+    Commands and callbacks require a positive threshold. Warmups and target
+    partitions use available trades regardless of validation status. Quiet
     warmups retain a checkpoint so a later source repair can make the day eligible.
     """
 
@@ -141,19 +141,12 @@ class AdaptiveCandle(ConstantCandle):
         """Require the configured warmup, with complete coverage by default.
 
         Callbacks permit gaps up to max_gap within the averaging window, while
-        requiring history reaching its start. Failed verification is unavailable;
-        a repair also needs verification for previously unchecked warmup inputs.
+        requiring history reaching its start. Trade validation is diagnostic and
+        does not change warmup eligibility for ordinary collection or repairs.
         The average still divides observed activity by the configured days.
         """
         days = self.json_data["moving_average_number_of_days"]
         trade_data = self.get_trade_data_for_moving_average(timestamp)
-        invalid = (
-            trade_data.exclude(ok=True)
-            if self.rebuild_from is not None
-            else trade_data.filter(ok=False)
-        )
-        if invalid.exists():
-            return False
         if max_gap > timedelta(0):
             window_end = get_min_time(timestamp, "1d")
             window_start = window_end - timedelta(days=days)
@@ -197,13 +190,10 @@ class AdaptiveCandle(ConstantCandle):
         )
 
     def can_skip_aggregation(self, timestamp, *, max_gap):
-        """A verified quiet warmup deliberately emits no adaptive candles."""
+        """A nonpositive observed warmup emits no adaptive candles."""
         return (
             self.has_moving_average_history(timestamp)
             and self.get_moving_average_value(timestamp) <= 0
-            and not self.get_trade_data_for_moving_average(timestamp)
-            .exclude(ok=True)
-            .exists()
         )
 
     def should_aggregate_candle(self, data: dict) -> bool:

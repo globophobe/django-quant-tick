@@ -9,7 +9,7 @@ from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import Count, F, Max, OuterRef, Q, Subquery, Sum
+from django.db.models import F, Max, OuterRef, Q, Subquery, Sum
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
@@ -261,8 +261,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         A marked series rebuilds through its previous checkpoint before clearing
         the request in the replacement transaction. Automatic repairs finish that
         history before attempting a later append. Failed or interrupted rebuilds
-        retain both the request and the saved candle data. Callbacks may skip
-        short missing partitions; later inserts mark those periods for rebuilding.
+        retain both the request and the saved candle data. Trade validation status
+        is diagnostic: repairs and appends both use the available trades. Callbacks
+        may skip short missing partitions; later inserts mark them for rebuilding.
         A stricter command must retain a repair if it cannot rebuild a day that
         the callback can process. Legacy repairs select that same connected
         prefix, while explicit retries also retain their requested earlier bound.
@@ -445,13 +446,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
                             BigDecimalField("total"),
                         )
                     ),
-                    unverified=Count("pk", filter=Q(ok=False) | Q(ok__isnull=True)),
                 )
-                activity[key] = (
-                    Decimal(0)
-                    if totals["unverified"]
-                    else totals["total"] or Decimal(0)
-                )
+                activity[key] = totals["total"] or Decimal(0)
             return activity[key] > 0
 
         for pk, date_from, config, history_from, first_timestamp in candidates:
@@ -843,9 +839,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
     ) -> Generator[tuple[datetime, datetime, TradeData], None, None]:
         """Yield eligible slices until a gap exceeds max_gap.
 
-        Repairs require verified source partitions before replacing saved output.
-        A retry also preserves output when affected warmup is unavailable.
-        An unrelated skipped day or a verified quiet callback warmup may produce
+        Trade validation status does not gate aggregation, including repairs.
+        A retry preserves output when affected warmup is unavailable.
+        An unrelated skipped day or a quiet callback warmup may produce
         no candles; report that inspected slice to the caller's completion check.
         """
         max_ts_to = get_min_time(get_current_time(), value="1min")
@@ -859,7 +855,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     (1, 60, 1440),
                 )
                 .order_by("timestamp")
-                .only("timestamp", "frequency", "ok", *list(FileData))
+                .only("timestamp", "frequency", *list(FileData))
             )
             expected_from = timestamp_from
             for obj in queryset.iterator(chunk_size=100):
@@ -897,14 +893,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 td_from = max(obj_from, expected_from)
                 td_to = min(obj_to, ts_to, max_ts_to)
                 if td_from < td_to:
-                    if (
-                        require_all
-                        and self.rebuild_from is not None
-                        and obj.ok is not True
-                    ):
-                        raise ValueError(
-                            "Candle repair cannot aggregate an unverified trade partition"
-                        )
                     if self.can_aggregate(td_from, td_to, max_gap=max_gap):
                         yield td_from, td_to, obj
                     else:

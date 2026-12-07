@@ -33,10 +33,10 @@
 
 - Trust exchange-reported market data. Preserve reported prices, quantities, funding rates, and timestamps using the venue's documented units and conventions.
 - Do not reject, clamp, rewrite, or discard an observation merely because its values look implausible or contradictory. This includes inconsistent OHLC, zero or negative numeric values, and unusual timestamps. Additional data-quality filters require an explicit user request.
-- Focus fixes and reviews on errors DQT introduces: incorrect decoding or units, wrong market attribution, incomplete pagination, wrong fetch windows, incorrect aggregation, and loss or alteration of stored data.
+- Focus fixes and reviews on errors this project introduces: incorrect decoding or units, wrong market attribution, incomplete pagination, wrong fetch windows, incorrect aggregation, and loss or alteration of stored data.
 - Validate the response structure and fields needed to interpret the requested data. An API error, undecodable response, or incomplete fetch must not become an empty successful result that authorizes deleting saved history.
-- Validate DQT-derived data and reconstructed state against the authoritative venue inputs. Resampling, compaction, cleanup, and retries must preserve the observations and coverage they claim to replace.
-- A synthetic implausible exchange value alone is not evidence of a DQT defect. Demonstrate what DQT gets wrong when interpreting, transforming, or persisting the data; do not introduce speculative upstream-data policing as a fix.
+- Validate derived data and reconstructed state against the authoritative venue inputs. Resampling, compaction, cleanup, and retries must preserve the observations and coverage they claim to replace.
+- A synthetic implausible exchange value alone is not evidence of an implementation defect. Demonstrate what the implementation gets wrong when interpreting, transforming, or persisting the data; do not introduce speculative upstream-data policing as a fix.
 
 ## Symbol and Candle Configuration
 
@@ -47,6 +47,9 @@
 
 ## Trade Repair and Candle Rebuilding
 
+- Trade collection and candle generation are best effort. `TradeData.ok` records validation for diagnostics and trade retries; `ok=False` or `ok=None` must not by itself block initial candles, appends, adaptive warmups, or pending rebuilds.
+- Repairs use the same available-data policy as ordinary generation, including the existing callback gap allowance. A successful rebuild may use incomplete or unverified trades and clear its request; a later trade correction must request another rebuild. Validation status alone must not raise a candle-task error or trigger backoff.
+- Preserve atomic replacement on actual failures such as unreadable input, an interrupted write, or a gap beyond the caller's supported allowance. Validation mismatches alone are not such failures. Adaptive candles still require enough warmup history and a positive calculated threshold; a nonpositive threshold emits no candles and retains a checkpoint for later corrections.
 - Trade collection owns invalidation. Historical inserts and replacements affecting processed candle history must record the earliest pending rebuild in the same transaction as the trade write. This includes filling missing partitions and repairing `ok=None` or `ok=False` partitions. All supported trade writers must use this handoff.
 - Commands and scheduled callbacks consume the same persisted rebuild request. Rebuild the affected history before clearing it; preserve existing candles, checkpoints, and the request until replacement commits. Do not infer the need to rebuild from whether an old failed row still exists.
 - A repair may extend beyond an individual command's dates. Producing additional correct candles during that repair is not itself a defect and does not require new command-range restrictions.
@@ -57,6 +60,7 @@
 
 ## Code Style
 
+- Prefer "this project" in documentation and docstrings; reserve the package name for commands or identifiers that require it. Keep documentation self-contained without referring to downstream projects.
 - Keep code concise and readable.
 - Prefer minimal comments.
 - Keep imports at the top of the file.

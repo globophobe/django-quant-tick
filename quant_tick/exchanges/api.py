@@ -507,7 +507,7 @@ def exchange_candles(
     covered window, respecting each native candle's own closing boundary.
     A Hyperliquid fallback with a known unfinished native replacement is refreshed
     once that native close is included. Fetch markers stop at provider coverage.
-    DQT-resampled intervals use their fixed grid and exclude unfinished buckets.
+    Resampled intervals use their fixed grid and exclude unfinished buckets.
     """
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:

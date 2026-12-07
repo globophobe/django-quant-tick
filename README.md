@@ -25,6 +25,11 @@ A database, preferably PostgreSQL, is required. Data is saved to the database af
 
 Candles are aggregated at 1 minute intervals, and validated with the exchange's historical candle API.
 
+Collection and candle generation are best effort. Failed or unavailable trade
+validation remains recorded for diagnostics and later retries; it does not block
+candle generation or rebuilding from the available trades. Later trade corrections
+rebuild those candles again. Actual read/write failures still preserve saved output.
+
 Trade collection and retries record a pending rebuild on each candle series that
 has already processed the affected period, including previously missing or
 unverified partitions. The next candle command or scheduled callback rebuilds the
