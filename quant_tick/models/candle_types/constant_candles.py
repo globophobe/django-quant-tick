@@ -65,14 +65,29 @@ class ConstantCandle(Candle):
         return data
 
     def get_rollback_state(self, timestamp, restart, data):
+        """Keep a prior period's pending totals until its boundary candle is saved."""
         if self.should_reset_cache(timestamp, data):
             restart = parse_datetime(
                 self.get_cache_reset_period(
                     timestamp.date(), self.json_data["cache_reset"]
                 )
             )
+            pending = data.get("next")
+            if (
+                pending
+                and not CandleData.objects.filter(
+                    candle=self, timestamp=pending["timestamp"], incomplete=True
+                ).exists()
+            ):
+                # Let the normal boundary flush emit the still-open prior period.
+                return restart, data
             data = self.get_initial_cache(restart)
         return restart, data
+
+    def get_retry_timestamp_delete_from(self, timestamp_from, cache_data):
+        if self.should_reset_cache(timestamp_from, cache_data or {}):
+            return timestamp_from
+        return super().get_retry_timestamp_delete_from(timestamp_from, cache_data)
 
     def get_retry_cache(self, timestamp_from, timestamp_to):
         cache = super().get_retry_cache(timestamp_from, timestamp_to)

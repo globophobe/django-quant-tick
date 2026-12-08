@@ -460,9 +460,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
             if history_from is not None
             else self.get_repair_start(timestamp, max_gap=MAX_CALLBACK_CANDLE_GAP)
         )
-        anchor = self.get_history_anchor()
-        if anchor is not None:
-            start = max(start, min(timestamp, anchor[1]))
+        # The first checkpoint records a usable start inside this series;
+        # unrelated trades before the requested range cannot move it backward.
+        start = max(start, min(timestamp, first.timestamp))
         timestamp = max(timestamp, start)
         previous = self.get_retry_cache(timestamp, timestamp)
         if previous:
@@ -473,6 +473,17 @@ class Candle(AbstractCodeName, PolymorphicModel):
             # Retain the initial state and original phase when no earlier
             # checkpoint survives, including a compacted first day.
             data = self.get_initial_cache(start)
+        if "window" in self.json_data and not data.get("next"):
+            following = (
+                CandleCache.objects.filter(candle=self, timestamp__gte=restart)
+                .order_by("timestamp")
+                .values_list("timestamp", flat=True)
+                .first()
+            )
+            if following is not None:
+                # Independent fixed windows may have been collected after a gap.
+                restart = max(restart, min(timestamp, following))
+                data["next_timestamp"] = self.get_window_start(restart)
         restart, data = self.get_rollback_state(timestamp, restart, data)
         if history_from is not None:
             data["history_from"] = history_from

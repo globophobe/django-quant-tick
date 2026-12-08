@@ -172,7 +172,7 @@ class TimeBasedTwoHourFrequencyCandleTest(
 class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, TestCase):
     window = "1h"
 
-    def test_retry_initialize_uses_cache_ending_before_retry_start(
+    def test_retry_initialize_resumes_available_source_after_its_cache(
         self, mock_get_current_time
     ):
         TradeData.objects.create(
@@ -201,7 +201,7 @@ class TimeBasedHourlyCacheTest(BaseHourIteratorTest, BaseTimeBasedCandleTest, Te
             retry=True,
         )
 
-        self.assertEqual(timestamp_from, retry_from)
+        self.assertEqual(timestamp_from, self.one_hour_from_now)
         self.assertEqual(timestamp_to, self.three_hours_from_now)
         self.assertEqual(
             data, {"cache": "before", "next_timestamp": self.one_hour_from_now}
