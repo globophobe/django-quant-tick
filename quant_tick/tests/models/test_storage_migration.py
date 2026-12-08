@@ -1,0 +1,129 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TransactionTestCase
+
+
+class StorageMigrationTest(TransactionTestCase):
+    def test_upgrade_from_0012_preserves_saved_history_and_adds_storage_indexes(self):
+        old = [("quant_tick", "0012_phoenix_risk_parameters")]
+        new = [("quant_tick", "0013_trade_paths_and_candle_indexes")]
+        executor = MigrationExecutor(connection)
+        executor.migrate(old)
+        apps = executor.loader.project_state(old).apps
+        names = (
+            "Symbol",
+            "Candle",
+            "CandleCache",
+            "CandleData",
+            "TradeData",
+            "ExchangeCandleData",
+        )
+        models = {name: apps.get_model("quant_tick", name) for name in names}
+        start = datetime(2026, 1, 5, tzinfo=UTC)
+        try:
+            symbol = models["Symbol"].objects.create(
+                code_name="migration-symbol",
+                exchange="hyperliquid",
+                api_symbol="BTC",
+                symbol_type="perpetual",
+            )
+            candle = models["Candle"].objects.create(
+                code_name="migration-candle",
+                symbol=symbol,
+                date_from=start.date(),
+                json_data={"sample_type": "ticks", "target_value": 3},
+            )
+            models["CandleCache"].objects.create(
+                candle=candle,
+                timestamp=start,
+                frequency=1440,
+                json_data={
+                    "sample_value": 2,
+                    "next": {
+                        "timestamp": start,
+                        "open": Decimal(40),
+                        "close": Decimal(50),
+                        "ticks": 2,
+                    },
+                },
+            )
+            for opening, closing in ((10, 30), (40, 50)):
+                models["CandleData"].objects.create(
+                    candle=candle,
+                    timestamp=start,
+                    open=opening,
+                    close=closing,
+                    high=closing,
+                    low=opening,
+                    volume=60,
+                    buy_volume=60,
+                    notional=3,
+                    buy_notional=3,
+                    ticks=3,
+                    buy_ticks=3,
+                    realized_variance=0,
+                )
+            trade = models["TradeData"].objects.create(
+                symbol=symbol,
+                timestamp=start,
+                frequency=1440,
+                ok=True,
+                raw_data="raw/existing.parquet",
+                aggregated_data="aggregated/existing.parquet",
+                filtered_data="filtered/existing.parquet",
+                json_data={"candle": {"ticks": 8, "notional": Decimal(8)}},
+            )
+            models["ExchangeCandleData"].objects.create(
+                symbol=symbol,
+                timestamp=start,
+                frequency=60,
+                open=100,
+                high=110,
+                low=90,
+                close=105,
+                json_data={"_native_close": "2026-01-05T01:00:02+00:00"},
+            )
+            before = {
+                name: list(model.objects.order_by("pk").values())
+                for name, model in models.items()
+            }
+            executor = MigrationExecutor(connection)
+            executor.migrate(new)
+            apps = executor.loader.project_state(new).apps
+            for name, rows in before.items():
+                with self.subTest(model=name):
+                    self.assertEqual(
+                        list(
+                            apps.get_model("quant_tick", name)
+                            .objects.order_by("pk")
+                            .values()
+                        ),
+                        rows,
+                    )
+            upgraded_trade = apps.get_model("quant_tick", "TradeData")
+            row = upgraded_trade.objects.get(pk=trade.pk)
+            for field in ("raw_data", "aggregated_data", "filtered_data"):
+                self.assertEqual(upgraded_trade._meta.get_field(field).max_length, 1024)
+                setattr(row, field, field + "/" + "a" * 900 + ".parquet")
+            row.save()
+            row.refresh_from_db()
+            self.assertGreater(len(row.raw_data.name), 255)
+            with connection.cursor() as cursor:
+                for table, index in (
+                    ("quant_tick_candle_cache", "candle_cache_series_time"),
+                    ("quant_tick_exchange_candle_data", "exchange_candle_native_close"),
+                ):
+                    self.assertTrue(
+                        connection.introspection.get_constraints(cursor, table)[index][
+                            "index"
+                        ]
+                    )
+                columns = connection.introspection.get_table_description(
+                    cursor, "quant_tick_candle"
+                )
+            self.assertNotIn("rebuild_from", {column.name for column in columns})
+        finally:
+            MigrationExecutor(connection).migrate(new)
