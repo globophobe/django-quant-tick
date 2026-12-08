@@ -9,6 +9,7 @@ from quant_tick.constants import Frequency
 from quant_tick.lib import parse_datetime
 
 from ..candles import Candle, CandleCache, CandleData
+from ..trades import TradeData
 
 
 class ConstantCandle(Candle):
@@ -67,7 +68,7 @@ class ConstantCandle(Candle):
     def get_rollback_state(self, timestamp, restart, data):
         """Keep a prior period's pending totals until its boundary candle is saved."""
         if self.should_reset_cache(timestamp, data):
-            restart = parse_datetime(
+            boundary = parse_datetime(
                 self.get_cache_reset_period(
                     timestamp.date(), self.json_data["cache_reset"]
                 )
@@ -79,8 +80,13 @@ class ConstantCandle(Candle):
                     candle=self, timestamp=pending["timestamp"], incomplete=True
                 ).exists()
             ):
+                if TradeData.objects.overlapping(
+                    self.symbol, restart, boundary, (1, 60, 1440)
+                ).exists():
+                    return restart, data
                 # Let the normal boundary flush emit the still-open prior period.
-                return restart, data
+                return boundary, data
+            restart = boundary
             data = self.get_initial_cache(restart)
         return restart, data
 

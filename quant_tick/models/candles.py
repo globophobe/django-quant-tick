@@ -114,7 +114,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 # A zero-length restart already fixes the invalidated boundary.
                 if candle_cache.frequency:
                     cache_end, data = self.get_rollback_state(ts_from, cache_end, data)
-                ts_from = self.get_retry_timestamp_from(ts_from, cache_end)
+                ts_from = self.get_retry_timestamp_from(
+                    ts_from, cache_end, max_gap=max_gap
+                )
             else:
                 ts_from = cache_end
             if retry and (data.get("next") or candle_cache.frequency == 0):
@@ -135,7 +137,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
                     # A compacted checkpoint only describes its terminal state.
                     # Stateful candles cannot restart inside it with empty totals.
                     ts_from = self.get_retry_timestamp_from(
-                        ts_from, min(ts_from, first_cache)
+                        ts_from,
+                        min(ts_from, first_cache),
+                        max_gap=max_gap,
+                        cached=False,
                     )
             data = self.get_initial_cache(ts_from)
         return ts_from, ts_to, data
@@ -146,12 +151,22 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
         retry: bool = False,
     ):
-        """Get candle cache."""
+        """Resume unfinished rollback state before later independent checkpoints."""
         queryset = self.get_cache_queryset().only(
             "timestamp",
             "frequency",
             "json_data",
         )
+        restart = (
+            queryset.filter(
+                frequency=0,
+                timestamp__lte=timestamp_from if retry else timestamp_to,
+            )
+            .order_by("timestamp")
+            .first()
+        )
+        if restart is not None:
+            return restart
         if not retry:
             return (
                 queryset.filter(timestamp__lte=timestamp_to)
@@ -184,7 +199,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
         return {}
 
     def get_retry_timestamp_from(
-        self, timestamp_from: datetime, cache_end: datetime
+        self,
+        timestamp_from: datetime,
+        cache_end: datetime,
+        *,
+        max_gap: timedelta = timedelta(0),
+        cached: bool = True,
     ) -> datetime:
         """Return timestamp for retry."""
         return cache_end
@@ -196,6 +216,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def get_rollback_state(self, timestamp, restart, data):
         """Keep running state unless a configured reset already ended its period."""
         return restart, data
+
+    def get_repair_state(self, timestamp, restart, data):
+        return self.get_rollback_state(timestamp, restart, data)
 
     def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
         pending = (data or {}).get("next", {})
@@ -446,10 +469,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 continue
             ids.append(pk)
         for candle in cls.objects.filter(pk__in=ids).select_related("symbol"):
-            candle.rollback_cache(timestamp)
+            candle.rollback_cache(timestamp, timestamp_to)
 
-    def rollback_cache(self, timestamp):
-        """Retain the checkpoint before changed inputs and discard its dependent tail."""
+    def rollback_cache(self, timestamp, timestamp_to):
+        """Retain reusable state and discard output dependent on changed inputs."""
         Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
         first = CandleCache.objects.filter(candle=self).order_by("timestamp").first()
         if first is None:
@@ -484,17 +507,21 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 # Independent fixed windows may have been collected after a gap.
                 restart = max(restart, min(timestamp, following))
                 data["next_timestamp"] = self.get_window_start(restart)
-        restart, data = self.get_rollback_state(timestamp, restart, data)
+        restart, data = self.get_repair_state(timestamp, restart, data)
         if history_from is not None:
             data["history_from"] = history_from
         delete_from = self.get_retry_timestamp_delete_from(restart, data)
         if "window" in self.json_data:
             delete_from = self.get_window_start(delete_from)
-        self.delete_cache_from_boundary(restart)
-        CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
+        self.delete_dependent_data(restart, timestamp_to, delete_from)
         # The remaining state ends here even when a later explicit retry starts
         # beyond it. A normal append across a gap has no such restart cache.
         self.write_cache(restart, restart, data)
+
+    def delete_dependent_data(self, restart, timestamp_to, delete_from):
+        """Stateful candles depend on every subsequent source partition."""
+        self.delete_cache_from_boundary(restart)
+        CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
 
     def _cache_revision(self):
         return (

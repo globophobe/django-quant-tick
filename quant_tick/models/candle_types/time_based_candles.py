@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 from django.db import transaction
@@ -22,7 +22,7 @@ class TimeBasedCandle(Candle):
     If the available source cannot rebuild a saved window in full,
     its candles and checkpoints remain unchanged. Coarser checkpoints retain
     coverage outside the repair, with their terminal state on the surviving tail.
-    Trade repairs rebuild through the saved checkpoint, including partial windows.
+    Trade repairs invalidate affected windows and retain later independent ones.
     """
 
     def get_trade_candle(
@@ -154,14 +154,37 @@ class TimeBasedCandle(Candle):
         return start, end, data
 
     def get_retry_timestamp_from(
-        self, timestamp_from: datetime, cache_end: datetime
+        self,
+        timestamp_from: datetime,
+        cache_end: datetime,
+        *,
+        max_gap: timedelta = timedelta(0),
+        cached: bool = True,
     ) -> datetime:
         """Resume available intervening trades; keep isolated retries independent."""
-        if cache_end < timestamp_from and TradeData.objects.has_timestamps(
-            self.symbol, cache_end, timestamp_from
+        if (
+            cached
+            and cache_end < timestamp_from
+            and TradeData.objects.connected_start(
+                self.symbol, cache_end, timestamp_from, max_gap=max_gap
+            )
+            <= cache_end + max_gap
         ):
             return cache_end
         return timestamp_from
+
+    def get_repair_state(self, timestamp, restart, data):
+        """Reuse partial totals only within the first changed window."""
+        start = self.get_window_start(timestamp)
+        if start >= restart:
+            return start, self.get_initial_cache(start)
+        return restart, data
+
+    def delete_dependent_data(self, restart, timestamp_to, delete_from):
+        """Preserve fixed windows and checkpoint coverage beyond the changed inputs."""
+        end = self.get_window_start(timestamp_to - timedelta(microseconds=1))
+        end += pd.Timedelta(self.json_data["window"])
+        self.on_retry(restart, end, timestamp_delete_from=delete_from)
 
     def get_max_timestamp_to(
         self, timestamp_from: datetime, timestamp_to: datetime
@@ -254,8 +277,13 @@ class TimeBasedCandle(Candle):
         timestamp_delete_from: datetime | None = None,
     ) -> None:
         """Delete cache and candle data for the retry window."""
-        overlapping = CandleCache.objects.filter(
-            pk__in=self.get_overlapping_cache_ids(timestamp_from, timestamp_to)
+        overlapping = CandleCache.objects.filter(candle=self).filter(
+            Q(pk__in=self.get_overlapping_cache_ids(timestamp_from, timestamp_to))
+            | Q(
+                frequency=0,
+                timestamp__gte=timestamp_from,
+                timestamp__lt=timestamp_to,
+            )
         )
         retained = []
         for cache in overlapping:
