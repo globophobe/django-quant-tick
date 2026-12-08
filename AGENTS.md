@@ -27,6 +27,7 @@
 - `notional` is the physical quantity.
 - `volume` is the quote-value amount.
 - Use `Decimal` for financial calculations.
+- Trade-level realized variance and its endpoint metadata are retired; do not regenerate them or require them for candle collection, compaction, or cleanup.
 - Do not sort or attempt to dedup timestamps, unless exchange APIs are known to return data out of order or with dups.
 
 ## Exchange Data Policy

@@ -27,7 +27,6 @@ from quant_tick.lib import (
     parse_datetime,
     to_utc_datetime,
 )
-from quant_tick.lib.candles import set_variance_prices, variance_prices
 from quant_tick.lib.volume_brackets import parse_volume_brackets
 
 from .base import AbstractCodeName, BigDecimalField, JSONField
@@ -61,7 +60,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         retry: bool = False,
         *,
         max_gap: timedelta = timedelta(0),
-        source_ids: dict[int, datetime] | None = None,
     ) -> tuple[datetime, datetime, dict]:
         """Clamp the requested range to available trade and cache data."""
         timestamp_range = self.symbol.clamp_timestamp_range(
@@ -123,8 +121,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 ts_from = min(ts_from, cache_end)
             data.pop("sources", None)
             data.pop("targets", None)
-            if ts_from < ts_to:
-                self._restore_variance(data, cache_end, max_gap, source_ids)
         else:
             if retry:
                 first_cache = (
@@ -568,50 +564,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             .exists()
         )
 
-    def _restore_variance(self, data, cache_end, max_gap, source_ids):
-        """Fill missing positive-price endpoints in older running totals once.
-
-        Normal checkpoints need no reads. Older mixed-sign OHLC cannot describe
-        these endpoints; use only the pending candle's consumed tail. Trade
-        repairs rewind before this state, so this is not change detection.
-        """
-        pending = data.get("next", {})
-        if "open" not in pending:
-            return
-        try:
-            variance_prices(pending)
-            return
-        except ValueError:
-            pass
-        start = get_min_time(pending["timestamp"], "1min")
-        frames = []
-        processed = start
-        for lower, upper, row in self.iter_all(start, cache_end, max_gap=max_gap):
-            frame = self.get_data_frame(lower, upper, row)
-            if not frame.empty:
-                frames.append(frame)
-            if source_ids is not None:
-                source_ids[row.pk] = row.timestamp + timedelta(minutes=row.frequency)
-            processed = upper
-        if processed < cache_end or not frames:
-            raise ValueError(
-                "Pending candle trades are unavailable; retry from before its checkpoint"
-            )
-        frame = pd.concat(frames, ignore_index=True)
-        counts = (
-            frame.get("totalTicks", frame.get("ticks", pd.Series(1, index=frame.index)))
-            .fillna(1)
-            .iloc[::-1]
-            .cumsum()
-        )
-        count = int(counts.searchsorted(pending["ticks"])) + 1
-        if count > len(frame) or counts.iloc[count - 1] != pending["ticks"]:
-            raise ValueError(
-                "Pending candle trades are incomplete; retry from before its checkpoint"
-            )
-        rebuilt = self._aggregate_candle(frame.iloc[-count:])
-        set_variance_prices(pending, *variance_prices(rebuilt))
-
     def _collect_candles(
         self,
         timestamp_from,
@@ -640,7 +592,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             timestamp_to,
             retry,
             max_gap=max_gap,
-            source_ids=source_ids,
         )
         if min_ts_from >= max_ts_to:
             return
@@ -1138,7 +1089,6 @@ class CandleData(models.Model):
         "buy_notional",
         "ticks",
         "buy_ticks",
-        "realized_variance",
         "incomplete",
     )
 
@@ -1156,9 +1106,6 @@ class CandleData(models.Model):
     buy_notional = BigDecimalField(_("buy notional"))
     ticks = models.PositiveIntegerField(_("ticks"))
     buy_ticks = models.PositiveIntegerField(_("buy ticks"))
-    realized_variance = BigDecimalField(
-        _("realized variance"),
-    )
     incomplete = models.BooleanField(_("incomplete"), default=False)
     extra_data = JSONField(_("extra data"), default=dict)
     objects = CandleDataManager()

@@ -98,19 +98,7 @@ class CandleTest(SimpleTestCase):
 
         self.assertEqual(result["timestamp"], custom_ts)
 
-    def test_realized_variance_single_trade(self):
-        df = self.get_data_frame(prices=[100])
-        result = aggregate_candle(df)
-
-        self.assertEqual(result["realizedVariance"], Decimal(0))
-
-    def test_realized_variance_multiple_trades(self):
-        df = self.get_data_frame(prices=[100, 110, 105])
-        result = aggregate_candle(df)
-
-        self.assertGreater(result["realizedVariance"], Decimal(0))
-
-    def test_realized_variance_ignores_non_positive_prices_across_cache_segments(self):
+    def test_merging_cache_segments_preserves_signed_prices(self):
         for prices in (
             [90, 0, 110],
             [0, 90, 0, 110, 0],
@@ -126,15 +114,7 @@ class CandleTest(SimpleTestCase):
                         json.dumps(cache, cls=QuantTickEncoder), cls=QuantTickDecoder
                     )
                     result = get_next_cache(df.iloc[split:], cache)["next"]
-                    self.assertAlmostEqual(
-                        float(result["realizedVariance"]),
-                        float(expected["realizedVariance"]),
-                        places=14,
-                    )
-                    self.assertEqual(
-                        {k: v for k, v in result.items() if k != "realizedVariance"},
-                        {k: v for k, v in expected.items() if k != "realizedVariance"},
-                    )
+                    self.assertEqual(result, expected)
 
     def test_round_volume_filtering(self):
         df = self.get_data_frame(
@@ -457,7 +437,6 @@ class MergeCacheTest(SimpleTestCase):
             "roundBuyNotional": Decimal(600),
             "roundNotionalSumVolume": Decimal(10),
             "roundBuyNotionalSumVolume": Decimal(6),
-            "realizedVariance": Decimal("0.001"),
         }
 
     def test_merge_preserves_open(self):
@@ -519,23 +498,6 @@ class MergeCacheTest(SimpleTestCase):
             result["roundBuyNotionalSumVolume"],
             Decimal(12),
         )
-
-    def test_merge_realized_variance_with_cross_segment(self):
-        previous = self.get_candle_data(
-            Decimal(100), Decimal(105), Decimal(98), Decimal(102)
-        )
-        current = self.get_candle_data(
-            Decimal(103),
-            Decimal(110),
-            Decimal(101),
-            Decimal(108),
-            timestamp=datetime(2024, 1, 1, 0, 1, tzinfo=UTC),
-        )
-
-        result = merge_cache(previous, current)
-
-        expected_min = Decimal("0.001") + Decimal("0.001")
-        self.assertGreater(result["realizedVariance"], expected_min)
 
     def test_merge_without_round_keys(self):
         previous = self.get_candle_data(

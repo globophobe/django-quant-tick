@@ -11,7 +11,6 @@ from quant_tick.lib import (
     aggregate_candle,
     get_current_time,
     get_min_time,
-    is_decimal_close,
     merge_cache,
 )
 from quant_tick.models import CandleData, TimeBasedCandle, TradeData
@@ -69,7 +68,7 @@ class TimeBasedCandleFastPathTest(BaseWriteTradeDataTest, TestCase):
             data = candle.get_trade_candle(self.day_from, self.one_day_from, trade_data)
 
         self.assertEqual(data, payload)
-        for missing in ("realizedVariance", "roundVolume", "roundBuyNotionalSumVolume"):
+        for missing in ("roundVolume", "roundBuyNotionalSumVolume"):
             with (
                 self.subTest(missing=missing),
                 patch.object(
@@ -246,9 +245,6 @@ class TimeBasedCandleFastPathTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(stored.buy_notional, expected["buyNotional"])
         self.assertEqual(stored.ticks, expected["ticks"])
         self.assertEqual(stored.buy_ticks, expected["buyTicks"])
-        self.assertTrue(
-            is_decimal_close(stored.realized_variance, expected["realizedVariance"])
-        )
         self.assertEqual(
             stored.extra_data,
             {

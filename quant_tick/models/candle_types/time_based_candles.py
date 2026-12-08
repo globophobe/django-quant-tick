@@ -8,7 +8,6 @@ from pandas import DataFrame
 
 from quant_tick.constants import Frequency
 from quant_tick.lib import filter_by_timestamp, iter_chunks, parse_datetime
-from quant_tick.lib.candles import variance_prices
 
 from ..candles import Candle, CandleCache, CandleData
 from ..trades import TradeData
@@ -47,7 +46,6 @@ class TimeBasedCandle(Candle):
             return None
         payload = trade_data.json_data["candle"]
         if not {
-            "realizedVariance",
             "roundVolume",
             "roundBuyVolume",
             "roundVolumeSumNotional",
@@ -57,10 +55,6 @@ class TimeBasedCandle(Candle):
             "roundNotionalSumVolume",
             "roundBuyNotionalSumVolume",
         }.issubset(payload):
-            return None
-        try:
-            variance_prices(payload)
-        except ValueError:
             return None
         trade_source = trade_data.get_candle_source_data()
         if trade_source != self.json_data["source_data"]:

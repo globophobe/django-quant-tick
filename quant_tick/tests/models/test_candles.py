@@ -55,7 +55,7 @@ class CandleDataFrameTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(all(data_frame.columns == df.columns))
         self.assertTrue(all(data_frame == df))
 
-    def test_legacy_variance_summaries_rebuild_and_resume_from_trades(self):
+    def test_signed_prices_survive_rebuilds_and_cache_resumes(self):
         start = self.timestamp_from
         end = start + pd.Timedelta(days=1)
         for hour, prices in enumerate(((0, 90), (110,))):
@@ -118,17 +118,16 @@ class CandleDataFrameTest(BaseWriteTradeDataTest, TestCase):
                 candle.candles(
                     start, start + pd.Timedelta(hours=1) if mode == "resume" else end
                 )
-                for row in TradeData.objects.filter(
-                    symbol=self.symbol, json_data__isnull=False
-                ):
-                    row.json_data["candle"].pop("varianceOpen", None)
-                    row.json_data["candle"].pop("varianceClose", None)
-                    row.save(update_fields=["json_data"])
                 if mode == "resume":
-                    cache = CandleCache.objects.get(candle=candle)
-                    cache.json_data["next"].pop("varianceOpen", None)
-                    cache.save(update_fields=["json_data"])
-                    candle.candles(start + pd.Timedelta(hours=1), end)
+
+                    def unconsumed_source(
+                        row, field, read_frame=TradeData.get_data_frame
+                    ):
+                        self.assertNotEqual(row.timestamp, start)
+                        return read_frame(row, field)
+
+                    with patch.object(TradeData, "get_data_frame", unconsumed_source):
+                        candle.candles(start + pd.Timedelta(hours=1), end)
                 elif mode.startswith("failed"):
                     before = list(CandleData.objects.filter(candle=candle).values())
                     caches = list(CandleCache.objects.filter(candle=candle).values())
@@ -159,9 +158,7 @@ class CandleDataFrameTest(BaseWriteTradeDataTest, TestCase):
                     candle.candles(start, end, retry=True)
                 result = CandleData.objects.get(candle=candle)
                 self.assertEqual((result.open, result.close), (0, 110))
-                self.assertAlmostEqual(
-                    float(result.realized_variance), 0.040268728, places=8
-                )
+                self.assertEqual((result.high, result.low, result.ticks), (110, 0, 3))
 
 
 class CandleVolumeBracketsTest(BaseWriteTradeDataTest, TestCase):

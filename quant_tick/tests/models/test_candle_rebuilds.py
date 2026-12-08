@@ -207,15 +207,6 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
             },
         )
 
-    def legacy(self, candle, at):
-        row = CandleCache.objects.get(candle=candle, timestamp=at)
-        row.json_data.pop("sources", None)
-        state = row.json_data["next"]
-        self.assertIn("varianceOpen", state)
-        state.pop("varianceOpen", None)
-        state.pop("varianceClose", None)
-        row.save(update_fields=["json_data"])
-
     def test_adaptive_retry_preserves_days_without_rebuildable_warmup(self):
         symbol = self.get_symbol(save_raw=True)
         candle = AdaptiveCandle.objects.create(
@@ -240,7 +231,7 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
             candle.candles(DAY, DAY + 2 * day, retry=True)
         self.assertEqual(list(CandleData.objects.filter(candle=candle).values()), saved)
 
-    def test_completed_constant_bars_survive_nonretry_read_of_historical_legacy_cache(
+    def test_completed_constant_bars_survive_nonretry_read_of_historical_cache(
         self,
     ):
         symbol = self.get_symbol(save_raw=True)
@@ -253,7 +244,6 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
             CandleData.objects.filter(candle=candle).values_list("timestamp", "close")
         )
         self.assertEqual([x[1] for x in saved], [100, 110])
-        self.legacy(candle, DAY + MINUTE)
         collect_derived(candle, DAY, DAY + MINUTE)
         self.assertEqual(
             list(
@@ -264,35 +254,30 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
             saved,
         )
 
-    def test_legacy_constant_restart_preserves_series_start_and_threshold(self):
-        for old_cache in (False, True):
-            with self.subTest(old_cache=old_cache):
-                symbol = self.get_symbol(api_symbol=str(old_cache), save_raw=True)
-                candle = self.threshold(symbol, 3)
-                for i, prices in enumerate(([50], [0, 90], [110])):
-                    ts = DAY + i * MINUTE
-                    write(symbol, ts, MINUTE, ticks(prices, start=ts))
-                collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
-                self.assertEqual(CandleData.objects.filter(candle=candle).count(), 0)
-                if old_cache:
-                    self.legacy(candle, DAY + MINUTE)
-                collect_derived(candle, DAY + 2 * MINUTE, DAY + 3 * MINUTE)
-                self.assertEqual(
-                    list(
-                        CandleData.objects.filter(candle=candle).values_list(
-                            "timestamp", "close"
-                        )
-                    ),
-                    [(DAY + MINUTE, 110)],
+    def test_constant_restart_preserves_series_start_and_threshold(self):
+        symbol = self.get_symbol(save_raw=True)
+        candle = self.threshold(symbol, 3)
+        for i, prices in enumerate(([50], [0, 90], [110])):
+            ts = DAY + i * MINUTE
+            write(symbol, ts, MINUTE, ticks(prices, start=ts))
+        collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 0)
+        collect_derived(candle, DAY + 2 * MINUTE, DAY + 3 * MINUTE)
+        self.assertEqual(
+            list(
+                CandleData.objects.filter(candle=candle).values_list(
+                    "timestamp", "close"
                 )
+            ),
+            [(DAY + MINUTE, 110)],
+        )
 
-    def test_legacy_partial_uses_its_own_trades_at_a_shared_timestamp(self):
+    def test_partial_uses_its_own_trades_at_a_shared_timestamp(self):
         symbol = self.get_symbol(save_raw=True)
         candle = self.threshold(symbol, 3)
         write(symbol, DAY, MINUTE, ticks([100, 100, 100, 0, 90], offsets=[0] * 5))
         write(symbol, DAY + MINUTE, MINUTE, ticks([110], start=DAY + MINUTE))
         collect_derived(candle, DAY, DAY + MINUTE)
-        self.legacy(candle, DAY)
         collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
         self.assertEqual(
             list(
@@ -303,37 +288,33 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
             [(100, 100, 3), (0, 110, 3)],
         )
 
-    def test_legacy_resume_with_an_earlier_gap_and_all_recent_source_available(self):
+    def test_resume_with_an_earlier_gap_and_all_recent_source_available(self):
         recent = DAY + 2 * HOUR
-        for old_cache in (False, True):
-            with self.subTest(old_cache=old_cache):
-                symbol = self.get_symbol(api_symbol=str(old_cache), save_raw=True)
-                candle = TimeBasedCandle.objects.create(
-                    symbol=symbol,
-                    json_data={"source_data": FileData.RAW, "window": "2min"},
-                )
-                for index, prices in (
-                    (0, [100]),
-                    (1, [101]),
-                    (120, [0, 90]),
-                    (121, [110]),
-                ):
-                    at = DAY + index * MINUTE
-                    write(symbol, at, MINUTE, ticks(prices, start=at))
-                collect_derived(candle, DAY, DAY + 2 * MINUTE)
-                collect_derived(candle, recent, recent + MINUTE, retry=True)
-                if old_cache:
-                    self.legacy(candle, recent)
-                try:
-                    collect_derived(candle, recent + MINUTE, recent + 2 * MINUTE)
-                    error = None
-                except ValueError as exc:
-                    error = str(exc)
-                collect_derived(candle, recent, recent + 2 * MINUTE, retry=True)
-                self.assertEqual(
-                    CandleData.objects.get(candle=candle, timestamp=recent).ticks, 3
-                )
-                self.assertIsNone(error)
+        symbol = self.get_symbol(save_raw=True)
+        candle = TimeBasedCandle.objects.create(
+            symbol=symbol,
+            json_data={"source_data": FileData.RAW, "window": "2min"},
+        )
+        for index, prices in (
+            (0, [100]),
+            (1, [101]),
+            (120, [0, 90]),
+            (121, [110]),
+        ):
+            at = DAY + index * MINUTE
+            write(symbol, at, MINUTE, ticks(prices, start=at))
+        collect_derived(candle, DAY, DAY + 2 * MINUTE)
+        collect_derived(candle, recent, recent + MINUTE, retry=True)
+        try:
+            collect_derived(candle, recent + MINUTE, recent + 2 * MINUTE)
+            error = None
+        except ValueError as exc:
+            error = str(exc)
+        collect_derived(candle, recent, recent + 2 * MINUTE, retry=True)
+        self.assertEqual(
+            CandleData.objects.get(candle=candle, timestamp=recent).ticks, 3
+        )
+        self.assertIsNone(error)
 
     def test_retry_strictly_before_first_trade_preserves_future_state(self):
         symbol = self.get_symbol(save_raw=True)
@@ -375,7 +356,6 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
                 )
                 write(symbol, DAY + MINUTE, MINUTE, ticks([120], start=DAY + MINUTE))
                 collect_derived(candle, DAY, DAY + MINUTE)
-                self.legacy(candle, DAY)
                 write(symbol, DAY, MINUTE, ticks(after))
                 collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
                 result = CandleData.objects.get(candle=candle)
@@ -383,34 +363,28 @@ class CandleRebuildTest(BaseSymbolTest, TestCase):
                     (result.open, result.ticks), (after[0], len(after) + 1)
                 )
 
-    def test_legacy_callback_recovery_keeps_supported_gap_tolerance(self):
-        results = []
-        for legacy in (False, True):
-            symbol = self.get_symbol(save_raw=True)
-            candle = TimeBasedCandle.objects.create(
-                symbol=symbol,
-                json_data={"source_data": FileData.RAW, "window": "4min"},
-            )
-            for i, prices in ((0, [0, 90]), (2, [100]), (3, [110])):
-                at = DAY + i * MINUTE
-                write(symbol, at, MINUTE, ticks(prices, start=at))
-            candle.candles(DAY, DAY + 3 * MINUTE, max_gap=MAX_CALLBACK_CANDLE_GAP)
-            if legacy:
-                self.legacy(candle, DAY + 2 * MINUTE)
-            candle.candles(
-                DAY + 3 * MINUTE, DAY + 4 * MINUTE, max_gap=MAX_CALLBACK_CANDLE_GAP
-            )
-            fields = ("open", "close", "ticks", "realized_variance")
-            actual = CandleData.objects.filter(candle=candle).values_list(*fields).get()
-            candle.candles(
-                DAY, DAY + 4 * MINUTE, retry=True, max_gap=MAX_CALLBACK_CANDLE_GAP
-            )
-            self.assertEqual(
-                CandleData.objects.filter(candle=candle).values_list(*fields).get(),
-                actual,
-            )
-            results.append(actual)
-        self.assertEqual(results[0], results[1])
+    def test_callback_resume_keeps_supported_gap_tolerance(self):
+        symbol = self.get_symbol(save_raw=True)
+        candle = TimeBasedCandle.objects.create(
+            symbol=symbol,
+            json_data={"source_data": FileData.RAW, "window": "4min"},
+        )
+        for i, prices in ((0, [0, 90]), (2, [100]), (3, [110])):
+            at = DAY + i * MINUTE
+            write(symbol, at, MINUTE, ticks(prices, start=at))
+        candle.candles(DAY, DAY + 3 * MINUTE, max_gap=MAX_CALLBACK_CANDLE_GAP)
+        candle.candles(
+            DAY + 3 * MINUTE, DAY + 4 * MINUTE, max_gap=MAX_CALLBACK_CANDLE_GAP
+        )
+        fields = ("open", "close", "ticks")
+        actual = CandleData.objects.filter(candle=candle).values_list(*fields).get()
+        candle.candles(
+            DAY, DAY + 4 * MINUTE, retry=True, max_gap=MAX_CALLBACK_CANDLE_GAP
+        )
+        self.assertEqual(
+            CandleData.objects.filter(candle=candle).values_list(*fields).get(),
+            actual,
+        )
 
 
 @override_settings(
@@ -2042,7 +2016,7 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         collect_derived(candle, DAY, DAY + 15 * MINUTE, retry=True)
         self.assertEqual(list(candle.get_candle_data()), result)
 
-    def test_legacy_fixed_pending_window_is_independent_of_request_start(self):
+    def test_fixed_pending_window_is_independent_of_request_start(self):
         sym, candle = self.model(TimeBasedCandle, window="2h")
         write(
             sym,
@@ -2053,8 +2027,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         collect_derived(candle, DAY, DAY + 3 * HOUR)
         cache = CandleCache.objects.get(candle=candle)
         cache.json_data.pop("sources", None)
-        cache.json_data["next"].pop("varianceOpen", None)
-        cache.json_data["next"].pop("varianceClose", None)
         cache.save(update_fields=["json_data"])
         collect_derived(candle, DAY, DAY + 4 * HOUR)
         result = list(candle.get_candle_data())
@@ -2081,8 +2053,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         self.assertEqual([row["ticks"] for row in result], [3, 3, 3])
         first = CandleCache.objects.get(candle=candle, timestamp=DAY)
         first.json_data.pop("sources", None)
-        first.json_data["next"].pop("varianceOpen", None)
-        first.json_data["next"].pop("varianceClose", None)
         first.save(update_fields=["json_data"])
         collect_derived(candle, DAY + MINUTE, DAY + 3 * MINUTE, retry=True)
         self.assertEqual(list(candle.get_candle_data()), result)
@@ -2110,8 +2080,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         candle.candles(midnight - 3 * MINUTE, midnight + MINUTE, max_gap=MINUTE)
         cache = CandleCache.objects.get(candle=candle, timestamp=midnight)
         cache.json_data.pop("sources", None)
-        cache.json_data["next"].pop("varianceOpen", None)
-        cache.json_data["next"].pop("varianceClose", None)
         cache.save(update_fields=["json_data"])
         collect_derived(candle, midnight + MINUTE, midnight + 2 * MINUTE)
         result = self.state(candle)
@@ -2128,8 +2096,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         candle.candles(DAY, DAY + 3 * MINUTE, max_gap=MINUTE)
         cache = CandleCache.objects.get(candle=candle, timestamp=DAY + 2 * MINUTE)
         cache.json_data.pop("sources", None)
-        cache.json_data["next"].pop("varianceOpen", None)
-        cache.json_data["next"].pop("varianceClose", None)
         cache.save(update_fields=["json_data"])
         candle.candles(DAY + 3 * MINUTE, DAY + 4 * MINUTE, max_gap=MINUTE)
         for minute, price in ((1, 200), (4, 500)):
@@ -2252,7 +2218,7 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                 collect_derived(c, DAY, DAY + 24 * HOUR, retry=True)
                 self.assertEqual(self.state(c), result)
 
-    def test_fixed_repairs_and_legacy_resume_keep_the_series_phase(self):
+    def test_fixed_repairs_and_resume_keep_the_series_phase(self):
         sym, candle = self.model(TimeBasedCandle, window="4h")
         write(
             sym,
@@ -2263,8 +2229,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         collect_derived(candle, DAY + HOUR, DAY + 2 * HOUR)
         cache = CandleCache.objects.get(candle=candle)
         cache.json_data.pop("sources", None)
-        cache.json_data["next"].pop("varianceOpen", None)
-        cache.json_data["next"].pop("varianceClose", None)
         cache.save(update_fields=["json_data"])
         collect_derived(candle, DAY + 2 * HOUR, DAY + 13 * HOUR)
         self.assertEqual(self.state(candle)[0][:3], (DAY + HOUR, 3, 100))
@@ -2348,8 +2312,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         collect_derived(c, DAY, DAY + 2 * MINUTE)
         cache = CandleCache.objects.get(candle=c)
         cache.json_data.pop("sources", None)
-        cache.json_data["next"].pop("varianceOpen", None)
-        cache.json_data["next"].pop("varianceClose", None)
         cache.save(update_fields=["json_data"])
         for minute in [0, *range(2, 60)]:
             at = DAY + minute * MINUTE
@@ -2362,8 +2324,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         write(sym, DAY + MINUTE, MINUTE, ticks([100], start=DAY + MINUTE))
         collect_derived(candle, DAY + MINUTE, DAY + 2 * MINUTE)
         cache = CandleCache.objects.get(candle=candle)
-        cache.json_data["next"].pop("varianceOpen", None)
-        cache.json_data["next"].pop("varianceClose", None)
         cache.save(update_fields=["json_data"])
         for minute, price in ((0, 500), (2, 200), (3, 300), (4, 400), (5, 600)):
             at = DAY + minute * MINUTE
@@ -2457,8 +2417,8 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
         self.assertEqual(self.state(candle), result)
 
     def test_pending_threshold_source_prefix(self):
-        for preceding_file, legacy in ((False, False), (True, False), (False, True)):
-            with self.subTest(preceding_file=preceding_file, legacy=legacy):
+        for preceding_file in (False, True):
+            with self.subTest(preceding_file=preceding_file):
                 sym, c = self.model(
                     ConstantCandle, sample_type="notional", target_value=3
                 )
@@ -2472,12 +2432,6 @@ class CandleCheckpointInputsTest(BaseSymbolTest, TestCase):
                     )
                     end = DAY + MINUTE
                 collect_derived(c, DAY, end)
-                if legacy:
-                    cache = CandleCache.objects.get(candle=c)
-                    cache.json_data.pop("sources", None)
-                    cache.json_data["next"].pop("varianceOpen", None)
-                    cache.json_data["next"].pop("varianceClose", None)
-                    cache.save(update_fields=["json_data"])
                 prices = [10, 20, 30, 35] if preceding_file else [10, 20, 30, 35, 40]
                 write(
                     sym,

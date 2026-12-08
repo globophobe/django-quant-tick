@@ -7,9 +7,9 @@ from django.test import TransactionTestCase
 
 
 class StorageMigrationTest(TransactionTestCase):
-    def test_upgrade_from_0012_preserves_saved_history_and_adds_storage_indexes(self):
+    def test_upgrade_from_0012_preserves_candles_and_updates_storage_schema(self):
         old = [("quant_tick", "0012_phoenix_risk_parameters")]
-        new = [("quant_tick", "0013_trade_paths_and_candle_indexes")]
+        new = [("quant_tick", "0014_remove_candledata_realized_variance")]
         executor = MigrationExecutor(connection)
         executor.migrate(old)
         apps = executor.loader.project_state(old).apps
@@ -64,7 +64,7 @@ class StorageMigrationTest(TransactionTestCase):
                     buy_notional=3,
                     ticks=3,
                     buy_ticks=3,
-                    realized_variance=0,
+                    realized_variance=Decimal("0.04"),
                 )
             trade = models["TradeData"].objects.create(
                 symbol=symbol,
@@ -90,6 +90,8 @@ class StorageMigrationTest(TransactionTestCase):
                 name: list(model.objects.order_by("pk").values())
                 for name, model in models.items()
             }
+            for row in before["CandleData"]:
+                row.pop("realized_variance")
             executor = MigrationExecutor(connection)
             executor.migrate(new)
             apps = executor.loader.project_state(new).apps

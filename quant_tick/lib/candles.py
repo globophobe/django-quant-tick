@@ -195,7 +195,6 @@ def aggregate_candle(
             min_notional_exponent,
         )
     )
-    data.update(_aggregate_realized_variance(data_frame))
     bounds = parse_volume_brackets(volume_brackets)
     if bounds:
         data["volumeBrackets"] = aggregate_volume_brackets(data_frame, bounds, data)
@@ -305,68 +304,6 @@ def is_round_notional(notional: Decimal, min_notional_exponent: int) -> bool:
         return False
     required_unit = Decimal("0.1") * (Decimal(10) ** (min_notional_exponent - 1))
     return notional % required_unit == 0
-
-
-def variance_prices(candle: dict) -> tuple[Decimal | None, Decimal | None]:
-    """Read positive-price endpoints, including summaries predating this metadata.
-
-    A nonpositive-only legacy segment has no endpoints. A mixed legacy segment
-    whose endpoint was nonpositive cannot be reconstructed from OHLC alone.
-    """
-    values = []
-    for side, key in (("open", "varianceOpen"), ("close", "varianceClose")):
-        if key in candle:
-            value = candle[key]
-        elif candle.get(side) is not None and Decimal(str(candle[side])) > 0:
-            value = candle[side]
-        elif candle.get("high") is not None and Decimal(str(candle["high"])) <= 0:
-            value = None
-        else:
-            raise ValueError("Missing positive-price endpoints in trade summary")
-        values.append(None if value is None else Decimal(str(value)))
-    return tuple(values)
-
-
-def set_variance_prices(candle: dict, first, last) -> None:
-    """Retain endpoints only when OHLC cannot describe the filtered log-price path."""
-    for side, key, value in (
-        ("open", "varianceOpen", first),
-        ("close", "varianceClose", last),
-    ):
-        if value != candle.get(side):
-            candle[key] = value
-        else:
-            candle.pop(key, None)
-
-
-def _aggregate_realized_variance(df: DataFrame) -> dict:
-    """Compute squared log returns over the positive-price observations."""
-    data = {"realizedVariance": ZERO}
-    price_col = "price" if "price" in df.columns else "close"
-    if not len(df) or price_col not in df.columns:
-        return data
-    prices = df[price_col]
-    prices = prices[prices.astype(float) > 0]
-    if len(prices) > 1:
-        log_returns = np.log(prices.astype(float)).diff().dropna()
-        data["realizedVariance"] = Decimal(str((log_returns**2).sum()))
-    endpoints = {
-        "open": df.iloc[0]["price" if price_col == "price" else "open"],
-        "close": df.iloc[-1][price_col],
-    }
-    set_variance_prices(
-        endpoints,
-        prices.iloc[0] if len(prices) else None,
-        prices.iloc[-1] if len(prices) else None,
-    )
-    data.update(
-        {
-            key: endpoints[key]
-            for key in ("varianceOpen", "varianceClose")
-            if key in endpoints
-        }
-    )
-    return data
 
 
 def _zero_trade_quantities(candles: DataFrame) -> bool | None:

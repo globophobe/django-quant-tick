@@ -24,8 +24,6 @@ from quant_tick.lib import (
     merge_cache,
     parse_datetime,
 )
-from quant_tick.lib.cache import _calc_cross_segment_variance
-from quant_tick.lib.candles import set_variance_prices, variance_prices
 from quant_tick.models import Candle, CandleCache, Symbol, TradeData
 from quant_tick.models.trades import (
     upload_aggregated_data_to,
@@ -289,9 +287,7 @@ def convert_trade_data(
         )
         json_data = {"candle": candle}
     elif trade_candles:
-        if len(trade_candles) + quiet != len(objs) or any(
-            "realizedVariance" not in candle for candle in trade_candles
-        ):
+        if len(trade_candles) + quiet != len(objs):
             logger.warning(
                 "Preserving %s source partitions with incomplete trade summaries",
                 symbol,
@@ -302,7 +298,7 @@ def convert_trade_data(
             for payload in trade_candles[1:]:
                 candle = merge_cache(candle, dict(payload))
         except ValueError:
-            logger.warning("Preserving %s summaries without variance endpoints", symbol)
+            logger.warning("Preserving %s incompatible trade summaries", symbol)
             return
         json_data = {"candle": candle}
 
@@ -561,8 +557,6 @@ def _matching_candle_metrics(
     complete=True,
     match_open=False,
     match_close=False,
-    match_variance_open=False,
-    match_variance_close=False,
 ):
     """Compare observations and both sides of each recorded buy/total metric."""
     actual, expected = dict(actual), dict(expected)
@@ -580,10 +574,7 @@ def _matching_candle_metrics(
                 ) - Decimal(str(metrics[key]))
     for key in expected:
         if key not in actual:
-            if key not in {"varianceOpen", "varianceClose"}:
-                return False
-            first, last = variance_prices(actual)
-            actual[key] = first if key == "varianceOpen" else last
+            return False
         if key == "timestamp":
             value, observed = pd.Timestamp(actual[key]), pd.Timestamp(expected[key])
             if pd.isna(value) or pd.isna(observed):
@@ -594,35 +585,11 @@ def _matching_candle_metrics(
         if actual[key] == expected[key]:
             continue
         if actual[key] is None or expected[key] is None:
-            if (
-                key not in {"varianceOpen", "varianceClose"}
-                or complete
-                or actual[key] is None
-            ):
-                return False
-            continue
+            return False
         value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
         if value == observed:
             continue
-        if key == "realizedVariance" and is_decimal_close(
-            value,
-            observed,
-            epsilon=max(abs(value), abs(observed)) * Decimal("1e-12")
-            + Decimal("1e-24"),
-        ):
-            # Variance is derived through floating-point logs and segment sums.
-            continue
-        if (
-            complete
-            or key == "open"
-            and match_open
-            or key == "close"
-            and match_close
-            or key == "varianceOpen"
-            and match_variance_open
-            or key == "varianceClose"
-            and match_variance_close
-        ):
+        if complete or key == "open" and match_open or key == "close" and match_close:
             return False
         count = (
             "sell_ticks"
@@ -641,10 +608,7 @@ def _matching_candle_metrics(
             return False
         if key == "high" and value < observed or key == "low" and value > observed:
             return False
-        if (
-            key not in {"open", "high", "low", "close", "varianceOpen", "varianceClose"}
-            and not 0 <= observed <= value
-        ):
+        if key not in {"open", "high", "low", "close"} and not 0 <= observed <= value:
             return False
     return True
 
@@ -677,7 +641,6 @@ def _matching_summary_coverage(covering, rows):
     populated = [row for row in rows if (row.json_data or {}).get("candle") is not None]
     candles = [row.json_data["candle"] for row in populated]
     metrics = {}
-    positive_rows = []
     if candles:
         if "timestamp" in candles[0]:
             metrics["timestamp"] = candles[0]["timestamp"]
@@ -694,36 +657,11 @@ def _matching_summary_coverage(covering, rows):
             "high",
             "low",
             "close",
-            "varianceOpen",
-            "varianceClose",
-            "realizedVariance",
         }:
             values = [Decimal(str(item[key])) for item in candles if key in item]
             if len(values) != len(candles):
                 return False
             metrics[key] = sum(values, Decimal(0))
-        if any("realizedVariance" in item for item in candles):
-            if any("realizedVariance" not in item for item in candles):
-                return False
-            variance = Decimal(0)
-            first_positive = last_positive = previous_positive = previous_end = None
-            for row in rows:
-                if not complete and previous_end != row.timestamp:
-                    previous_positive = None
-                previous_end = row.timestamp + pd.Timedelta(minutes=row.frequency)
-                payload = (row.json_data or {}).get("candle")
-                if payload is None:
-                    continue
-                first, last = variance_prices(payload)
-                if first is not None:
-                    positive_rows.append(row)
-                variance += Decimal(str(payload["realizedVariance"]))
-                variance += _calc_cross_segment_variance(previous_positive, first)
-                first_positive = first_positive or first
-                last_positive = last or last_positive
-                previous_positive = last or previous_positive
-            metrics["realizedVariance"] = variance
-            set_variance_prices(metrics, first_positive, last_positive)
     existing = get_existing(
         {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
     )
@@ -745,21 +683,6 @@ def _matching_summary_coverage(covering, rows):
         match_close=bool(populated)
         and has_timestamps(
             populated[-1].timestamp,
-            covering.timestamp + pd.Timedelta(minutes=covering.frequency),
-            existing,
-        ),
-        match_variance_open=bool(positive_rows)
-        and has_timestamps(
-            get_min_time(pd.Timestamp(candle["timestamp"]), "1min")
-            if "timestamp" in candle
-            else covering.timestamp,
-            positive_rows[0].timestamp
-            + pd.Timedelta(minutes=positive_rows[0].frequency),
-            existing,
-        ),
-        match_variance_close=bool(positive_rows)
-        and has_timestamps(
-            positive_rows[-1].timestamp,
             covering.timestamp + pd.Timedelta(minutes=covering.frequency),
             existing,
         ),
