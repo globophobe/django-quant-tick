@@ -412,7 +412,13 @@ def validate_aggregated_candles(
     *,
     missing_candles_are_zero: bool = False,
 ) -> bool | None:
-    """Compare collected quantities and available trade counts to venue candles."""
+    """Compare collected quantities and optional venue-reported trade counts.
+
+    Hyperliquid's ``n`` and Phoenix's ``tradeCount`` are examples mapped to
+    ``trades``. Without that column, only quantities are checked; individual
+    missing counts are ignored. Boolean counts mean verification is unavailable
+    (``None``), since Python would otherwise treat them as zero or one.
+    """
     if not len(exchange_candles):
         if missing_candles_are_zero and not len(aggregated_candles):
             return True
