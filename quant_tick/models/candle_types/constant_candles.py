@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 from django.db import transaction
@@ -6,6 +6,7 @@ from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
 from quant_tick.constants import Frequency
+from quant_tick.lib import parse_datetime
 
 from ..candles import Candle, CandleData
 
@@ -30,25 +31,23 @@ class ConstantCandle(Candle):
 
     @classmethod
     def get_cache_reset_period(cls, timestamp: date, cache_reset: object) -> object:
+        """Return the first date in the configured reset period."""
         if cache_reset in (Frequency.DAY, Frequency.DAY.value):
             return timestamp
         if cache_reset in (Frequency.WEEK, Frequency.WEEK.value):
-            iso = timestamp.isocalendar()
-            return iso.year, iso.week
+            return timestamp - timedelta(days=timestamp.weekday())
 
         token = str(cache_reset).strip().lower().replace("_", "-")
         if token in ("day", "daily", "1d"):
             return timestamp
         if token in ("week", "weekly", "1w"):
-            iso = timestamp.isocalendar()
-            return iso.year, iso.week
+            return timestamp - timedelta(days=timestamp.weekday())
         if token in ("month", "monthly", "1mo"):
-            return timestamp.year, timestamp.month
+            return timestamp.replace(day=1)
         if token in ("quarter", "quarterly", "1q"):
-            quarter = ((timestamp.month - 1) // 3) + 1
-            return timestamp.year, quarter
+            return timestamp.replace(month=((timestamp.month - 1) // 3) * 3 + 1, day=1)
         if token in ("year", "yearly", "annual", "annually", "1y"):
-            return timestamp.year
+            return timestamp.replace(month=1, day=1)
         return None
 
     @staticmethod
@@ -64,6 +63,30 @@ class ConstantCandle(Candle):
         if self.should_reset_cache(timestamp, data):
             data = self.get_initial_cache(timestamp)
         return data
+
+    def get_rollback_state(self, timestamp, restart, data):
+        if self.should_reset_cache(timestamp, data):
+            restart = parse_datetime(
+                self.get_cache_reset_period(
+                    timestamp.date(), self.json_data["cache_reset"]
+                )
+            )
+            data = self.get_initial_cache(restart)
+        return restart, data
+
+    def get_retry_cache(self, timestamp_from, timestamp_to):
+        cache = super().get_retry_cache(timestamp_from, timestamp_to)
+        while cache is not None:
+            pending = cache.json_data.get("next")
+            if not pending or self.should_reset_cache(timestamp_from, cache.json_data):
+                break
+            opening = parse_datetime(pending["timestamp"])
+            if not CandleData.objects.filter(candle=self, timestamp=opening).exists():
+                break
+            # A completed candle can share the pending candle's opening. Rebuild
+            # that whole opening instead of deleting a bar already consumed here.
+            cache = super().get_retry_cache(opening, timestamp_to)
+        return cache
 
     def should_reset_cache(self, timestamp: datetime, data: dict) -> bool:
         """Whether cache_reset requires a new running total."""

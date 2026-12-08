@@ -9,7 +9,7 @@ from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import F, OuterRef, Subquery, Sum
+from django.db.models import F, OuterRef, Q, Subquery, Sum
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
@@ -100,7 +100,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
             max_ts_to = ts_to
         ts_to = min(max_ts_to, ts_to)
         # Does it have a cache?
-        candle_cache = self.get_candle_cache(ts_from, ts_to, retry)
+        candle_cache = (
+            self.get_retry_cache(ts_from, ts_to)
+            if retry
+            else self.get_candle_cache(ts_from, ts_to)
+        )
         if candle_cache:
             cache_end = candle_cache.timestamp + pd.Timedelta(
                 f"{candle_cache.frequency}min"
@@ -140,7 +144,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         retry: bool = False,
     ):
         """Get candle cache."""
-        queryset = CandleCache.objects.filter(candle=self).only(
+        queryset = self.get_cache_queryset().only(
             "timestamp",
             "frequency",
             "json_data",
@@ -151,17 +155,26 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 .order_by("-timestamp")
                 .first()
             )
-        for candle_cache in (
-            queryset.filter(timestamp__lte=timestamp_from)
-            .order_by("-timestamp")
-            .iterator()
-        ):
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
+        return (
+            queryset.filter(
+                timestamp__lte=timestamp_from, covered_until__lte=timestamp_from
             )
-            if cache_end <= timestamp_from:
-                return candle_cache
-        return None
+            .order_by("-timestamp")
+            .first()
+        )
+
+    def get_cache_queryset(self):
+        return CandleCache.objects.filter(candle=self).alias(
+            covered_until=F("timestamp")
+            + models.ExpressionWrapper(
+                Cast("frequency", models.IntegerField()) * timedelta(minutes=1),
+                output_field=models.DurationField(),
+            )
+        )
+
+    def get_retry_cache(self, timestamp_from, timestamp_to):
+        """Select state that can resume before replacing dependent candle rows."""
+        return self.get_candle_cache(timestamp_from, timestamp_to, retry=True)
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
         """Hook for the initial cache state."""
@@ -176,6 +189,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
         """Hook for per-slice cache updates."""
         return data
+
+    def get_rollback_state(self, timestamp, restart, data):
+        """Keep running state unless a configured reset already ended its period."""
+        return restart, data
 
     def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
         pending = (data or {}).get("next", {})
@@ -444,7 +461,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         if anchor is not None:
             start = max(start, min(timestamp, anchor[1]))
         timestamp = max(timestamp, start)
-        previous = self.get_candle_cache(timestamp, timestamp, retry=True)
+        previous = self.get_retry_cache(timestamp, timestamp)
         if previous:
             restart = previous.timestamp + timedelta(minutes=previous.frequency)
             data = previous.json_data
@@ -453,15 +470,21 @@ class Candle(AbstractCodeName, PolymorphicModel):
             # Retain the initial state and original phase when no earlier
             # checkpoint survives, including a compacted first day.
             data = self.get_initial_cache(start)
-            if history_from is not None:
-                data["history_from"] = history_from
+        restart, data = self.get_rollback_state(timestamp, restart, data)
+        retain_initial = (
+            previous is None
+            or previous.frequency == 0
+            or restart != previous.timestamp + timedelta(minutes=previous.frequency)
+        )
+        if history_from is not None:
+            data["history_from"] = history_from
         delete_from = self.get_retry_timestamp_delete_from(restart, data)
         if "window" in self.json_data:
             delete_from = self.get_window_start(delete_from)
         self.delete_cache_from_boundary(restart)
         CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
-        if previous is None:
-            self.write_cache(start, start, data)
+        if retain_initial:
+            self.write_cache(restart, restart, data)
 
     def _cache_revision(self):
         return (
@@ -720,35 +743,22 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
     ) -> list[int]:
         """Return cache ids overlapping the retry window."""
-        cache_ids = []
-        for candle_cache in (
-            CandleCache.objects.filter(candle=self, timestamp__lt=timestamp_to)
-            .only("id", "timestamp", "frequency")
-            .iterator()
-        ):
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
-            )
-            if cache_end > timestamp_from:
-                cache_ids.append(candle_cache.id)
-        return cache_ids
+        return list(
+            self.get_cache_queryset()
+            .filter(timestamp__lt=timestamp_to, covered_until__gt=timestamp_from)
+            .values_list("pk", flat=True)
+        )
 
     def get_cache_ids_from_boundary(self, timestamp_from: datetime) -> list[int]:
         """Return cache ids whose cached interval extends past timestamp_from."""
-        cache_ids = []
-        for candle_cache in (
-            CandleCache.objects.filter(candle=self)
-            .only("id", "timestamp", "frequency")
-            .iterator()
-        ):
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
+        return list(
+            self.get_cache_queryset()
+            .filter(
+                Q(covered_until__gt=timestamp_from)
+                | Q(frequency=0, timestamp__gte=timestamp_from)
             )
-            if cache_end > timestamp_from or (
-                candle_cache.frequency == 0 and candle_cache.timestamp >= timestamp_from
-            ):
-                cache_ids.append(candle_cache.id)
-        return cache_ids
+            .values_list("pk", flat=True)
+        )
 
     def delete_cache_from_boundary(self, timestamp_from: datetime) -> int:
         """Delete cache whose cached interval extends past timestamp_from."""

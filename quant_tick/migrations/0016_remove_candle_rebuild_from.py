@@ -17,7 +17,6 @@ def invalidate_pending(apps, schema_editor):
     Candle = apps.get_model("quant_tick", "Candle")
     Cache = apps.get_model("quant_tick", "CandleCache")
     Data = apps.get_model("quant_tick", "CandleData")
-    TradeData = apps.get_model("quant_tick", "TradeData")
     db = schema_editor.connection.alias
     for candle in (
         Candle.objects.using(db)
@@ -41,15 +40,6 @@ def invalidate_pending(apps, schema_editor):
             for value in (candle.date_from, candle.symbol.date_from)
             if value is not None
         ]
-        first_trade = (
-            TradeData.objects.using(db)
-            .filter(symbol_id=candle.symbol_id)
-            .order_by("timestamp")
-            .values_list("timestamp", flat=True)
-            .first()
-        )
-        if first_trade is not None:
-            bounds.append(min(first_trade, candle.rebuild_from))
         start = max([start, *bounds])
         changed = max(start, candle.rebuild_from)
         previous = None
@@ -103,9 +93,9 @@ def invalidate_pending(apps, schema_editor):
         Data.objects.using(db).filter(
             candle_id=candle.pk, timestamp__gte=delete_from
         ).delete()
-        if previous is None:
+        if previous is None or previous.frequency == 0:
             Cache.objects.using(db).create(
-                candle_id=candle.pk, timestamp=start, frequency=0, json_data=data
+                candle_id=candle.pk, timestamp=restart, frequency=0, json_data=data
             )
 
 
