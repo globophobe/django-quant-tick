@@ -57,4 +57,8 @@ class Migration(migrations.Migration):
                 name="exchange_candle_native_close",
             ),
         ),
+        migrations.RemoveField(
+            model_name="candledata",
+            name="realized_variance",
+        ),
     ]
