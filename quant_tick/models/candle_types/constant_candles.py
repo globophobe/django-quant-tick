@@ -66,13 +66,17 @@ class ConstantCandle(Candle):
         return data
 
     def get_rollback_state(self, timestamp, restart, data):
-        """Keep a prior period's pending totals until its boundary candle is saved."""
+        """Consume remaining prior-period trades before resetting running totals."""
         if self.should_reset_cache(timestamp, data):
             boundary = parse_datetime(
                 self.get_cache_reset_period(
                     timestamp.date(), self.json_data["cache_reset"]
                 )
             )
+            if TradeData.objects.overlapping(
+                self.symbol, restart, boundary, (1, 60, 1440)
+            ).exists():
+                return restart, data
             pending = data.get("next")
             if (
                 pending
@@ -80,10 +84,6 @@ class ConstantCandle(Candle):
                     candle=self, timestamp=pending["timestamp"], incomplete=True
                 ).exists()
             ):
-                if TradeData.objects.overlapping(
-                    self.symbol, restart, boundary, (1, 60, 1440)
-                ).exists():
-                    return restart, data
                 # Let the normal boundary flush emit the still-open prior period.
                 return boundary, data
             restart = boundary
@@ -99,8 +99,12 @@ class ConstantCandle(Candle):
         cache = super().get_retry_cache(timestamp_from, timestamp_to)
         latest_pending = None
         while cache is not None:
-            pending = cache.json_data.get("next")
-            if not pending or self.should_reset_cache(timestamp_from, cache.json_data):
+            restart = cache.timestamp + timedelta(minutes=cache.frequency)
+            restart, data = self.get_rollback_state(
+                timestamp_from, restart, cache.json_data
+            )
+            pending = data.get("next")
+            if not pending or self.should_reset_cache(restart, data):
                 break
             opening = parse_datetime(pending["timestamp"])
             matches = list(

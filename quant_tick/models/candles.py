@@ -335,6 +335,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 self.__dict__.pop("_moving_average_values", None)
                 self.__dict__.pop("_history_anchor", None)
                 self.__dict__.pop("_window_anchor", None)
+                self.__dict__.pop("_resume_until", None)
 
     @classmethod
     def invalidate_from(cls, symbol, timestamp, timestamp_to):

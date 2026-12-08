@@ -23,6 +23,7 @@ class TimeBasedCandle(Candle):
     its candles and checkpoints remain unchanged. Coarser checkpoints retain
     coverage outside the repair, with their terminal state on the surviving tail.
     Trade repairs invalidate affected windows and retain later independent ones.
+    A partial rebuild retains its resume point before later saved checkpoints.
     """
 
     def get_trade_candle(
@@ -128,6 +129,24 @@ class TimeBasedCandle(Candle):
         start, end, data = super().initialize(
             timestamp_from, timestamp_to, retry, **kwargs
         )
+        self._resume_until = None
+        caches = CandleCache.objects.filter(candle=self)
+        if caches.filter(timestamp=start, frequency=0).exists():
+            following = (
+                caches.filter(timestamp__gt=start, frequency__gt=0)
+                .order_by("timestamp")
+                .values_list("timestamp", flat=True)
+                .first()
+            )
+            max_gap = kwargs.get("max_gap", timedelta(0))
+            if (
+                following is not None
+                and TradeData.objects.connected_start(
+                    self.symbol, start, following, max_gap=max_gap
+                )
+                <= start + max_gap
+            ):
+                self._resume_until = following
         if retry:
             if not data.get("next"):
                 data["next_timestamp"] = self.get_window_start(start)
@@ -161,17 +180,37 @@ class TimeBasedCandle(Candle):
         max_gap: timedelta = timedelta(0),
         cached: bool = True,
     ) -> datetime:
-        """Resume available intervening trades; keep isolated retries independent."""
-        if (
-            cached
-            and cache_end < timestamp_from
-            and TradeData.objects.connected_start(
-                self.symbol, cache_end, timestamp_from, max_gap=max_gap
-            )
-            <= cache_end + max_gap
-        ):
-            return cache_end
+        """Resume uncached intervening trades; keep covered retries bounded."""
+        if cached and cache_end < timestamp_from:
+            if (
+                self.get_cache_queryset()
+                .filter(
+                    timestamp__gte=cache_end,
+                    timestamp__lte=timestamp_from,
+                    covered_until__gt=timestamp_from,
+                )
+                .exists()
+            ):
+                return max(cache_end, self.get_window_start(timestamp_from))
+            if (
+                TradeData.objects.connected_start(
+                    self.symbol, cache_end, timestamp_from, max_gap=max_gap
+                )
+                <= cache_end + max_gap
+            ):
+                return cache_end
         return timestamp_from
+
+    @transaction.atomic
+    def write_cache(self, timestamp_from, timestamp_to, data=None, data_frame=None):
+        super().write_cache(timestamp_from, timestamp_to, data, data_frame)
+        following = getattr(self, "_resume_until", None)
+        if following is not None and timestamp_from < timestamp_to < following:
+            # A later retained checkpoint must not hide the unfinished rebuild.
+            CandleCache.objects.filter(
+                candle=self, timestamp=timestamp_to, frequency=0
+            ).delete()
+            super().write_cache(timestamp_to, timestamp_to, data)
 
     def get_repair_state(self, timestamp, restart, data):
         """Reuse partial totals only within the first changed window."""
