@@ -1,6 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
-from typing import Literal, TypeAlias
+from typing import Literal
 
 from django.db import models
 from django.utils.translation import gettext_lazy as _
@@ -10,7 +10,7 @@ ONE = Decimal(1)
 MAX_CALLBACK_CANDLE_GAP = timedelta(hours=1)
 
 RETRY_INDETERMINATE = "indeterminate"
-TradeDataRetry: TypeAlias = bool | Literal["indeterminate"]
+type TradeDataRetry = bool | Literal["indeterminate"]
 
 
 # Similar to BigQuery BigNumeric

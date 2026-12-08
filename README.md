@@ -73,6 +73,8 @@ and portfolio reconstruction for Phoenix.
 Installation
 ------------
 
+Requires Python 3.12 or later.
+
 For convenience, `django-quant-tick` can be installed from PyPI:
 
 ```
