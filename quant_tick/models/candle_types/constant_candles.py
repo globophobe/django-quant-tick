@@ -8,7 +8,7 @@ from pandas import DataFrame
 from quant_tick.constants import Frequency
 from quant_tick.lib import parse_datetime
 
-from ..candles import Candle, CandleData
+from ..candles import Candle, CandleCache, CandleData
 
 
 class ConstantCandle(Candle):
@@ -76,15 +76,34 @@ class ConstantCandle(Candle):
 
     def get_retry_cache(self, timestamp_from, timestamp_to):
         cache = super().get_retry_cache(timestamp_from, timestamp_to)
+        latest_pending = None
         while cache is not None:
             pending = cache.json_data.get("next")
             if not pending or self.should_reset_cache(timestamp_from, cache.json_data):
                 break
             opening = parse_datetime(pending["timestamp"])
-            if not CandleData.objects.filter(candle=self, timestamp=opening).exists():
+            matches = list(
+                CandleData.objects.filter(candle=self, timestamp=opening).values_list(
+                    "pk", flat=True
+                )[:2]
+            )
+            if not matches:
                 break
-            # A completed candle can share the pending candle's opening. Rebuild
-            # that whole opening instead of deleting a bar already consumed here.
+            if len(matches) == 1:
+                if latest_pending is None:
+                    latest_pending = (
+                        CandleCache.objects.filter(candle=self)
+                        .order_by("-timestamp")
+                        .values_list("json_data__next", flat=True)
+                        .first()
+                    ) or {}
+                if (
+                    not latest_pending.get("timestamp")
+                    or parse_datetime(latest_pending["timestamp"]) != opening
+                ):
+                    # The one saved bar is this pending candle's later completion.
+                    break
+            # A separate completed bar shares this opening, so rebuild it too.
             cache = super().get_retry_cache(opening, timestamp_to)
         return cache
 

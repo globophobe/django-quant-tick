@@ -11,7 +11,6 @@ from quant_tick.lib import filter_by_timestamp, iter_chunks, parse_datetime
 from quant_tick.lib.candles import variance_prices
 
 from ..candles import Candle, CandleCache, CandleData
-from ..trades import TradeData
 
 
 class TimeBasedCandle(Candle):
@@ -156,20 +155,7 @@ class TimeBasedCandle(Candle):
     def get_retry_timestamp_from(
         self, timestamp_from: datetime, cache_end: datetime
     ) -> datetime:
-        """Resume invalidated stored inputs before a later retry's requested start."""
-        if (
-            cache_end < timestamp_from
-            and not CandleCache.objects.filter(
-                candle=self, timestamp__gte=cache_end
-            ).exists()
-            and TradeData.objects.overlapping(
-                self.symbol,
-                cache_end,
-                timestamp_from,
-                (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-            ).exists()
-        ):
-            return cache_end
+        """Clip independent retries; initialize resumes partial or restart state."""
         return timestamp_from
 
     def get_max_timestamp_to(

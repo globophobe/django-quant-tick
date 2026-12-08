@@ -9,7 +9,7 @@ from tempfile import SpooledTemporaryFile
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import F, OuterRef, Q, Subquery, Sum
+from django.db.models import F, OuterRef, Subquery, Sum
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
@@ -109,11 +109,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
             cache_end = candle_cache.timestamp + pd.Timedelta(
                 f"{candle_cache.frequency}min"
             )
+            data = candle_cache.json_data
             if retry:
+                # A zero-length restart already fixes the invalidated boundary.
+                if candle_cache.frequency:
+                    cache_end, data = self.get_rollback_state(ts_from, cache_end, data)
                 ts_from = self.get_retry_timestamp_from(ts_from, cache_end)
             else:
                 ts_from = cache_end
-            data = candle_cache.json_data
             if retry and (data.get("next") or candle_cache.frequency == 0):
                 ts_from = min(ts_from, cache_end)
             data.pop("sources", None)
@@ -471,11 +474,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             # checkpoint survives, including a compacted first day.
             data = self.get_initial_cache(start)
         restart, data = self.get_rollback_state(timestamp, restart, data)
-        retain_initial = (
-            previous is None
-            or previous.frequency == 0
-            or restart != previous.timestamp + timedelta(minutes=previous.frequency)
-        )
         if history_from is not None:
             data["history_from"] = history_from
         delete_from = self.get_retry_timestamp_delete_from(restart, data)
@@ -483,8 +481,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
             delete_from = self.get_window_start(delete_from)
         self.delete_cache_from_boundary(restart)
         CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
-        if retain_initial:
-            self.write_cache(restart, restart, data)
+        # The remaining state ends here even when a later explicit retry starts
+        # beyond it. A normal append across a gap has no such restart cache.
+        self.write_cache(restart, restart, data)
 
     def _cache_revision(self):
         return (
@@ -751,14 +750,21 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
     def get_cache_ids_from_boundary(self, timestamp_from: datetime) -> list[int]:
         """Return cache ids whose cached interval extends past timestamp_from."""
-        return list(
-            self.get_cache_queryset()
-            .filter(
-                Q(covered_until__gt=timestamp_from)
-                | Q(frequency=0, timestamp__gte=timestamp_from)
-            )
-            .values_list("pk", flat=True)
+        caches = CandleCache.objects.filter(candle=self)
+        ids = list(
+            caches.filter(timestamp__gte=timestamp_from).values_list("pk", flat=True)
         )
+        # Cache intervals do not overlap. Only the preceding positive-length
+        # interval can cross this boundary; use the series/timestamp index.
+        previous = (
+            caches.filter(timestamp__lt=timestamp_from, frequency__gt=0)
+            .order_by("-timestamp")
+            .values_list("pk", "timestamp", "frequency")
+            .first()
+        )
+        if previous and previous[1] + timedelta(minutes=previous[2]) > timestamp_from:
+            ids.append(previous[0])
+        return ids
 
     def delete_cache_from_boundary(self, timestamp_from: datetime) -> int:
         """Delete cache whose cached interval extends past timestamp_from."""
