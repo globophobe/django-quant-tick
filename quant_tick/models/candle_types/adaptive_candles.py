@@ -7,7 +7,7 @@ from django.utils.translation import gettext_lazy as _
 from quant_tick.constants import Frequency
 from quant_tick.lib import parse_datetime
 
-from ..candles import CandleCache, adaptive_warmup_bounds
+from ..candles import adaptive_warmup_bounds
 from ..trades import TradeData
 from .constant_candles import ConstantCandle
 
@@ -28,32 +28,6 @@ class AdaptiveCandle(ConstantCandle):
 
     def get_initial_cache(self, timestamp: datetime) -> dict:
         return {"date": timestamp.date(), "target_value": None, "sample_value": 0}
-
-    def get_repair_start(self, timestamp, *, max_gap):
-        """Rewind unknown legacy bounds through their connected source prefix.
-
-        The normal collector decides warmup eligibility after the trade write.
-        Disconnected older history cannot extend the original request.
-        """
-        first = (
-            CandleCache.objects.filter(candle=self)
-            .order_by("timestamp")
-            .values_list("timestamp", flat=True)
-            .first()
-        )
-        start = max(
-            [timestamp]
-            + [
-                parse_datetime(value)
-                for value in (self.date_from, self.symbol.date_from)
-                if value is not None
-            ]
-        )
-        if first is None or start >= first:
-            return start
-        return TradeData.objects.connected_start(
-            self.symbol, start, first, max_gap=max_gap
-        )
 
     def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
         # An unfinished candle can depend on a target from before the resume day.

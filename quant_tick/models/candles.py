@@ -283,14 +283,18 @@ class Candle(AbstractCodeName, PolymorphicModel):
         return timestamp_from, timestamp_to
 
     @staticmethod
-    def _legacy_history_from(config, first_timestamp):
-        """A legacy adaptive cache does not identify the original requested start."""
+    def _checkpoint_history_from(saved, first_timestamp, config):
+        if saved is not None:
+            return parse_datetime(saved)
         if config.get("moving_average_number_of_days"):
-            return None
+            raise ValueError(
+                "Adaptive candle checkpoint is missing history_from. "
+                "Backfill its original requested start before collection."
+            )
         return first_timestamp
 
     def get_history_from(self, timestamp_from, retry):
-        """Preserve known request bounds; leave legacy adaptive bounds unknown."""
+        """Keep the original requested start, extending it on an earlier retry."""
         first = (
             CandleCache.objects.filter(candle=self)
             .order_by("timestamp")
@@ -298,18 +302,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
             .first()
         )
         if first is not None:
-            saved = first["json_data__history_from"]
-            saved = (
-                self._legacy_history_from(
-                    self.json_data,
-                    first["timestamp"],
-                )
-                if saved is None
-                else parse_datetime(saved)
+            saved = self._checkpoint_history_from(
+                first["json_data__history_from"], first["timestamp"], self.json_data
             )
-            if saved is None:
-                # A clipped retry cannot establish the original requested start.
-                return None
             timestamp_from = min(timestamp_from, saved) if retry else saved
         return max(
             [timestamp_from]
@@ -329,9 +324,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             .values_list("pk", "timestamp")
             .first()
         )
-
-    def get_repair_start(self, timestamp, *, max_gap):
-        return timestamp
 
     def get_incomplete_candle(
         self, timestamp: datetime, data: list, cache_data: dict
@@ -433,32 +425,19 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def _needs_trade_rollback(cls, series, changed_until, history):
         config = series.json_data
         days = config.get("moving_average_number_of_days", 0)
-        history_from = series.history_from
-        legacy_adaptive = days and history_from is None
-        if history_from is None:
-            history_from = cls._legacy_history_from(config, series.first_timestamp)
-        bounds = [
+        history_from = cls._checkpoint_history_from(
+            series.history_from, series.first_timestamp, config
+        )
+        start = max(
             parse_datetime(value)
             for value in (series.date_from, history.symbol.date_from, history_from)
             if value is not None
-        ]
-        start = max(bounds) if bounds else None
-        if days and start is not None:
+        )
+        if days:
             start, _ = adaptive_warmup_bounds(start, config)
 
-        # Legacy adaptive checkpoints identify only the connected prefix of trade history.
-        if (
-            legacy_adaptive
-            and changed_until < series.first_timestamp
-            and (start is None or changed_until > start)
-        ):
-            connected = history.connected_start(changed_until, series.first_timestamp)
-            if connected > changed_until + MAX_CALLBACK_CANDLE_GAP:
-                prefix = get_min_time(connected, "1d")
-                start = max(start, prefix) if start is not None else prefix
-
         # The correction reaches processed trades or their adaptive warmup.
-        if start is None or changed_until > start:
+        if changed_until > start:
             return True
         return bool(days) and history.enables_skipped_day(
             start, series.first_timestamp, days, config["sample_type"]
@@ -471,14 +450,9 @@ class Candle(AbstractCodeName, PolymorphicModel):
         if first is None:
             return
         history_from = self.get_history_from(first.timestamp, False)
-        start = (
-            history_from
-            if history_from is not None
-            else self.get_repair_start(timestamp, max_gap=MAX_CALLBACK_CANDLE_GAP)
-        )
         # The first checkpoint records a usable start inside this series;
         # unrelated trades before the requested range cannot move it backward.
-        start = max(start, min(timestamp, first.timestamp))
+        start = max(history_from, min(timestamp, first.timestamp))
         timestamp = max(timestamp, start)
         previous = self.get_retry_cache(timestamp, timestamp)
         if previous:
@@ -490,8 +464,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
             # checkpoint survives, including a compacted first day.
             data = self.get_initial_cache(start)
         restart, data = self.get_repair_state(timestamp, restart, data)
-        if history_from is not None:
-            data["history_from"] = history_from
+        data["history_from"] = history_from
         self.delete_dependent_data(restart, timestamp_to, data)
         # The remaining state ends here even when a later explicit retry starts
         # beyond it. A normal append across a gap has no such restart cache.
@@ -562,7 +535,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_from, timestamp_to = self.get_collection_range(
             timestamp_from, timestamp_to, retry
         )
-        if retry and history_from is not None:
+        if retry:
             history_from = min(history_from, timestamp_from)
         source_ids = self._source_ids = {}
         self._warmup_history = {}
@@ -577,15 +550,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if min_ts_from >= max_ts_to:
             return
-        if history_from is not None:
-            history_from = max(
-                [min(history_from, min_ts_from)]
-                + [
-                    parse_datetime(value)
-                    for value in (self.date_from, self.symbol.date_from)
-                    if value is not None
-                ]
-            )
+        history_from = max(
+            [min(history_from, min_ts_from)]
+            + [
+                parse_datetime(value)
+                for value in (self.date_from, self.symbol.date_from)
+                if value is not None
+            ]
+        )
         source_from = min(
             source_from,
             self.get_source_timestamp_from(min_ts_from, cache_data),
@@ -655,8 +627,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         source_ids = self._source_ids
 
         def finish_partition(ts_from, ts_to, data):
-            if history_from is not None:
-                cache_data["history_from"] = history_from
+            cache_data["history_from"] = history_from
             on_partition(ts_from, ts_to, cache_data, data)
 
         def skipped(ts_from, ts_to, trade_data, quiet):

@@ -1048,7 +1048,39 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                 self.assertEqual(self.state(candle), self.state(fresh))
                 self.assertEqual(len(self.state(candle)), 48)
 
-    def test_deployed_adaptive_cache_preserves_skipped_days_through_compaction(self):
+    def test_adaptive_repair_requires_the_original_start_after_a_skipped_day(self):
+        day = 24 * HOUR
+        symbol, candle = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=1,
+        )
+        for at in (DAY, DAY + day):
+            write(symbol, at, day, ticks([100], start=at))
+        candle.candles(DAY, DAY + 2 * day)
+        cache = CandleCache.objects.get(candle=candle)
+        self.assertEqual(cache.timestamp, DAY + day)
+        del cache.json_data["history_from"]
+        cache.save(update_fields=["json_data"])
+
+        warmup = DAY - day
+        with self.assertRaisesRegex(ValueError, "missing history_from"):
+            candle.candles(DAY + day, DAY + 2 * day, retry=True)
+        with self.assertRaisesRegex(ValueError, "missing history_from"):
+            write(symbol, warmup, day, ticks([100], start=warmup))
+        self.assertFalse(
+            TradeData.objects.filter(symbol=symbol, timestamp=warmup).exists()
+        )
+        self.assertEqual([row[0] for row in self.state(candle)], [DAY + day])
+
+        cache.json_data["history_from"] = DAY
+        cache.save(update_fields=["json_data"])
+        write(symbol, warmup, day, ticks([100], start=warmup))
+        candle.candles(DAY, DAY + 2 * day)
+        self.assertEqual([row[0] for row in self.state(candle)], [DAY, DAY + day])
+
+    def test_upgraded_adaptive_cache_preserves_skipped_days_through_compaction(self):
         day = 24 * HOUR
         for configured, compact, retry in (
             (True, None, None),
@@ -1083,12 +1115,13 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                 collect_derived(candle, DAY, DAY + 2 * day)
                 self.assertEqual([row[0] for row in self.state(candle)], [DAY + day])
                 for row in CandleCache.objects.filter(candle=candle):
-                    # Only the running state exists in deployed d65fd8c caches.
+                    # The pre-deploy conversion adds the requested start to d65fd8c state.
                     row.json_data = {
                         k: v
                         for k, v in row.json_data.items()
                         if k in ("date", "target_value", "sample_value", "next")
                     }
+                    row.json_data["history_from"] = DAY
                     row.save(update_fields=["json_data"])
                 if compact == "before":
                     storage.convert_candle_cache_to_daily(candle)
@@ -1144,7 +1177,7 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                     [start + i * day for i in range(5)],
                 )
 
-    def test_legacy_adaptive_repair_does_not_traverse_an_uncollected_prefix(self):
+    def test_adaptive_repair_does_not_traverse_an_uncollected_prefix(self):
         day = 24 * HOUR
         for gap in (False, True):
             with self.subTest(gap=gap):
@@ -1174,13 +1207,6 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                 candle.candles(
                     DAY + day, DAY + 9 * day, max_gap=MAX_CALLBACK_CANDLE_GAP
                 )
-                for row in CandleCache.objects.filter(candle=candle):
-                    row.json_data = {
-                        k: v
-                        for k, v in row.json_data.items()
-                        if k in ("date", "target_value", "sample_value", "next")
-                    }
-                    row.save(update_fields=["json_data"])
                 before = self.state(candle)
                 write(symbol, old, day, ticks([999] * 24, start=old))
                 candle.refresh_from_db()
@@ -1192,7 +1218,7 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                 self.assertEqual(self.state(candle)[: len(before)], before)
                 self.assertEqual(len(self.state(candle)), len(before) + 1)
 
-    def test_explicit_legacy_retry_preserves_its_requested_start(self):
+    def test_earlier_adaptive_retry_extends_the_requested_start(self):
         day = 24 * HOUR
         start = DAY - 3 * day
         symbol, candle = self.model(
@@ -1206,13 +1232,6 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
         for at in (start - day, start, DAY, DAY + day):
             write(symbol, at, day, ticks([100] * 24, start=at))
         collect_derived(candle, DAY + day, DAY + 2 * day)
-        for row in CandleCache.objects.filter(candle=candle):
-            row.json_data = {
-                k: v
-                for k, v in row.json_data.items()
-                if k in ("date", "target_value", "sample_value", "next")
-            }
-            row.save(update_fields=["json_data"])
         write(symbol, DAY + day, day, ticks([200] * 24, start=DAY + day))
         collect_derived(candle, start, start + day, retry=True)
         self.assertEqual([row[0] for row in self.state(candle)], [start])
@@ -1224,7 +1243,7 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
             [row[0] for row in self.state(candle)], [start + i * day for i in range(5)]
         )
 
-    def test_recent_legacy_retry_uses_the_repairable_prefix(self):
+    def test_recent_adaptive_retry_uses_the_upgraded_history_start(self):
         day = 24 * HOUR
         symbol, candle = self.model(
             AdaptiveCandle,
@@ -1244,8 +1263,8 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
         candle.candles(DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP)
         self.assertEqual(len(self.state(candle)), 1)
         cache = CandleCache.objects.get(candle=candle)
-        # State saved by the deployed d65fd8c for these inputs.
         cache.json_data = {
+            "history_from": DAY + day,
             "date": (DAY + 2 * day).date(),
             "target_value": Decimal(1) / 24,
             "sample_value": 0,
@@ -1286,8 +1305,8 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                 candle.candles(DAY + day, DAY + days * day, max_gap=gap)
                 if not callback:
                     cache = CandleCache.objects.get(candle=candle)
-                    # The deployed d65fd8c checkpoint lacks a history bound.
                     cache.json_data = {
+                        "history_from": DAY + day,
                         "date": (DAY + 2 * day).date(),
                         "sample_value": 0,
                         "target_value": Decimal(1) / 24,
@@ -1495,7 +1514,7 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
             [102, 203],
         )
 
-    def test_irrelevant_legacy_write_does_not_scan_partition_history(self):
+    def test_irrelevant_adaptive_write_does_not_scan_partition_history(self):
         day = 24 * HOUR
         symbol, candle = self.model(
             AdaptiveCandle,
@@ -1520,13 +1539,6 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
         )
         write(symbol, DAY, day, ticks([100] * 24))
         collect_derived(candle, DAY, DAY + day)
-        for row in CandleCache.objects.filter(candle=candle):
-            row.json_data = {
-                k: v
-                for k, v in row.json_data.items()
-                if k in ("date", "target_value", "sample_value", "next")
-            }
-            row.save(update_fields=["json_data"])
         with patch.object(
             TradeDataQuerySet,
             "connected_start",
