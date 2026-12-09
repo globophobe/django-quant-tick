@@ -182,6 +182,22 @@ def convert_trade_data_to_daily(
     logger.info(f"{symbol!s}: done")
 
 
+def _compaction_source_snapshot(rows):
+    return {
+        row.pk: (
+            row.timestamp,
+            row.frequency,
+            row.uid,
+            row.raw_data.name,
+            row.aggregated_data.name,
+            row.filtered_data.name,
+            row.json_data,
+            row.ok,
+        )
+        for row in rows
+    }
+
+
 def convert_trade_data(
     symbol: Symbol,
     trade_data: QuerySet,
@@ -197,6 +213,7 @@ def convert_trade_data(
     only when no files are present.
     """
     objs = list(trade_data)
+    source_snapshot = _compaction_source_snapshot(objs)
     delta = timestamp_to - timestamp_from
     frequency = int(delta.total_seconds() / 60)
     assert frequency in (Frequency.HOUR, Frequency.DAY)
@@ -318,19 +335,6 @@ def convert_trade_data(
         ok=validation_state,
         json_data=json_data,
     )
-    source_state = {
-        obj.pk: (
-            obj.timestamp,
-            obj.frequency,
-            obj.uid,
-            obj.raw_data.name,
-            obj.aggregated_data.name,
-            obj.filtered_data.name,
-            obj.json_data,
-            obj.ok,
-        )
-        for obj in objs
-    }
     target_names = {
         target._meta.get_field(str(file_data)).generate_filename(
             target,
@@ -351,22 +355,9 @@ def convert_trade_data(
     close_old_connections()
     with TradeData.storage_transaction(symbol, assert_lease_owned):
         locked_objs = list(
-            TradeData.objects.select_for_update().filter(pk__in=source_state)
+            TradeData.objects.select_for_update().filter(pk__in=source_snapshot)
         )
-        locked_state = {
-            obj.pk: (
-                obj.timestamp,
-                obj.frequency,
-                obj.uid,
-                obj.raw_data.name,
-                obj.aggregated_data.name,
-                obj.filtered_data.name,
-                obj.json_data,
-                obj.ok,
-            )
-            for obj in locked_objs
-        }
-        if locked_state != source_state:
+        if _compaction_source_snapshot(locked_objs) != source_snapshot:
             raise RuntimeError("TradeData changed during compaction.")
         if assert_lease_owned is not None:
             assert_lease_owned()
