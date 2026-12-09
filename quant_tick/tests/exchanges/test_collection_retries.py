@@ -1550,7 +1550,10 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                     self.assertEqual(self.market.calls, [])
                     self.assertFalse(saved.exists())
                     self.collect_candle_window(venue, start, fetch_end)
-                    self.assertTrue(self.market.calls)
+                    if shifted == ten + 20 * MINUTE:
+                        self.assertEqual(len(self.market.calls), 1)
+                    else:
+                        self.assertTrue(self.market.calls)
                     self.assertTrue(saved.exists())
 
                     self.collect_candle_window(
