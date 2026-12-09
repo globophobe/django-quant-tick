@@ -16,6 +16,17 @@ from .volume_brackets import aggregate_volume_brackets, parse_volume_brackets
 ZERO = Decimal(0)
 
 
+def parse_trade_count(value: object, *, venue: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{venue} trade count must be numeric, not Boolean")
+    number = Decimal(str(value))
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError(f"{venue} trade count must be an integer")
+    return int(number)
+
+
 def candles_to_data_frame(
     timestamp_from: datetime,
     timestamp_to: datetime,

@@ -11,6 +11,7 @@ from quant_tick.lib import (
     iter_missing,
     parse_datetime,
     parse_fixed_resolution_minutes,
+    parse_trade_count,
 )
 
 from ..quicknode.api import available, history_start
@@ -199,17 +200,6 @@ def _native_close(item, interval):
     )
 
 
-def _trade_count(value):
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise TypeError("Hyperliquid trade count must be numeric, not Boolean")
-    number = Decimal(str(value))
-    if not number.is_finite() or number != number.to_integral_value():
-        raise ValueError("Hyperliquid trade count must be an integer")
-    return int(number)
-
-
 def native_hyperliquid_candles(
     api_symbol, timestamp_from, timestamp_to, resolution="1m"
 ):
@@ -286,7 +276,9 @@ def native_hyperliquid_candles(
             "low": [Decimal(str(item["l"])) for item in rows],
             "close": [Decimal(str(item["c"])) for item in rows],
             "notional": [Decimal(str(item["v"])) for item in rows],
-            "trades": [_trade_count(item.get("n")) for item in rows],
+            "trades": [
+                parse_trade_count(item.get("n"), venue="Hyperliquid") for item in rows
+            ],
         }
     )
     closes = pd.Series(

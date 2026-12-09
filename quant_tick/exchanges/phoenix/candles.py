@@ -8,22 +8,12 @@ from quant_tick.lib import (
     candles_to_data_frame,
     iter_chunks,
     parse_fixed_resolution_minutes,
+    parse_trade_count,
     resample_candles,
 )
 
 from .api import get_phoenix_response, to_millis
 from .constants import CANDLE_MAX_RESULTS, CANDLE_RESOLUTIONS_BY_MINUTES
-
-
-def _trade_count(value):
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise TypeError("Phoenix trade count must be numeric, not Boolean")
-    number = Decimal(str(value))
-    if not number.is_finite() or number != number.to_integral_value():
-        raise ValueError("Phoenix trade count must be an integer")
-    return int(number)
 
 
 def phoenix_candles(
@@ -88,7 +78,9 @@ def phoenix_candles(
                         else None
                         for name, key in fields.items()
                     },
-                    "trades": _trade_count(candle.get("tradeCount")),
+                    "trades": parse_trade_count(
+                        candle.get("tradeCount"), venue="Phoenix"
+                    ),
                 }
             )
     if not rows:
