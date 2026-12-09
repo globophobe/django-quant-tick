@@ -1531,20 +1531,32 @@ class CollectionRetryTest(BaseSymbolTest, TestCase):
                 self.assertTrue(self.candles(venue).filter(timestamp=missing).exists())
 
     def test_shifted_final_open_after_aligned_history(self):
-        start = START + 9 * HOUR
-        for v in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
-            with self.subTest(v=v):
-                self.market.set_candles(start, 2, HOUR)
-                self.collect_candle_window(v, start, start + 2 * HOUR, True)
-                shifted = start + 2 * HOUR - MINUTE
-                self.market.candles[ms(shifted)] = ("100", "105", "95", "102")
-                self.market.calls.clear()
-                self.collect_candle_window(v, start, shifted + HOUR)
-                broad = self.candles(v).filter(timestamp=shifted).exists()
-                reads = len(self.market.calls)
-                self.collect_candle_window(v, shifted, shifted + HOUR, True)
-                self.assertTrue(self.candles(v).filter(timestamp=shifted).exists())
-                self.assertTrue(broad, f"broad made {reads} reads")
+        ten = START + 10 * HOUR
+        eleven = ten + HOUR
+        for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):
+            for start, shifted, fetch_end in (
+                (ten, ten + 20 * MINUTE, eleven + 30 * MINUTE),
+                (ten - HOUR, ten + 59 * MINUTE, eleven + 59 * MINUTE),
+            ):
+                with self.subTest(venue=venue, shifted=shifted):
+                    self.candles(venue).delete()
+                    self.market.set_candles(ten - HOUR, 2, HOUR)
+                    self.collect_candle_window(venue, start, eleven, retry=True)
+                    self.market.candles[ms(shifted)] = ("100", "105", "95", "102")
+                    saved = self.candles(venue).filter(timestamp=shifted)
+                    self.market.calls.clear()
+
+                    self.collect_candle_window(venue, start, eleven + 29 * MINUTE)
+                    self.assertEqual(self.market.calls, [])
+                    self.assertFalse(saved.exists())
+                    self.collect_candle_window(venue, start, fetch_end)
+                    self.assertTrue(self.market.calls)
+                    self.assertTrue(saved.exists())
+
+                    self.collect_candle_window(
+                        venue, shifted, shifted + HOUR, retry=True
+                    )
+                    self.assertTrue(saved.exists())
 
     def test_binance_short_outside_range(self):
         for v in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
