@@ -242,11 +242,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
     def get_cache_queryset(self):
         return CandleCache.objects.filter(candle=self).alias(
-            covered_until=F("timestamp")
-            + models.ExpressionWrapper(
-                Cast("frequency", models.IntegerField()) * timedelta(minutes=1),
-                output_field=models.DurationField(),
-            )
+            covered_until=CandleCache.end_expression()
         )
 
     def get_retry_cache(self, timestamp_from, timestamp_to):
@@ -409,13 +405,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         latest = (
             CandleCache.objects.filter(candle_id=OuterRef("pk"))
             .order_by("-timestamp")
-            .annotate(
-                covered_until=F("timestamp")
-                + models.ExpressionWrapper(
-                    Cast("frequency", models.IntegerField()) * timedelta(minutes=1),
-                    output_field=models.DurationField(),
-                )
-            )
+            .annotate(covered_until=CandleCache.end_expression())
             .values("covered_until")[:1]
         )
         first = CandleCache.objects.filter(candle_id=OuterRef("pk")).order_by(
@@ -1070,6 +1060,14 @@ class CandleCache(models.Model):
     timestamp = models.DateTimeField(_("timestamp"), db_index=True)
     frequency = models.PositiveIntegerField(_("frequency"), db_index=True)
     json_data = JSONField(_("json data"), default=dict)
+
+    @staticmethod
+    def end_expression():
+        """Exclusive end of the checkpoint's coverage, measured in minutes."""
+        return F("timestamp") + models.ExpressionWrapper(
+            Cast("frequency", models.IntegerField()) * timedelta(minutes=1),
+            output_field=models.DurationField(),
+        )
 
     class Meta:
         db_table = "quant_tick_candle_cache"

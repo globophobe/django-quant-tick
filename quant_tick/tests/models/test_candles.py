@@ -432,6 +432,22 @@ class CandleInitializeTest(BaseSymbolTest, BaseDayIteratorTest, TestCase):
         self.assertEqual(timestamp_from, self.one_day_from_now)
         self.assertEqual(timestamp_to, self.three_days_from_now)
 
+    def test_correction_at_hour_end_keeps_the_checkpoint_for_retry(self):
+        start = self.timestamp_from + pd.Timedelta("10h")
+        end = start + pd.Timedelta("1h")
+        checkpoint = CandleCache.objects.create(
+            candle=self.candle, timestamp=start, frequency=Frequency.HOUR
+        )
+        self.assertIsNone(self.candle.get_retry_cache(end - pd.Timedelta("1min"), end))
+
+        Candle.invalidate_from(self.candle.symbol, end, end + pd.Timedelta("1min"))
+        self.assertEqual(
+            list(CandleCache.objects.filter(candle=self.candle)), [checkpoint]
+        )
+        self.assertEqual(
+            self.candle.get_retry_cache(end, end + pd.Timedelta("1min")), checkpoint
+        )
+
     def test_initial_timestamp_from_with_both_candle_date_from_and_candle_cache(self):
         self.candle.date_from = self.one_day_from_now.date()
         for i in range(2):
