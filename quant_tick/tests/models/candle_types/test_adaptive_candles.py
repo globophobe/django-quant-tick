@@ -23,36 +23,38 @@ from .base import BaseHourIteratorTest, BaseThresholdCandleTest
 
 class AdaptiveCandleTest(BaseWriteTradeDataTest, TestCase):
     def test_cache_target_value_is_updated(self):
-        now = get_current_time()
-        one_day_ago = now - pd.Timedelta("1d")
-        yesterday = one_day_ago.date()
-        timestamp_from = get_min_time(one_day_ago, "1d")
-        timestamp_to = timestamp_from + pd.Timedelta("1d")
+        now = datetime(2026, 1, 10, 12, tzinfo=UTC)
+        day = timedelta(days=1)
         symbol = self.get_symbol()
         candle = AdaptiveCandle.objects.create(
             symbol=symbol,
             json_data={
                 "source_data": FileData.RAW,
                 "sample_type": SampleType.VOLUME,
-                "moving_average_number_of_days": 1,
+                "moving_average_number_of_days": 7,
                 "target_candles_per_day": 1,
                 "cache_reset": Frequency.DAY,
             },
         )
-        raw = self.get_raw(
-            timestamp_from,
-            price=Decimal(1),
-            notional=Decimal(123),
+        for date in range(2, 11):
+            at = datetime(2026, 1, date, tzinfo=UTC)
+            raw = self.get_raw(at, price=Decimal(1), notional=Decimal(date))
+            TradeData.write(symbol, at, at + day, pd.DataFrame([]), raw_trades=raw)
+
+        history = candle.get_trade_data_for_moving_average(now).order_by("timestamp")
+        self.assertEqual(
+            [at.day for at in history.values_list("timestamp", flat=True)],
+            list(range(3, 10)),
         )
-        TradeData.write(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            pd.DataFrame([]),
-            raw_trades=raw,
+        cache = candle.get_cache_data(
+            now, {"date": (now - day).date(), "target_value": 0}
         )
-        cache = candle.get_cache_data(now, {"date": yesterday, "target_value": 0})
-        self.assertEqual(cache["target_value"], 123)
+        self.assertEqual(cache["target_value"], 6)
+        pending = {"next": {"timestamp": now - 2 * day}}
+        self.assertEqual(
+            candle.get_source_timestamp_from(now, pending),
+            datetime(2026, 1, 1, tzinfo=UTC),
+        )
 
     def test_cache_target_value_is_not_updated(self):
         candle = AdaptiveCandle(

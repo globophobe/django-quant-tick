@@ -40,6 +40,12 @@ def camel_to_snake(value: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", value).lower()
 
 
+def adaptive_warmup_bounds(reference, config):
+    """The configured days preceding the reference's UTC day, end exclusive."""
+    end = get_min_time(reference, "1d")
+    return end - timedelta(days=config["moving_average_number_of_days"]), end
+
+
 class _AdaptiveRepairHistory:
     """Reuse trade-history reads across the adaptive series affected by one write."""
 
@@ -448,7 +454,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         ]
         start = max(bounds) if bounds else None
         if days and start is not None:
-            start = get_min_time(start, "1d") - timedelta(days=days)
+            start, _ = adaptive_warmup_bounds(start, config)
 
         # Legacy adaptive checkpoints identify only the connected prefix of trade history.
         if (
