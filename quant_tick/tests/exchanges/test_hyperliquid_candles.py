@@ -699,7 +699,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
             expected,
         )
 
-    def test_overlapping_retries_keep_one_native_or_fallback_interval(self):
+    def test_overlapping_retries_keep_the_native_candle_in_either_order(self):
         start = pd.Timestamp("2026-04-25T00:00Z")
         hour = pd.Timedelta("1h")
         opening = start + pd.Timedelta("2s")
@@ -715,8 +715,8 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         fallback = self.get_candle_data(start + hour).assign(volume=15, trades=1)
         fallback = fallback.set_index("timestamp")
         for native_first in (False, True):
-            for legacy in (False, True):
-                with self.subTest(native_first=native_first, legacy=legacy):
+            for untagged in (False, True):
+                with self.subTest(native_first=native_first, untagged=untagged):
                     symbol = self.get_hyperliquid_symbol()
                     windows = [
                         (start, opening + hour),
@@ -757,7 +757,7 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                             exchange_candles(
                                 symbol, lower, upper, resolution=60, retry=True
                             )
-                            if legacy:
+                            if untagged:
                                 for row in ExchangeCandleData.objects.filter(
                                     symbol=symbol
                                 ):
