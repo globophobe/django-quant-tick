@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from functools import partial
 
 import pandas as pd
 from django.db import transaction
@@ -208,16 +209,31 @@ class TimeBasedCandle(Candle):
 
     def get_repair_state(self, timestamp, restart, data):
         """Reuse partial totals only within the first changed window."""
+        if not data.get("next"):
+            following = (
+                CandleCache.objects.filter(candle=self, timestamp__gte=restart)
+                .order_by("timestamp")
+                .values_list("timestamp", flat=True)
+                .first()
+            )
+            if following is not None:
+                # Independent fixed windows may have been collected after a gap.
+                restart = max(restart, min(timestamp, following))
+                data["next_timestamp"] = self.get_window_start(restart)
         start = self.get_window_start(timestamp)
         if start >= restart:
             return start, self.get_initial_cache(start)
         return restart, data
 
-    def delete_dependent_data(self, restart, timestamp_to, delete_from):
+    def delete_dependent_data(self, restart, timestamp_to, data):
         """Preserve fixed windows and checkpoint coverage beyond the changed inputs."""
         end = self.get_window_start(timestamp_to - timedelta(microseconds=1))
         end += pd.Timedelta(self.json_data["window"])
-        self.on_retry(restart, end, timestamp_delete_from=delete_from)
+        self.on_retry(restart, end)
+
+    def _prepare_retry_deletion(self, start, end, data):
+        # The aligned retry window already identifies every row to replace.
+        return partial(self.on_retry, start, end)
 
     def get_max_timestamp_to(
         self, timestamp_from: datetime, timestamp_to: datetime

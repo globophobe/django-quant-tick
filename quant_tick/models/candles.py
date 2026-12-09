@@ -493,30 +493,17 @@ class Candle(AbstractCodeName, PolymorphicModel):
             # Retain the initial state and original phase when no earlier
             # checkpoint survives, including a compacted first day.
             data = self.get_initial_cache(start)
-        if "window" in self.json_data and not data.get("next"):
-            following = (
-                CandleCache.objects.filter(candle=self, timestamp__gte=restart)
-                .order_by("timestamp")
-                .values_list("timestamp", flat=True)
-                .first()
-            )
-            if following is not None:
-                # Independent fixed windows may have been collected after a gap.
-                restart = max(restart, min(timestamp, following))
-                data["next_timestamp"] = self.get_window_start(restart)
         restart, data = self.get_repair_state(timestamp, restart, data)
         if history_from is not None:
             data["history_from"] = history_from
-        delete_from = self.get_retry_timestamp_delete_from(restart, data)
-        if "window" in self.json_data:
-            delete_from = self.get_window_start(delete_from)
-        self.delete_dependent_data(restart, timestamp_to, delete_from)
+        self.delete_dependent_data(restart, timestamp_to, data)
         # The remaining state ends here even when a later explicit retry starts
         # beyond it. A normal append across a gap has no such restart cache.
         self.write_cache(restart, restart, data)
 
-    def delete_dependent_data(self, restart, timestamp_to, delete_from):
+    def delete_dependent_data(self, restart, timestamp_to, data):
         """Stateful candles depend on every subsequent source partition."""
+        delete_from = self.get_retry_timestamp_delete_from(restart, data)
         self.delete_cache_from_boundary(restart)
         CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
 
@@ -634,8 +621,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
             aggregate_partitions(on_partition=commit_append_partition)
             return
 
-        timestamp_delete_from = self.get_retry_timestamp_delete_from(
-            min_ts_from, cache_data
+        delete_replaced_rows = self._prepare_retry_deletion(
+            min_ts_from, max_ts_to, cache_data
         )
         with SpooledTemporaryFile(max_size=1024 * 1024) as staged:
             partition_count = 0
@@ -651,9 +638,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 self._lock_write(
                     revision, source_ids, source_from, timestamp_to, watermark
                 )
-                self.on_retry(
-                    min_ts_from, max_ts_to, timestamp_delete_from=timestamp_delete_from
-                )
+                delete_replaced_rows()
                 for _ in range(partition_count):
                     ts_from, ts_to, checkpoint, data = pickle.load(staged)
                     self.write_cache(ts_from, ts_to, checkpoint)
@@ -724,6 +709,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
             raise ValueError(
                 "Candle retry stopped before all requested trade partitions were read"
             )
+
+    def _prepare_retry_deletion(self, start, end, data):
+        """Capture the pending opening before aggregation advances the checkpoint."""
+        delete_from = self.get_retry_timestamp_delete_from(start, data)
+        return partial(self.on_retry, start, end, timestamp_delete_from=delete_from)
 
     def get_retry_timestamp_delete_from(
         self, timestamp_from: datetime, cache_data: dict | None
