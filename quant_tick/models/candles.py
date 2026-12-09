@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import cached_property
 from tempfile import SpooledTemporaryFile
 
 import pandas as pd
@@ -38,6 +39,63 @@ logger = logging.getLogger(__name__)
 def camel_to_snake(value: str) -> str:
     """Convert camelCase to snake_case."""
     return re.sub(r"(?<!^)(?=[A-Z])", "_", value).lower()
+
+
+class _AdaptiveRepairHistory:
+    """Reuse trade-history reads across the adaptive series affected by one write."""
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self._prefixes = {}
+        self._activity = {}
+
+    @cached_property
+    def first_trade(self):
+        return (
+            TradeData.objects.filter(symbol=self.symbol)
+            .order_by("timestamp")
+            .values_list("timestamp", flat=True)
+            .first()
+        )
+
+    def connected_start(self, lower, upper):
+        key = lower, upper
+        if key not in self._prefixes:
+            self._prefixes[key] = TradeData.objects.connected_start(
+                self.symbol, lower, upper, max_gap=MAX_CALLBACK_CANDLE_GAP
+            )
+        return self._prefixes[key]
+
+    def enables_skipped_day(self, start, first_checkpoint, days, sample_type):
+        first_trade = self.first_trade
+        if first_trade is None or first_trade <= start:
+            return False
+        # Earlier history can make the leading gap on the first trade's day tolerable.
+        lower = get_min_time(first_trade, "1d")
+        upper = lower + timedelta(days=days)
+        if (
+            first_trade == lower
+            or first_trade - lower > MAX_CALLBACK_CANDLE_GAP
+            or upper >= first_checkpoint
+            or self.connected_start(lower, upper) - lower > MAX_CALLBACK_CANDLE_GAP
+        ):
+            return False
+        key = lower, upper, sample_type
+        if key not in self._activity:
+            totals = TradeData.objects.filter(
+                symbol=self.symbol, timestamp__gte=lower, timestamp__lt=upper
+            ).aggregate(
+                total=Sum(
+                    Cast(
+                        KeyTextTransform.from_lookup(
+                            f"json_data__candle__{sample_type}"
+                        ),
+                        BigDecimalField("total"),
+                    )
+                )
+            )
+            self._activity[key] = totals["total"] or Decimal(0)
+        return self._activity[key] > 0
 
 
 class Candle(AbstractCodeName, PolymorphicModel):
@@ -335,18 +393,20 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
     @classmethod
     def invalidate_from(cls, symbol, timestamp, timestamp_to):
-        """Roll back affected candle caches before writing trades, under the symbol lock.
+        """Roll back series affected by a historical trade write under the symbol lock."""
+        candidates = cls._series_processed_after(symbol, timestamp)
+        history = _AdaptiveRepairHistory(symbol)
+        affected_ids = [
+            series.pk
+            for series in candidates
+            if cls._needs_trade_rollback(series, timestamp_to, history)
+        ]
+        for candle in cls.objects.filter(pk__in=affected_ids).select_related("symbol"):
+            candle.rollback_cache(timestamp, timestamp_to)
 
-        New append-only data has no preceding checkpoint to invalidate. Every
-        historical insert/replacement is conservatively treated as changed,
-        regardless of the old partition's existence or validation status.
-        Ignore partitions before the requested/configured start and, for adaptive
-        candles, the finite warmup needed at that start. An older insert can also
-        establish the callback's history anchor for a skipped day, but only if its
-        warmup has usable coverage and a positive threshold. Legacy adaptive
-        bounds follow the connected prefix;
-        unrelated disconnected corrections must not replay the saved series.
-        """
+    @classmethod
+    def _series_processed_after(cls, symbol, changed_from):
+        """An append at or beyond the latest checkpoint cannot invalidate earlier output."""
         latest = (
             CandleCache.objects.filter(candle_id=OuterRef("pk"))
             .order_by("-timestamp")
@@ -362,111 +422,58 @@ class Candle(AbstractCodeName, PolymorphicModel):
         first = CandleCache.objects.filter(candle_id=OuterRef("pk")).order_by(
             "timestamp"
         )
-        candidates = (
+        return (
             cls.objects.non_polymorphic()
             .alias(processed_until=Subquery(latest))
-            .filter(symbol=symbol, processed_until__gt=timestamp)
+            .filter(symbol=symbol, processed_until__gt=changed_from)
             .annotate(
                 history_from=Subquery(first.values("json_data__history_from")[:1]),
                 first_timestamp=Subquery(first.values("timestamp")[:1]),
             )
             .values_list(
-                "pk", "date_from", "json_data", "history_from", "first_timestamp"
+                "pk",
+                "date_from",
+                "json_data",
+                "history_from",
+                "first_timestamp",
+                named=True,
             )
         )
-        ids = []
-        first_trade = None
-        history_read = False
-        prefixes = {}
-        activity = {}
 
-        def connected_start(lower, upper):
-            key = lower, upper
-            if key not in prefixes:
-                prefixes[key] = TradeData.objects.connected_start(
-                    symbol, lower, upper, max_gap=MAX_CALLBACK_CANDLE_GAP
-                )
-            return prefixes[key]
+    @classmethod
+    def _needs_trade_rollback(cls, series, changed_until, history):
+        config = series.json_data
+        days = config.get("moving_average_number_of_days", 0)
+        history_from = series.history_from
+        legacy_adaptive = days and history_from is None
+        if history_from is None:
+            history_from = cls._legacy_history_from(config, series.first_timestamp)
+        bounds = [
+            parse_datetime(value)
+            for value in (series.date_from, history.symbol.date_from, history_from)
+            if value is not None
+        ]
+        start = max(bounds) if bounds else None
+        if days and start is not None:
+            start = get_min_time(start, "1d") - timedelta(days=days)
 
-        def enables_warmup(start, first_timestamp, days, sample_type):
-            nonlocal first_trade, history_read
-            if not history_read:
-                first_trade = (
-                    TradeData.objects.filter(symbol=symbol)
-                    .order_by("timestamp")
-                    .values_list("timestamp", flat=True)
-                    .first()
-                )
-                history_read = True
-            if first_trade is None or first_trade <= start:
-                return False
-            # Only the warmup starting on the first stored trade's day can gain
-            # a tolerated leading gap from an older history anchor. It need not
-            # be the first requested day's warmup.
-            lower = get_min_time(first_trade, "1d")
-            upper = lower + timedelta(days=days)
-            if (
-                first_trade == lower
-                or first_trade - lower > MAX_CALLBACK_CANDLE_GAP
-                or upper >= first_timestamp
-                or connected_start(lower, upper) - lower > MAX_CALLBACK_CANDLE_GAP
-            ):
-                return False
-            key = lower, upper, sample_type
-            if key not in activity:
-                totals = TradeData.objects.filter(
-                    symbol=symbol, timestamp__gte=lower, timestamp__lt=upper
-                ).aggregate(
-                    total=Sum(
-                        Cast(
-                            KeyTextTransform.from_lookup(
-                                f"json_data__candle__{sample_type}"
-                            ),
-                            BigDecimalField("total"),
-                        )
-                    ),
-                )
-                activity[key] = totals["total"] or Decimal(0)
-            return activity[key] > 0
+        # Legacy adaptive checkpoints identify only the connected prefix of trade history.
+        if (
+            legacy_adaptive
+            and changed_until < series.first_timestamp
+            and (start is None or changed_until > start)
+        ):
+            connected = history.connected_start(changed_until, series.first_timestamp)
+            if connected > changed_until + MAX_CALLBACK_CANDLE_GAP:
+                prefix = get_min_time(connected, "1d")
+                start = max(start, prefix) if start is not None else prefix
 
-        for pk, date_from, config, history_from, first_timestamp in candidates:
-            days = config.get("moving_average_number_of_days", 0)
-            legacy_adaptive = days and history_from is None
-            if history_from is None:
-                history_from = cls._legacy_history_from(config, first_timestamp)
-            bounds = [
-                parse_datetime(value)
-                for value in (date_from, symbol.date_from, history_from)
-                if value is not None
-            ]
-            start = max(bounds) if bounds else None
-            if days and start is not None:
-                start = get_min_time(start, "1d") - timedelta(days=days)
-            if start is not None and timestamp_to <= start:
-                if days and enables_warmup(
-                    start, first_timestamp, days, config["sample_type"]
-                ):
-                    ids.append(pk)
-                continue
-            if legacy_adaptive and timestamp_to < first_timestamp:
-                connected = connected_start(timestamp_to, first_timestamp)
-                if connected > timestamp_to + MAX_CALLBACK_CANDLE_GAP:
-                    prefix = get_min_time(connected, "1d")
-                    start = max(start, prefix) if start is not None else prefix
-            if (
-                start is not None
-                and timestamp_to <= start
-                and (
-                    not days
-                    or not enables_warmup(
-                        start, first_timestamp, days, config["sample_type"]
-                    )
-                )
-            ):
-                continue
-            ids.append(pk)
-        for candle in cls.objects.filter(pk__in=ids).select_related("symbol"):
-            candle.rollback_cache(timestamp, timestamp_to)
+        # The correction reaches processed trades or their adaptive warmup.
+        if start is None or changed_until > start:
+            return True
+        return bool(days) and history.enables_skipped_day(
+            start, series.first_timestamp, days, config["sample_type"]
+        )
 
     def rollback_cache(self, timestamp, timestamp_to):
         """Retain reusable state and discard output dependent on changed inputs."""
