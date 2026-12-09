@@ -226,7 +226,10 @@ def convert_trade_data(
         for obj in objs
         if obj.json_data is not None and "candle" in obj.json_data
     ]
-    for file_data in symbol.trade_data_fields:
+    stored_fields = symbol.trade_data_fields
+    for file_data in TradeData.CANDLE_SOURCE_PRIORITY:
+        if file_data not in stored_fields:
+            continue
         data_frames = {
             obj: obj.get_data_frame(file_data)
             for obj in objs
@@ -286,11 +289,7 @@ def convert_trade_data(
             df.reset_index(inplace=True)
             if len(df):
                 prepared_files[file_data] = TradeData.prepare_data(df)
-                if file_data in (
-                    FileData.RAW,
-                    FileData.AGGREGATED,
-                    FileData.FILTERED,
-                ):
+                if candle_df is None:
                     candle_df = df
 
     json_data = None

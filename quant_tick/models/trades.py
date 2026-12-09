@@ -173,6 +173,8 @@ class TradeDataQuerySet(QuerySet):
 class TradeData(AbstractDataStorage):
     """Trade data."""
 
+    CANDLE_SOURCE_PRIORITY = (FileData.FILTERED, FileData.AGGREGATED, FileData.RAW)
+
     symbol = models.ForeignKey(
         "quant_tick.Symbol", related_name="trade_data", on_delete=models.CASCADE
     )
@@ -232,7 +234,7 @@ class TradeData(AbstractDataStorage):
 
     def get_candle_source_data(self) -> str | None:
         """Return the source field of the trade candle."""
-        for file_data in (FileData.FILTERED, FileData.AGGREGATED, FileData.RAW):
+        for file_data in self.CANDLE_SOURCE_PRIORITY:
             if self.has_data_frame(file_data):
                 return file_data
         return None

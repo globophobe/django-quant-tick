@@ -1081,6 +1081,71 @@ class TradeStorageConcurrencyTest(
                     200,
                 )
 
+    def test_compaction_keeps_all_three_files_and_uses_the_filtered_trades(self):
+        symbol = self.get_symbol(
+            save_raw=True, save_aggregated=True, significant_trade_filter=200
+        )
+        start = self.timestamp_from
+        raw = pd.DataFrame(
+            [
+                self.get_random_trade(
+                    timestamp=start + pd.Timedelta(seconds=second),
+                    price=Decimal(price),
+                    notional=Decimal(1),
+                    tick_rule=1,
+                )
+                for second, price in ((0, 90), (0, 100), (1, 210))
+            ]
+        )
+        reference = pd.DataFrame(
+            [{"timestamp": start, "volume": 400, "notional": 3, "trades": 3}]
+        )
+        (minute,) = TradeData.write(
+            symbol, start, start + pd.Timedelta("1min"), reference, raw_trades=raw
+        )
+        TradeData.objects.bulk_create(
+            [
+                TradeData(
+                    symbol=symbol,
+                    timestamp=start + pd.Timedelta(minutes=i),
+                    frequency=1,
+                    ok=True,
+                )
+                for i in range(1, 60)
+            ]
+        )
+        originals = {field: minute.get_data_frame(field) for field in FileData}
+        self.assertEqual(
+            [
+                originals[field].price.iloc[0]
+                for field in (FileData.RAW, FileData.AGGREGATED, FileData.FILTERED)
+            ],
+            [90, 100, 210],
+        )
+
+        with patch.object(
+            TradeData,
+            "get_data_frame",
+            autospec=True,
+            side_effect=TradeData.get_data_frame,
+        ) as read:
+            convert_trade_data_to_daily(symbol, start, start + pd.Timedelta("1h"))
+        self.assertCountEqual(
+            [call.args for call in read.call_args_list],
+            [(minute, field) for field in FileData],
+        )
+        hour = TradeData.objects.get(symbol=symbol, frequency=Frequency.HOUR)
+        for field, frame in originals.items():
+            pd.testing.assert_frame_equal(hour.get_data_frame(field), frame)
+        self.assertEqual(
+            hour.json_data["candle"],
+            aggregate_candle(
+                originals[FileData.FILTERED],
+                min_volume_exponent=1,
+                min_notional_exponent=1,
+            ),
+        )
+
     def test_compaction_preserves_prices_that_disagree_with_the_source_summary(self):
         symbol = self.get_symbol(save_raw=True)
         start, end = self.timestamp_from, self.timestamp_from + pd.Timedelta(hours=1)
