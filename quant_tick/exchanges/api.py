@@ -661,6 +661,8 @@ def _may_have_later_open(
         return False
     return (
         last_opening < get_complete_interval_end(latest_opening, frequency)
+        # The midpoint is a heuristic for shifted opens. After an aligned 10:00
+        # hourly open, probe from 11:30, when a 10:30 candle could have closed.
         or latest_opening - last_opening >= interval / 2
         or last_opening < latest_opening
         and last_opening != get_complete_interval_end(last_opening, frequency)
