@@ -2,10 +2,9 @@ import logging
 import pickle
 import re
 from collections.abc import Callable, Generator, Iterator
-from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
-from functools import cached_property
+from functools import cached_property, partial
 from tempfile import SpooledTemporaryFile
 
 import pandas as pd
@@ -366,30 +365,24 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 TradeData.objects.order_by("-pk").values_list("pk", flat=True).first()
                 or 0
             )
-        with (
-            SpooledTemporaryFile(max_size=1024 * 1024)
-            if retry
-            else nullcontext() as prepared
-        ):
-            try:
-                self._collect_candles(
-                    timestamp_from,
-                    timestamp_to,
-                    retry,
-                    assert_lease_owned,
-                    max_gap=max_gap,
-                    prepared=prepared,
-                    revision=revision,
-                    watermark=watermark,
-                    history_from=history_from,
-                )
-            finally:
-                self.__dict__.pop("_source_ids", None)
-                self.__dict__.pop("_warmup_history", None)
-                self.__dict__.pop("_moving_average_values", None)
-                self.__dict__.pop("_history_anchor", None)
-                self.__dict__.pop("_window_anchor", None)
-                self.__dict__.pop("_resume_until", None)
+        try:
+            self._collect_candles(
+                timestamp_from,
+                timestamp_to,
+                retry,
+                assert_lease_owned,
+                max_gap=max_gap,
+                revision=revision,
+                watermark=watermark,
+                history_from=history_from,
+            )
+        finally:
+            self.__dict__.pop("_source_ids", None)
+            self.__dict__.pop("_warmup_history", None)
+            self.__dict__.pop("_moving_average_values", None)
+            self.__dict__.pop("_history_anchor", None)
+            self.__dict__.pop("_window_anchor", None)
+            self.__dict__.pop("_resume_until", None)
 
     @classmethod
     def invalidate_from(cls, symbol, timestamp, timestamp_to):
@@ -579,7 +572,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         assert_lease_owned,
         *,
         max_gap,
-        prepared,
         revision,
         watermark,
         history_from,
@@ -615,31 +607,76 @@ class Candle(AbstractCodeName, PolymorphicModel):
             source_from,
             self.get_source_timestamp_from(min_ts_from, cache_data),
         )
-        if retry:
-            timestamp_delete_from = self.get_retry_timestamp_delete_from(
-                min_ts_from, cache_data
-            )
-        processed_until = min_ts_from
-        prepared_count = 0
+        aggregate_partitions = partial(
+            self._aggregate_partitions,
+            min_ts_from,
+            max_ts_to,
+            cache_data,
+            history_from=history_from,
+            max_gap=max_gap,
+            require_all=retry,
+        )
+        if not retry:
 
-        def save_partition(ts_from, ts_to, data):
-            nonlocal prepared_count, revision, source_from
-            if history_from is not None:
-                cache_data["history_from"] = history_from
-            if prepared is not None:
-                pickle.dump((ts_from, ts_to, cache_data, data), prepared)
-                prepared_count += 1
-            else:
+            def commit_append_partition(ts_from, ts_to, checkpoint, data):
+                nonlocal revision, source_from
                 with TradeData.storage_transaction(self.symbol, assert_lease_owned):
                     self._lock_write(
                         revision, source_ids, source_from, ts_to, watermark
                     )
-                    self.write_cache(ts_from, ts_to, cache_data)
+                    self.write_cache(ts_from, ts_to, checkpoint)
                     self.write_data(ts_from, ts_to, data)
                     revision = self._cache_revision()
                     source_from = ts_to
                     source_ids.clear()
                     self._warmup_history.clear()
+
+            aggregate_partitions(on_partition=commit_append_partition)
+            return
+
+        timestamp_delete_from = self.get_retry_timestamp_delete_from(
+            min_ts_from, cache_data
+        )
+        with SpooledTemporaryFile(max_size=1024 * 1024) as staged:
+            partition_count = 0
+
+            def stage_retry_partition(ts_from, ts_to, checkpoint, data):
+                nonlocal partition_count
+                pickle.dump((ts_from, ts_to, checkpoint, data), staged)
+                partition_count += 1
+
+            aggregate_partitions(on_partition=stage_retry_partition)
+            staged.seek(0)
+            with TradeData.storage_transaction(self.symbol, assert_lease_owned):
+                self._lock_write(
+                    revision, source_ids, source_from, timestamp_to, watermark
+                )
+                self.on_retry(
+                    min_ts_from, max_ts_to, timestamp_delete_from=timestamp_delete_from
+                )
+                for _ in range(partition_count):
+                    ts_from, ts_to, checkpoint, data = pickle.load(staged)
+                    self.write_cache(ts_from, ts_to, checkpoint)
+                    self.write_data(ts_from, ts_to, data)
+
+    def _aggregate_partitions(
+        self,
+        start,
+        end,
+        cache_data,
+        *,
+        history_from,
+        max_gap,
+        require_all,
+        on_partition,
+    ):
+        processed_until = start
+        source_ids = self._source_ids
+
+        def finish_partition(ts_from, ts_to, data):
+            if history_from is not None:
+                cache_data["history_from"] = history_from
+            on_partition(ts_from, ts_to, cache_data, data)
 
         def skipped(ts_from, ts_to, trade_data, quiet):
             nonlocal processed_until
@@ -649,14 +686,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
             if quiet:
                 # Quiet days still need a checkpoint: a later warmup repair can
                 # make them eligible even when no published candles remain.
-                save_partition(ts_from, ts_to, [])
+                finish_partition(ts_from, ts_to, [])
             processed_until = ts_to
 
         for ts_from, ts_to, trade_data in self.iter_all(
-            min_ts_from,
-            max_ts_to,
+            start,
+            end,
             max_gap=max_gap,
-            require_all=retry,
+            require_all=require_all,
             on_skipped=skipped,
         ):
             source_ids[trade_data.pk] = trade_data.timestamp + timedelta(
@@ -679,27 +716,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
                 cache_data,
                 trade_candle=trade_candle,
             )
-            save_partition(ts_from, ts_to, boundary_data + data)
+            finish_partition(ts_from, ts_to, boundary_data + data)
             ts = ts_to.replace(tzinfo=None)
             logger.info(f"Candle {self}: {ts}")
             processed_until = ts_to
-        if retry and processed_until < max_ts_to:
+        if require_all and processed_until < end:
             raise ValueError(
                 "Candle retry stopped before all requested trade partitions were read"
             )
-        if prepared is not None:
-            prepared.seek(0)
-            with TradeData.storage_transaction(self.symbol, assert_lease_owned):
-                self._lock_write(
-                    revision, source_ids, source_from, timestamp_to, watermark
-                )
-                self.on_retry(
-                    min_ts_from, max_ts_to, timestamp_delete_from=timestamp_delete_from
-                )
-                for _ in range(prepared_count):
-                    ts_from, ts_to, cache_data, data = pickle.load(prepared)
-                    self.write_cache(ts_from, ts_to, cache_data)
-                    self.write_data(ts_from, ts_to, data)
 
     def get_retry_timestamp_delete_from(
         self, timestamp_from: datetime, cache_data: dict | None
