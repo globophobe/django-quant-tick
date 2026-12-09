@@ -1,5 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -343,12 +344,52 @@ def has_zero_trade_candle(
     return _zero_trade_quantities(candle) is True
 
 
+class CandleValidation(NamedTuple):
+    ok: bool | None
+    primary_quantity: str
+    ticks_mismatch: bool = False
+
+
+def observed_quantity_field(primary, candle):
+    """Use quote volume when the venue leaves the preferred quantity blank."""
+    if candle is not None and "volume" in candle and pd.isna(candle[primary]):
+        return "volume"
+    return primary
+
+
+def _reported_counts_match(aggregated, reference):
+    if "trades" not in reference:
+        return True
+    counts = reference.trades.dropna()
+    if counts.map(lambda value: isinstance(value, (bool, np.bool_))).any():
+        return None
+    actual = aggregated.get("ticks", pd.Series(dtype=int)).reindex(
+        counts.index, fill_value=0
+    )
+    return bool(actual.eq(counts).all())
+
+
 def validate_aggregated_candles(
     aggregated_candles: DataFrame,
     exchange_candles: DataFrame,
     *,
     missing_candles_are_zero: bool = False,
 ) -> bool | None:
+    """Return the collection verdict for the supplied candles."""
+    return compare_aggregated_candles(
+        aggregated_candles,
+        exchange_candles,
+        missing_candles_are_zero=missing_candles_are_zero,
+    ).ok
+
+
+def compare_aggregated_candles(
+    aggregated_candles: DataFrame,
+    exchange_candles: DataFrame,
+    *,
+    missing_candles_are_zero: bool = False,
+    volume_only: bool = False,
+) -> CandleValidation:
     """Compare collected quantities and optional venue-reported trade counts.
 
     Hyperliquid's ``n`` and Phoenix's ``tradeCount`` are examples mapped to
@@ -356,27 +397,21 @@ def validate_aggregated_candles(
     missing counts are ignored. Boolean counts mean verification is unavailable
     (``None``), since Python would otherwise treat them as zero or one.
     """
+    primary = (
+        "volume" if volume_only or "notional" not in exchange_candles else "notional"
+    )
     if not len(exchange_candles):
-        if missing_candles_are_zero and not len(aggregated_candles):
-            return True
-        return None
-
-    if "notional" in exchange_candles.columns:
-        key = "notional"
-    elif "volume" in exchange_candles.columns:
-        key = "volume"
-    else:
+        ok = True if missing_candles_are_zero and not len(aggregated_candles) else None
+        return CandleValidation(ok, primary)
+    quantities = exchange_candles[["volume"]] if volume_only else exchange_candles
+    if primary not in quantities:
         raise NotImplementedError
 
-    if "trades" in exchange_candles:
-        counts = exchange_candles.trades.dropna()
-        if counts.map(lambda value: isinstance(value, (bool, np.bool_))).any():
-            return None
-        actual = aggregated_candles.get("ticks", pd.Series(dtype=int)).reindex(
-            counts.index, fill_value=0
+    counts_match = _reported_counts_match(aggregated_candles, exchange_candles)
+    if not volume_only and counts_match is not True:
+        return CandleValidation(
+            counts_match, primary, ticks_mismatch=counts_match is False
         )
-        if not actual.eq(counts).all():
-            return False
 
     ok = None
     if len(aggregated_candles):
@@ -385,14 +420,12 @@ def validate_aggregated_candles(
         for row in aggregated_candles.itertuples():
             timestamp = row.Index
             try:
-                candle = exchange_candles.loc[timestamp]
+                candle = quantities.loc[timestamp]
             # Candle may be missing from API result.
             except KeyError:
                 missing_exchange_rows = True
             else:
-                quantity = key
-                if pd.isna(candle[quantity]) and "volume" in candle:
-                    quantity = "volume"
+                quantity = observed_quantity_field(primary, candle)
                 value = candle[quantity]
                 if pd.isna(value):
                     missing_exchange_rows = True
@@ -408,13 +441,13 @@ def validate_aggregated_candles(
         else:
             ok = True
     else:
-        ok = _zero_trade_quantities(exchange_candles)
+        ok = _zero_trade_quantities(quantities)
 
     if ok in (True, None):
-        missing = exchange_candles.index.difference(aggregated_candles.index)
+        missing = quantities.index.difference(aggregated_candles.index)
         if len(missing):
-            empty = _zero_trade_quantities(exchange_candles.loc[missing])
+            empty = _zero_trade_quantities(quantities.loc[missing])
             if empty is not True:
                 ok = empty
 
-    return ok
+    return CandleValidation(ok, primary, ticks_mismatch=counts_match is False)

@@ -25,10 +25,10 @@ from quant_tick.lib import (
     has_timestamps,
     iter_window,
     parse_datetime,
-    validate_aggregated_candles,
     validate_totals,
     volume_filter_with_time_window,
 )
+from quant_tick.lib.candles import CandleValidation, compare_aggregated_candles
 from quant_tick.testing import is_test
 
 from .base import AbstractDataStorage, JSONField
@@ -566,7 +566,7 @@ class TradeData(AbstractDataStorage):
             )
             json_data = {"candle": aggregate_candle(validation)}
 
-        ok = cls._validate_candles(obj.symbol, aggregated_candles, candles)
+        ok = cls.compare_candles(obj.symbol, aggregated_candles, candles).ok
         with transaction.atomic():
             obj.uid = uid
             obj.json_data = json_data
@@ -614,27 +614,26 @@ class TradeData(AbstractDataStorage):
                 timestamp_from,
                 timestamp_to,
             )
-        return cls._validate_candles(symbol, aggregated_candles, candles)
+        return cls.compare_candles(symbol, aggregated_candles, candles).ok
 
     @staticmethod
-    def _validate_candles(
+    def compare_candles(
         symbol: Symbol,
         aggregated_candles: DataFrame,
         exchange_candles: DataFrame,
-    ) -> bool | None:
-        """Return minute-candle agreement for ``TradeData.ok``.
+    ) -> CandleValidation:
+        """Compare trade-derived candles using the venue's validation policy.
 
         ``False`` reports a quantity or reported trade-count mismatch.
         For Binance futures' known aggregate-boundary limitation, see
         ``quant_tick.exchanges.binance_futures.base.BinanceFuturesMixin``.
         """
-        if symbol.exchange == Exchange.BYBIT_INVERSE and len(exchange_candles):
-            # Bybit truncates BTC turnover per trade; validate native USD contracts.
-            exchange_candles = exchange_candles[["volume"]]
-        return validate_aggregated_candles(
+        return compare_aggregated_candles(
             aggregated_candles,
             exchange_candles,
             missing_candles_are_zero=symbol.exchange == Exchange.BITFINEX,
+            # Bybit truncates BTC turnover per trade. Compare native USD contracts.
+            volume_only=symbol.exchange == Exchange.BYBIT_INVERSE,
         )
 
     class Meta:
