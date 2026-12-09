@@ -5,7 +5,7 @@ from itertools import pairwise
 
 from pandas import DataFrame, isna
 
-from quant_tick.constants import SymbolType
+from quant_tick.constants import Exchange, SymbolType
 from quant_tick.controllers import iter_api
 from quant_tick.lib import (
     candles_to_data_frame,
@@ -160,7 +160,14 @@ def fetch_binance_format_candles(
     ]
     if any(candle["timestamp"] > ts_to for candle in candles):
         raise ValueError("Binance candle response exceeds its requested window")
-    return candles_to_data_frame(timestamp_from, timestamp_to, candles)
+    venue = (
+        Exchange.BINANCE_FUTURES
+        if symbol_type == SymbolType.PERPETUAL
+        else Exchange.BINANCE
+    )
+    return candles_to_data_frame(
+        timestamp_from, timestamp_to, candles, source=(venue, api_symbol, interval)
+    )
 
 
 def binance_candles(

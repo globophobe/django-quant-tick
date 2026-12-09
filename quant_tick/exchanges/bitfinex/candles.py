@@ -4,6 +4,7 @@ from itertools import pairwise
 
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.controllers import iter_api, throttle_api_requests
 from quant_tick.lib import (
     candles_to_data_frame,
@@ -203,7 +204,12 @@ def fetch_bitfinex_candles(
         if (index == 0 or result[0] != results[index - 1][0])
         and get_bitfinex_candle_timestamp(result) >= timestamp_from
     ]
-    return candles_to_data_frame(timestamp_from, timestamp_to, candles)
+    return candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        candles,
+        source=(Exchange.BITFINEX, api_symbol, time_frame),
+    )
 
 
 def bitfinex_candles(

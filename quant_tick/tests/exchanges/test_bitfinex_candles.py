@@ -169,18 +169,22 @@ class BitfinexCandleRetryTest(BaseSymbolTest, TestCase):
         ):
             collect()
             saved = list(ExchangeCandleData.objects.filter(symbol=symbol).values())
-            for changes, decodable in (
-                ({3: 90, 4: 110}, True),
-                ({5: -1}, True),
-                ({2: 0}, True),
-                ({1: 105}, True),
-                ({4: -1}, True),
-                ({1: 0, 2: -1, 3: 0, 4: -10}, True),
-                ({1: True}, False),
-                ({3: "NaN"}, False),
-                ({5: "Infinity"}, False),
+            for changes, decodable, inconsistent_ohlc in (
+                ({3: 90, 4: 110}, True, True),
+                ({5: -1}, True, False),
+                ({2: 0}, True, True),
+                ({1: 105}, True, True),
+                ({4: -1}, True, False),
+                ({1: 0, 2: -1, 3: 0, 4: -10}, True, False),
+                ({1: True}, False, False),
+                ({3: "NaN"}, False, False),
+                ({5: "Infinity"}, False, False),
             ):
-                with self.subTest(changes=changes):
+                check_log = self.assertLogs if inconsistent_ohlc else self.assertNoLogs
+                with (
+                    self.subTest(changes=changes),
+                    check_log("quant_tick.lib.candles", "ERROR"),
+                ):
                     page = [row.copy() for row in source]
                     for field, value in changes.items():
                         page[2][field] = value

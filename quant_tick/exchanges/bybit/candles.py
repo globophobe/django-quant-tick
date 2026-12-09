@@ -166,7 +166,13 @@ def fetch_bybit_candles(
 
     if not rows:
         return _empty_candles()
-    return candles_to_data_frame(timestamp_from, timestamp_to, rows)
+    venue = Exchange.BYBIT if category == "spot" else f"bybit-{category}"
+    return candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        rows,
+        source=(venue, api_symbol, f"{source_minutes}m"),
+    )
 
 
 def bybit_candles(

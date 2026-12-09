@@ -4,6 +4,7 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
     get_current_time,
@@ -292,6 +293,7 @@ def native_hyperliquid_candles(
         timestamp_to,
         df.loc[complete].to_dict("records"),
         reverse=False,
+        source=(Exchange.HYPERLIQUID, api_symbol, interval),
     )
     frame.attrs["coverage_start"] = pd.Timestamp(coverage_start, unit="ms", tz="UTC")
     frame.attrs["native_coverage_start"] = frame.attrs["coverage_start"]

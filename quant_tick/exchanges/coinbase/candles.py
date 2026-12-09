@@ -6,6 +6,7 @@ from functools import partial
 
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
     iter_chunks,
@@ -132,7 +133,12 @@ def fetch_coinbase_candles(
     filtered_candles = [
         candle for candle in candles if candle["timestamp"] >= timestamp_from
     ]
-    return candles_to_data_frame(timestamp_from, timestamp_to, filtered_candles)
+    return candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        filtered_candles,
+        source=(Exchange.COINBASE, api_symbol, f"{granularity}s"),
+    )
 
 
 def coinbase_candles(

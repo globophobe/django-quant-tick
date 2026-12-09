@@ -4,6 +4,7 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
     iter_chunks,
@@ -32,6 +33,7 @@ def phoenix_candles(
         minutes for minutes in CANDLE_RESOLUTIONS_BY_MINUTES if target % minutes == 0
     )
     interval = pd.Timedelta(minutes=source)
+    timeframe = CANDLE_RESOLUTIONS_BY_MINUTES[source]
     fields = {
         "open": "open",
         "high": "high",
@@ -51,7 +53,7 @@ def phoenix_candles(
         data = get_phoenix_response(
             f"/v1/candles/{api_symbol.strip().upper()}",
             {
-                "timeframe": CANDLE_RESOLUTIONS_BY_MINUTES[source],
+                "timeframe": timeframe,
                 "startTime": to_millis(start),
                 "endTime": to_millis(end) - 1,
                 "enableExternalSource": "false",
@@ -89,7 +91,13 @@ def phoenix_candles(
         )
     frame = DataFrame(rows)
     frame["trades"] = pd.Series([row["trades"] for row in rows], dtype=object)
-    frame = candles_to_data_frame(timestamp_from, timestamp_to, frame, reverse=False)
+    frame = candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        frame,
+        reverse=False,
+        source=(Exchange.PHOENIX, api_symbol, timeframe),
+    )
     if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
         raise ValueError("Phoenix candle timestamps are not strictly increasing")
     if source == target:

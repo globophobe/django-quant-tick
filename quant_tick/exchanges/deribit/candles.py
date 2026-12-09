@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
     parse_fixed_resolution_minutes,
@@ -164,6 +165,7 @@ def fetch_deribit_candles(
         timestamp_to,
         rows,
         reverse=False,
+        source=(Exchange.DERIBIT, api_symbol, f"{source_minutes}m"),
     )
 
 

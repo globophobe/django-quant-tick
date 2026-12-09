@@ -1,3 +1,5 @@
+import logging
+from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal
 from typing import NamedTuple
@@ -13,6 +15,7 @@ from .calendar import iter_window
 from .dataframe import has_column_group, is_decimal_close
 from .volume_brackets import aggregate_volume_brackets, parse_volume_brackets
 
+logger = logging.getLogger(__name__)
 ZERO = Decimal(0)
 
 
@@ -32,8 +35,10 @@ def candles_to_data_frame(
     timestamp_to: datetime,
     candles: list[dict] | DataFrame,
     reverse: bool = True,
+    *,
+    source: tuple[str, str, str] | None = None,
 ) -> DataFrame:
-    """Get candle data_frame."""
+    """Select candles in range. Native fetches supply (venue, symbol, timeframe)."""
     data_frame = pd.DataFrame(candles)
     df = filter_by_timestamp(
         data_frame,
@@ -43,8 +48,42 @@ def candles_to_data_frame(
     )
     if len(df):
         df.set_index("timestamp", inplace=True)
+        if source is not None:
+            # A diagnostic must never turn a usable venue response into a failed fetch.
+            with suppress(Exception):
+                _report_inconsistent_ohlc(df, *source)
     # REST API, data is reverse order.
     return df.iloc[::-1] if reverse else df
+
+
+def _report_inconsistent_ohlc(frame, venue, symbol, timeframe):
+    high, low = frame["high"], frame["low"]
+    inconsistent = (
+        (high < low)
+        | (frame["open"] < low)
+        | (frame["open"] > high)
+        | (frame["close"] < low)
+        | (frame["close"] > high)
+    )
+    count = int(inconsistent.sum())
+    if count:
+        example = frame.iloc[inconsistent.argmax()]
+        logger.error(
+            "Inconsistent OHLC in %s %s candles (%s)",
+            venue,
+            symbol,
+            timeframe,
+            extra={
+                "affected_candles": count,
+                "example_candle": {
+                    "timestamp": example.name.isoformat(),
+                    **{
+                        field: str(example[field])
+                        for field in ("open", "high", "low", "close")
+                    },
+                },
+            },
+        )
 
 
 def validate_candle_timestamps(
