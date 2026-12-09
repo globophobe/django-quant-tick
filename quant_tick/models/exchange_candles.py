@@ -96,67 +96,104 @@ class ExchangeCandleData(models.Model):
         offset_minutes: int | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> None:
-        """Replace covered candles, preserving history before provider retention.
+        """Save returned candles that open in the request and close by the covered end.
 
-        Adapters may set coverage_start on the frame when the requested prefix
-        is unavailable. Missing bars inside the covered range are still removed.
-        Returned bars before that boundary replace only their observed timestamps.
-        An explicit grid replaces entire completed buckets, including old malformed
-        opens. Otherwise preserve each observation whose own closing boundary is
-        outside the window; native venue candles need not use the epoch grid.
-        Gap repairs set replace_window=False to update only returned observations;
-        extra fetch context cannot authorize deletion of omitted neighbors. The
-        returned rows retain prior read markers and the latest eligible row records
-        the new range. Merge only completed-opening coverage that overlaps; a
-        pre-retention observation cannot bridge two separately inspected ranges.
-        Markers remain readable when a subsequent query ends before the last row.
-        Gap reads leave absent observations retryable; the marker does not certify
-        holes between stored candles. Completion uses elapsed UTC time, including
-        when callers supply local bounds across daylight-saving changes.
-        Hyperliquid source tags let completed native intervals replace overlapping
-        QuickNode intervals across separate reads, without changing native opens.
-        Current native replacement coverage supersedes stored native rows; outside
-        it, existing native intervals retain precedence and can hold read markers.
-        Paid coverage cannot authorize deleting those retained native observations.
-        Persist the reported native close so later retries use the same boundary.
+        Ordinary gap fetches update observed opens. A retry (replace_window=True)
+        also removes missing candles where the provider could have returned them.
+        Either fetch can displace a fallback that overlaps a native candle.
         """
-        timestamp_from = parse_datetime(timestamp_from)
-        timestamp_to = min(
-            parse_datetime(timestamp_to),
-            parse_datetime(data_frame.attrs.get("coverage_end", timestamp_to)),
-        )
+        requested_start = parse_datetime(timestamp_from)
+        requested_end = parse_datetime(timestamp_to)
+        attrs = data_frame.attrs
         coverage_start = max(
-            timestamp_from,
-            parse_datetime(data_frame.attrs.get("coverage_start", timestamp_from)),
+            requested_start,
+            parse_datetime(attrs.get("coverage_start", requested_start)),
         )
-        rows = []
+        coverage_end = min(
+            requested_end, parse_datetime(attrs.get("coverage_end", requested_end))
+        )
+        rows_to_save = cls._completed_observations(
+            symbol, frequency, requested_start, coverage_end, data_frame
+        )
+        completed = cls._stored_candles_closed_by(
+            coverage_end, symbol.exchange, frequency, offset_minutes
+        )
+        if native_closes := attrs.get("native_closes"):
+            # A returned correction can shorten the old row's recorded close.
+            completed |= Q(
+                timestamp__in=[
+                    row.timestamp
+                    for row in rows_to_save
+                    if row.timestamp in native_closes
+                ]
+            )
+
+        with transaction.atomic():
+            if assert_lease_owned is not None:
+                assert_lease_owned()
+            # A provider can return individual candles older than its retention cutoff.
+            observed_before_coverage = [
+                row.timestamp for row in rows_to_save if row.timestamp < coverage_start
+            ]
+            covered_rows = cls.objects.in_range(
+                symbol, frequency, requested_start, coverage_end
+            ).filter(
+                completed,
+                Q(timestamp__gte=coverage_start)
+                | Q(timestamp__in=observed_before_coverage),
+            )
+            overlapping_fallback_ids, retained_rows = set(), []
+            if (
+                symbol.exchange == Exchange.HYPERLIQUID
+                and attrs.get("candle_sources") is not None
+            ):
+                rows_to_save, covered_rows, overlapping_fallback_ids, retained_rows = (
+                    cls._prefer_native_over_quicknode(
+                        symbol,
+                        frequency,
+                        rows_to_save,
+                        covered_rows,
+                        attrs,
+                        coverage_start,
+                        coverage_end,
+                        replace_window,
+                    )
+                )
+
+            if replace_window:
+                rows_to_replace = covered_rows
+            else:
+                # Gap fetches include neighbors for context, so omissions can be incidental.
+                rows_to_replace = covered_rows.filter(
+                    timestamp__in=[row.timestamp for row in rows_to_save]
+                )
+            cls._merge_fetch_markers(
+                rows_to_replace,
+                rows_to_save,
+                retained_rows,
+                attrs,
+                coverage_start,
+                coverage_end,
+                frequency,
+            )
+            rows_to_replace.delete()
+            cls.objects.filter(pk__in=overlapping_fallback_ids).delete()
+            cls.objects.bulk_create(rows_to_save)
+
+    @classmethod
+    def _completed_observations(
+        cls, symbol, frequency, requested_start, coverage_end, data_frame
+    ):
         interval = pd.Timedelta(f"{frequency}min")
-        sources = data_frame.attrs.get("candle_sources")
         native_closes = data_frame.attrs.get("native_closes", {})
-        completed = Q(timestamp__lte=timestamp_to - interval)
-        if symbol.exchange == Exchange.HYPERLIQUID:
-            completed = (completed & Q(json_data___native_close__isnull=True)) | Q(
-                LessThanOrEqual(
-                    Cast(
-                        KeyTextTransform("_native_close", "json_data"),
-                        models.DateTimeField(),
-                    ),
-                    Cast(models.Value(timestamp_to), models.DateTimeField()),
-                )
-            )
-        if offset_minutes is not None:
-            completed = Q(
-                timestamp__lt=get_complete_interval_end(
-                    timestamp_to, frequency, offset_minutes=offset_minutes
-                )
-            )
+        rows = []
         frame = normalize_timestamp_data_frame(data_frame)
         for row in frame.to_dict("records"):
             timestamp = to_utc_datetime(row["timestamp"])
-            if not timestamp_from <= timestamp < timestamp_to:
+            if not requested_start <= timestamp < coverage_end:
                 continue
             closing = native_closes.get(timestamp, timestamp + interval)
-            if closing > timestamp_to:
+            if closing > coverage_end:
                 continue
             json_data = get_model_json_data(
                 row,
@@ -186,185 +223,150 @@ class ExchangeCandleData(models.Model):
                     json_data=json_data,
                 )
             )
+        return rows
 
-        if native_closes:
-            # A returned correction can shorten the old row's recorded close.
-            completed |= Q(
-                timestamp__in=[
-                    row.timestamp for row in rows if row.timestamp in native_closes
-                ]
-            )
-
-        with transaction.atomic():
-            if assert_lease_owned is not None:
-                assert_lease_owned()
-            existing = (
-                cls.objects.in_range(
-                    symbol,
-                    frequency,
-                    timestamp_from,
-                    timestamp_to,
-                )
-                .filter(completed)
-                .filter(
-                    Q(timestamp__gte=coverage_start)
-                    | Q(
-                        timestamp__in=[
-                            row.timestamp
-                            for row in rows
-                            if row.timestamp < coverage_start
-                        ]
-                    )
+    @staticmethod
+    def _stored_candles_closed_by(end, exchange, frequency, offset_minutes):
+        if offset_minutes is not None:
+            # Resampled candles replace whole completed buckets, including off-grid opens.
+            return Q(
+                timestamp__lt=get_complete_interval_end(
+                    end, frequency, offset_minutes=offset_minutes
                 )
             )
-            preserved, superseded, retained = set(), set(), []
-            native_overlaps = data_frame.attrs.get("native_overlaps", [])
-            if symbol.exchange == Exchange.HYPERLIQUID and sources is not None:
-                native_start = parse_datetime(
-                    data_frame.attrs.get("native_coverage_start", coverage_start)
+        nominal_close = Q(timestamp__lte=end - pd.Timedelta(f"{frequency}min"))
+        if exchange == Exchange.HYPERLIQUID:
+            return (nominal_close & Q(json_data___native_close__isnull=True)) | Q(
+                LessThanOrEqual(
+                    Cast(
+                        KeyTextTransform("_native_close", "json_data"),
+                        models.DateTimeField(),
+                    ),
+                    Cast(models.Value(end), models.DateTimeField()),
                 )
-                # Paid fallback coverage cannot erase retained native observations.
-                existing = existing.exclude(
-                    Q(timestamp__lt=native_start)
-                    & ~Q(
-                        timestamp__in=[
-                            at for at, source in sources.items() if source == "native"
-                        ]
-                    )
-                    & (
-                        Q(
-                            json_data___candle_source="native",
-                            json_data___candle_source__isnull=False,
-                        )
-                        | Q(json_data___candle_source__isnull=True, volume__isnull=True)
-                    )
-                )
-            if (
-                (rows or native_overlaps)
-                and symbol.exchange == Exchange.HYPERLIQUID
-                and sources is not None
-            ):
-                replacing = (
-                    existing.filter(
-                        timestamp__gte=parse_datetime(
-                            data_frame.attrs.get(
-                                "native_coverage_start", coverage_start
-                            )
-                        )
-                    )
-                    if replace_window
-                    else cls.objects.none()
-                )
-                rows, preserved, superseded, retained = cls._native_overlaps(
-                    symbol,
-                    frequency,
-                    rows,
-                    sources,
-                    replacing,
-                    native_overlaps,
-                    native_closes,
-                )
-                pending = data_frame.attrs.get("native_pending_until", {})
-                for row in rows:
-                    if (
-                        sources[row.timestamp] == "quicknode"
-                        and row.timestamp in pending
-                    ):
-                        row.json_data["_native_pending_until"] = pending[
-                            row.timestamp
-                        ].isoformat()
-            if (
-                symbol.exchange == Exchange.HYPERLIQUID
-                and sources is not None
-                and not replace_window
-            ):
-                pending = data_frame.attrs.get("native_pending_until", {})
-                returned = {row.timestamp for row in rows}
-                for row in existing.filter(
-                    json_data__has_key="_native_pending_until",
-                ).exclude(pk__in=superseded):
-                    if (
-                        row.timestamp in returned
-                        or parse_datetime(row.json_data["_native_pending_until"])
-                        > timestamp_to
-                    ):
-                        continue
-                    deadline = pending.get(row.timestamp)
-                    if deadline is None:
-                        row.json_data.pop("_native_pending_until")
-                    else:
-                        row.json_data["_native_pending_until"] = deadline.isoformat()
-                    retained.append(row)
-            if not replace_window:
-                existing = existing.filter(
-                    timestamp__in=[row.timestamp for row in rows]
-                )
-            existing = existing.exclude(pk__in=preserved)
-            if (rows or retained) and (
-                fetched_until := data_frame.attrs.get("fetched_until")
-            ):
-                fetched_until = min(timestamp_to, parse_datetime(fetched_until))
-                fetched_from = max(
-                    coverage_start, parse_datetime(data_frame.attrs["fetched_from"])
-                )
-                ranges = [(fetched_from, fetched_until - interval)]
-                marked = set()
-                previous = list(
-                    existing.values_list(
-                        "timestamp",
-                        "json_data___fetched_from",
-                        "json_data___fetched_until",
-                    )
-                )
-                previous.extend(
-                    (
-                        row.timestamp,
-                        row.json_data.get("_fetched_from"),
-                        row.json_data.get("_fetched_until"),
-                    )
-                    for row in retained
-                )
-                for timestamp, lower, upper in previous:
-                    if lower and upper:
-                        marked.add(timestamp)
-                        ranges.append(
-                            (parse_datetime(lower), parse_datetime(upper) - interval)
-                        )
-                merged = []
-                for lower, upper in sorted(ranges):
-                    if upper < lower:
-                        continue
-                    if merged and lower <= merged[-1][1]:
-                        merged[-1] = (merged[-1][0], max(merged[-1][1], upper))
-                    else:
-                        merged.append((lower, upper))
-                for lower, upper in merged:
-                    eligible = [
-                        row
-                        for row in [*rows, *retained]
-                        if lower <= row.timestamp <= upper
-                        or row.pk is not None
-                        and row.timestamp < lower < row.coverage_end()
-                    ]
-                    if not eligible:
-                        continue
-                    latest = max(eligible, key=lambda row: row.timestamp)
-                    for row in eligible:
-                        if row is latest or row.timestamp in marked:
-                            row.json_data["_fetched_from"] = lower.isoformat()
-                            row.json_data["_fetched_until"] = (
-                                upper + interval
-                            ).isoformat()
-                cls.objects.bulk_update(retained, ["json_data"])
-            existing.delete()
-            cls.objects.filter(pk__in=superseded).delete()
-            cls.objects.bulk_create(rows)
+            )
+        return nominal_close
 
     @classmethod
-    def _native_overlaps(
-        cls, symbol, frequency, rows, sources, replacing, native_overlaps, native_closes
+    def _prefer_native_over_quicknode(
+        cls,
+        symbol,
+        frequency,
+        rows,
+        covered_rows,
+        attrs,
+        coverage_start,
+        coverage_end,
+        replace_window,
     ):
-        """Check only neighboring intervals not superseded by this native retry."""
+        """Completed native intervals win overlaps with QuickNode, including across reads."""
+        interval = pd.Timedelta(minutes=frequency)
+        sources = attrs["candle_sources"]
+        native_closes = attrs.get("native_closes", {})
+        native_overlaps = attrs.get("native_overlaps", [])
+        native_start = parse_datetime(
+            attrs.get("native_coverage_start", coverage_start)
+        )
+        # QuickNode coverage can extend past native retention. Keep older native candles.
+        stored_native = Q(
+            json_data___candle_source="native", json_data___candle_source__isnull=False
+        ) | Q(json_data___candle_source__isnull=True, volume__isnull=True)
+        returned_native_opens = [
+            at for at, source in sources.items() if source == "native"
+        ]
+        covered_rows = covered_rows.exclude(
+            Q(timestamp__lt=native_start)
+            & ~Q(timestamp__in=returned_native_opens)
+            & stored_native
+        )
+        native_replacements = (
+            covered_rows.filter(timestamp__gte=native_start)
+            if replace_window
+            else cls.objects.none()
+        )
+
+        def fallback_buckets(at, closing=None):
+            return set(get_overlapping_opens(at, closing or at + interval, frequency))
+
+        incoming_native_buckets = {
+            bucket
+            for at in native_overlaps
+            for bucket in fallback_buckets(at, native_closes.get(at))
+        }
+        incoming_fallback_opens = set()
+        for row in rows:
+            source = sources[row.timestamp]
+            row.json_data["_candle_source"] = source
+            if source == "native":
+                incoming_native_buckets.update(
+                    fallback_buckets(row.timestamp, native_closes.get(row.timestamp))
+                )
+            else:
+                incoming_fallback_opens.add(row.timestamp)
+        stored_native_buckets, overlapping_fallback_ids, retained = set(), set(), []
+        for row in cls._overlap_candidates(
+            symbol, frequency, rows, native_overlaps, native_closes, native_replacements
+        ):
+            source = row.json_data.get("_candle_source")
+            # Before source tags, only QuickNode rows carried quote turnover.
+            is_native = source == "native" or source is None and row.volume is None
+            if is_native:
+                covered = fallback_buckets(
+                    row.timestamp, row.json_data.get("_native_close")
+                )
+                stored_native_buckets.update(covered)
+                if (
+                    covered & incoming_fallback_opens
+                    or row.timestamp in native_overlaps
+                ):
+                    retained.append(row)
+            elif row.timestamp in incoming_native_buckets:
+                overlapping_fallback_ids.add(row.pk)
+        rows = [
+            row
+            for row in rows
+            if row.json_data["_candle_source"] == "native"
+            or row.timestamp not in stored_native_buckets
+        ]
+        replaceable_rows = covered_rows.exclude(pk__in=[row.pk for row in retained])
+        pending = attrs.get("native_pending_until", {})
+        for row in rows:
+            if sources[row.timestamp] == "quicknode" and row.timestamp in pending:
+                row.json_data["_native_pending_until"] = pending[
+                    row.timestamp
+                ].isoformat()
+        if not replace_window:
+            returned = {row.timestamp for row in rows}
+            for row in covered_rows.filter(
+                json_data__has_key="_native_pending_until",
+            ).exclude(pk__in=overlapping_fallback_ids):
+                if (
+                    row.timestamp in returned
+                    or parse_datetime(row.json_data["_native_pending_until"])
+                    > coverage_end
+                ):
+                    continue
+                deadline = pending.get(row.timestamp)
+                if deadline is None:
+                    row.json_data.pop("_native_pending_until")
+                else:
+                    row.json_data["_native_pending_until"] = deadline.isoformat()
+                retained.append(row)
+        return rows, replaceable_rows, overlapping_fallback_ids, retained
+
+    @classmethod
+    def _overlap_candidates(
+        cls,
+        symbol,
+        frequency,
+        rows,
+        native_overlaps,
+        native_closes,
+        native_replacements,
+    ):
+        """Read neighboring intervals that survive the native retry."""
+        if not rows and not native_overlaps:
+            return cls.objects.none()
         interval = pd.Timedelta(minutes=frequency)
         bounds = []
         for at in sorted({row.timestamp for row in rows} | set(native_overlaps)):
@@ -383,49 +385,77 @@ class ExchangeCandleData(models.Model):
                 native_close_after(lower + interval),
                 timestamp__lt=upper,
             )
-        existing = (
+        return (
             cls.objects.filter(near, symbol=symbol, frequency=frequency)
-            .exclude(pk__in=replacing.values("pk"))
+            .exclude(pk__in=native_replacements.values("pk"))
             .only("pk", "timestamp", "frequency", "volume", "json_data")
         )
 
-        def buckets(at, closing=None):
-            return set(get_overlapping_opens(at, closing or at + interval, frequency))
+    @classmethod
+    def _merge_fetch_markers(
+        cls,
+        rows_to_replace,
+        rows,
+        retained,
+        attrs,
+        coverage_start,
+        coverage_end,
+        frequency,
+    ):
+        """Keep the latest eligible row and earlier marker rows marked for each range.
 
-        native = {
-            bucket
-            for at in native_overlaps
-            for bucket in buckets(at, native_closes.get(at))
-        }
-        fallback = set()
-        for row in rows:
-            source = sources[row.timestamp]
-            row.json_data["_candle_source"] = source
-            if source == "native":
-                native.update(buckets(row.timestamp, native_closes.get(row.timestamp)))
+        Two fetch windows can overlap in time without sharing a completed open.
+        """
+        if not (rows or retained) or not attrs.get("fetched_until"):
+            return
+        interval = pd.Timedelta(f"{frequency}min")
+        fetched_from = max(coverage_start, parse_datetime(attrs["fetched_from"]))
+        fetched_until = min(coverage_end, parse_datetime(attrs["fetched_until"]))
+        ranges = [(fetched_from, fetched_until - interval)]
+        marked = set()
+        previous = list(
+            rows_to_replace.values_list(
+                "timestamp",
+                "json_data___fetched_from",
+                "json_data___fetched_until",
+            )
+        )
+        previous.extend(
+            (
+                row.timestamp,
+                row.json_data.get("_fetched_from"),
+                row.json_data.get("_fetched_until"),
+            )
+            for row in retained
+        )
+        for timestamp, lower, upper in previous:
+            if lower and upper:
+                marked.add(timestamp)
+                ranges.append((parse_datetime(lower), parse_datetime(upper) - interval))
+        merged = []
+        for lower, upper in sorted(ranges):
+            if upper < lower:
+                continue
+            if merged and lower <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], upper))
             else:
-                fallback.add(row.timestamp)
-        occupied, preserved, superseded, retained = set(), set(), set(), []
-        for row in existing:
-            source = row.json_data.get("_candle_source")
-            # Older Hyperliquid rows have no source tag: its native response
-            # has no quote turnover, while QuickNode reconstruction supplies it.
-            is_native = source == "native" or source is None and row.volume is None
-            if is_native:
-                covered = buckets(row.timestamp, row.json_data.get("_native_close"))
-                occupied.update(covered)
-                if covered & fallback or row.timestamp in native_overlaps:
-                    preserved.add(row.pk)
-                    retained.append(row)
-            elif row.timestamp in native:
-                superseded.add(row.pk)
-        rows = [
-            row
-            for row in rows
-            if row.json_data["_candle_source"] == "native"
-            or row.timestamp not in occupied
-        ]
-        return rows, preserved, superseded, retained
+                merged.append((lower, upper))
+        for lower, upper in merged:
+            eligible = [
+                row
+                for row in [*rows, *retained]
+                if lower <= row.timestamp <= upper
+                or row.pk is not None
+                and row.timestamp < lower < row.coverage_end()
+            ]
+            if not eligible:
+                continue
+            latest = max(eligible, key=lambda row: row.timestamp)
+            for row in eligible:
+                if row is latest or row.timestamp in marked:
+                    row.json_data["_fetched_from"] = lower.isoformat()
+                    row.json_data["_fetched_until"] = (upper + interval).isoformat()
+        cls.objects.bulk_update(retained, ["json_data"])
 
     def coverage_end(self) -> datetime:
         if closing := self.json_data.get("_native_close"):
