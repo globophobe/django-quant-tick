@@ -515,10 +515,10 @@ def _coverage_totals(candle: dict | None) -> dict[str, Decimal]:
     return totals
 
 
-def _matching_totals(actual, expected, *, complete=True):
+def _matching_totals(actual, expected, *, require_equal=True):
     # Signed quantities are not monotonic: a larger total cannot prove coverage.
     return all(
-        (not complete and 0 <= value <= actual[key])
+        (not require_equal and 0 <= value <= actual[key])
         or is_decimal_close(actual[key], value)
         for key, value in expected.items()
     )
@@ -545,7 +545,7 @@ def _matching_candle_metrics(
     actual,
     expected,
     *,
-    complete=True,
+    require_equal=True,
     match_open=False,
     match_close=False,
 ):
@@ -570,7 +570,7 @@ def _matching_candle_metrics(
             value, observed = pd.Timestamp(actual[key]), pd.Timestamp(expected[key])
             if pd.isna(value) or pd.isna(observed):
                 return False
-            if value != observed and (complete or match_open or value > observed):
+            if value != observed and (require_equal or match_open or value > observed):
                 return False
             continue
         if actual[key] == expected[key]:
@@ -580,7 +580,11 @@ def _matching_candle_metrics(
         value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
         if value == observed:
             continue
-        if complete or key == "open" and match_open or key == "close" and match_close:
+        if (
+            require_equal
+            or (key == "open" and match_open)
+            or (key == "close" and match_close)
+        ):
             return False
         count = (
             "sell_ticks"
@@ -608,7 +612,15 @@ def _matching_summary_coverage(covering, rows):
     totals = _coverage_totals(None)
     candle = (covering.json_data or {}).get("candle") or {}
     reported = _coverage_totals(candle or None)
-    complete = _complete_coverage(covering, rows)
+    covered_minutes = get_existing(
+        {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
+    )
+    covers_full_window = has_timestamps(
+        covering.timestamp,
+        covering.timestamp + pd.Timedelta(minutes=covering.frequency),
+        covered_minutes,
+    )
+    has_negative_quantity = False
     for row in rows:
         if "timestamp" in candle and row.timestamp <= pd.Timestamp(
             candle["timestamp"]
@@ -623,11 +635,14 @@ def _matching_summary_coverage(covering, rows):
                 return False
         for key, value in _coverage_totals((row.json_data or {}).get("candle")).items():
             totals[key] += value
-            # Keep signed inputs visible even when their combined total is positive.
-            complete |= value < 0
-    # Equal counts leave no additional trades to explain different net quantities.
-    complete |= reported["ticks"] == totals["ticks"]
-    if not _matching_totals(reported, totals, complete=complete):
+            has_negative_quantity |= value < 0
+    # Even with missing minutes, equal counts leave no trades to explain a difference.
+    require_matching_totals = (
+        covers_full_window
+        or has_negative_quantity
+        or reported["ticks"] == totals["ticks"]
+    )
+    if not _matching_totals(reported, totals, require_equal=require_matching_totals):
         return False
     populated = [row for row in rows if (row.json_data or {}).get("candle") is not None]
     candles = [row.json_data["candle"] for row in populated]
@@ -653,13 +668,10 @@ def _matching_summary_coverage(covering, rows):
             if len(values) != len(candles):
                 return False
             metrics[key] = sum(values, Decimal(0))
-    existing = get_existing(
-        {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
-    )
     return _matching_candle_metrics(
         candle,
         metrics,
-        complete=complete,
+        require_equal=require_matching_totals,
         match_open=bool(populated)
         and (
             "timestamp" in candle
@@ -668,24 +680,14 @@ def _matching_summary_coverage(covering, rows):
             or has_timestamps(
                 covering.timestamp,
                 populated[0].timestamp + pd.Timedelta(minutes=populated[0].frequency),
-                existing,
+                covered_minutes,
             )
         ),
         match_close=bool(populated)
         and has_timestamps(
             populated[-1].timestamp,
             covering.timestamp + pd.Timedelta(minutes=covering.frequency),
-            existing,
-        ),
-    )
-
-
-def _complete_coverage(covering, rows):
-    return has_timestamps(
-        covering.timestamp,
-        covering.timestamp + pd.Timedelta(minutes=covering.frequency),
-        get_existing(
-            {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
+            covered_minutes,
         ),
     )
 
