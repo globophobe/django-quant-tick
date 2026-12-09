@@ -97,6 +97,48 @@ class AdaptiveNotionalCandleTest(
             },
         )
 
+    def test_zero_target_override_checkpoints_without_emitting_a_candle(
+        self, mock_get_current_time
+    ):
+        start, end = self.timestamp_from, self.one_hour_from_now
+        self.write_trade_data(
+            start, end, self.get_raw(start, price=Decimal(100), notional=Decimal(2))
+        )
+        self.assertEqual(self.candle.get_moving_average_value(start), 1)
+
+        with patch.object(
+            self.candle, "get_moving_average_value", return_value=Decimal(0)
+        ):
+            cache = self.candle.get_cache_data(
+                start, self.candle.get_initial_cache(start)
+            )
+            self.assertEqual(cache["target_value"], 0)
+            self.candle.candles(start, end)
+
+        self.assertFalse(CandleData.objects.filter(candle=self.candle).exists())
+        checkpoint = CandleCache.objects.get(candle=self.candle)
+        self.assertEqual(
+            (checkpoint.timestamp, checkpoint.frequency), (start, Frequency.HOUR)
+        )
+
+    def test_empty_trade_selection_leaves_warmup_unavailable(
+        self, mock_get_current_time
+    ):
+        start, end = self.timestamp_from, self.one_hour_from_now
+        with patch.object(
+            self.candle,
+            "get_trade_data_for_moving_average",
+            return_value=TradeData.objects.none(),
+        ):
+            self.assertEqual(self.candle.get_moving_average_value(start), 0)
+            self.assertFalse(self.candle.has_moving_average_history(start))
+            self.assertFalse(
+                self.candle.can_aggregate(start, end, max_gap=timedelta(hours=1))
+            )
+            self.assertFalse(
+                self.candle.can_skip_aggregation(start, max_gap=timedelta(hours=1))
+            )
+
     def test_one_candle_from_one_trade_in_the_first_hour_then_two_trades_with_retry(
         self, mock_get_current_time
     ):

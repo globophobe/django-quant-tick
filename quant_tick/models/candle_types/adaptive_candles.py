@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.db.models import QuerySet, Sum
 from django.utils.translation import gettext_lazy as _
 
+from quant_tick.constants import Frequency
 from quant_tick.lib import parse_datetime
 
 from ..candles import CandleCache, adaptive_warmup_bounds
@@ -73,30 +74,24 @@ class AdaptiveCandle(ConstantCandle):
 
     def get_trade_data_for_moving_average(self, timestamp: datetime) -> QuerySet:
         """Get daily trade data for the moving-average window."""
-        return self._warmup_trades(*adaptive_warmup_bounds(timestamp, self.json_data))
-
-    def _warmup_trades(self, start, end):
+        start, end = adaptive_warmup_bounds(timestamp, self.json_data)
         return TradeData.objects.filter(
             symbol=self.symbol, timestamp__gte=start, timestamp__lt=end
         )
 
     def get_moving_average_value(self, timestamp: datetime) -> Decimal:
-        return self._average_for_window(
-            *adaptive_warmup_bounds(timestamp, self.json_data)
-        )
-
-    def _average_for_window(self, start, end):
         """Reuse a day's average within this run, rechecking its sources at each write."""
+        day = parse_datetime(timestamp).date()
         cached = getattr(self, "_moving_average_values", None)
         source_ids = getattr(self, "_source_ids", None)
-        if cached is not None and end in cached:
-            value, sources = cached[end]
+        if cached is not None and day in cached:
+            value, sources = cached[day]
             if source_ids is not None:
                 source_ids.update(sources)
             return value
         days = self.json_data["moving_average_number_of_days"]
         trade_data = (
-            self._warmup_trades(start, end)
+            self.get_trade_data_for_moving_average(timestamp)
             .values("pk", "timestamp", "frequency", "json_data")
             .order_by("-timestamp")
         )
@@ -110,7 +105,7 @@ class AdaptiveCandle(ConstantCandle):
         value = total / days / self.json_data["target_candles_per_day"]
         if cached is not None:
             cached.clear()
-            cached[end] = value, sources
+            cached[day] = value, sources
         if source_ids is not None:
             source_ids.update(sources)
         return value
@@ -118,11 +113,6 @@ class AdaptiveCandle(ConstantCandle):
     def has_moving_average_history(
         self, timestamp: datetime, *, max_gap: timedelta = timedelta(0)
     ) -> bool:
-        return self._has_warmup_coverage(
-            *adaptive_warmup_bounds(timestamp, self.json_data), max_gap=max_gap
-        )
-
-    def _has_warmup_coverage(self, window_start, window_end, *, max_gap):
         """Require the configured warmup, with complete coverage by default.
 
         Callbacks permit gaps up to max_gap within the averaging window, while
@@ -130,8 +120,9 @@ class AdaptiveCandle(ConstantCandle):
         does not change warmup eligibility for ordinary collection or repairs.
         The average still divides observed activity by the configured days.
         """
-        trade_data = self._warmup_trades(window_start, window_end)
+        trade_data = self.get_trade_data_for_moving_average(timestamp)
         if max_gap > timedelta(0):
+            window_start, window_end = adaptive_warmup_bounds(timestamp, self.json_data)
             anchor = self.get_history_anchor()
             available = anchor is not None and anchor[1] <= window_start
             # The existence check can depend on a partition older than the average.
@@ -154,7 +145,8 @@ class AdaptiveCandle(ConstantCandle):
                 )
             return window_end - covered_until <= max_gap
         minutes = trade_data.aggregate(minutes=Sum("frequency"))["minutes"] or 0
-        return timedelta(minutes=minutes) >= window_end - window_start
+        days = self.json_data["moving_average_number_of_days"]
+        return minutes >= Frequency.DAY * days
 
     def can_aggregate(
         self,
@@ -164,20 +156,17 @@ class AdaptiveCandle(ConstantCandle):
         max_gap: timedelta = timedelta(0),
     ) -> bool:
         """Require usable daily history and a positive adaptive threshold."""
-        if not super().can_aggregate(timestamp_from, timestamp_to, max_gap=max_gap):
-            return False
-        start, end = adaptive_warmup_bounds(timestamp_from, self.json_data)
         return (
-            self._has_warmup_coverage(start, end, max_gap=max_gap)
-            and self._average_for_window(start, end) > 0
+            super().can_aggregate(timestamp_from, timestamp_to, max_gap=max_gap)
+            and self.has_moving_average_history(timestamp_from, max_gap=max_gap)
+            and self.get_moving_average_value(timestamp_from) > 0
         )
 
     def can_skip_aggregation(self, timestamp, *, max_gap):
-        """A nonpositive observed warmup emits no adaptive candles."""
-        start, end = adaptive_warmup_bounds(timestamp, self.json_data)
+        """A complete warmup with a nonpositive target allows a quiet checkpoint."""
         return (
-            self._has_warmup_coverage(start, end, max_gap=timedelta(0))
-            and self._average_for_window(start, end) <= 0
+            self.has_moving_average_history(timestamp)
+            and self.get_moving_average_value(timestamp) <= 0
         )
 
     def should_aggregate_candle(self, data: dict) -> bool:
