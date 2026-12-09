@@ -100,6 +100,7 @@ class ExchangeCandleData(models.Model):
 
         Ordinary gap fetches update observed opens. A retry (replace_window=True)
         also removes missing candles where the provider could have returned them.
+        If the provider omits coverage_start, coverage begins at the request start.
         Either fetch can displace a fallback that overlaps a native candle.
         """
         requested_start = parse_datetime(timestamp_from)
@@ -329,30 +330,56 @@ class ExchangeCandleData(models.Model):
             or row.timestamp not in stored_native_buckets
         ]
         replaceable_rows = covered_rows.exclude(pk__in=[row.pk for row in retained])
-        pending = attrs.get("native_pending_until", {})
+        retained.extend(
+            cls._update_quicknode_refresh_deadlines(
+                rows,
+                covered_rows,
+                overlapping_fallback_ids,
+                attrs.get("native_pending_until", {}),
+                coverage_end,
+                replace_window,
+            )
+        )
+        return rows, replaceable_rows, overlapping_fallback_ids, retained
+
+    @staticmethod
+    def _update_quicknode_refresh_deadlines(
+        rows,
+        covered_rows,
+        overlapping_fallback_ids,
+        pending,
+        coverage_end,
+        replace_window,
+    ):
+        """Mark provisional fallbacks and revisit expired deadlines on surviving rows."""
         for row in rows:
-            if sources[row.timestamp] == "quicknode" and row.timestamp in pending:
+            if (
+                row.json_data["_candle_source"] == "quicknode"
+                and row.timestamp in pending
+            ):
                 row.json_data["_native_pending_until"] = pending[
                     row.timestamp
                 ].isoformat()
-        if not replace_window:
-            returned = {row.timestamp for row in rows}
-            for row in covered_rows.filter(
-                json_data__has_key="_native_pending_until",
-            ).exclude(pk__in=overlapping_fallback_ids):
-                if (
-                    row.timestamp in returned
-                    or parse_datetime(row.json_data["_native_pending_until"])
-                    > coverage_end
-                ):
-                    continue
-                deadline = pending.get(row.timestamp)
-                if deadline is None:
-                    row.json_data.pop("_native_pending_until")
-                else:
-                    row.json_data["_native_pending_until"] = deadline.isoformat()
-                retained.append(row)
-        return rows, replaceable_rows, overlapping_fallback_ids, retained
+        if replace_window:
+            return []
+
+        returned = {row.timestamp for row in rows}
+        updated = []
+        for row in covered_rows.filter(
+            json_data__has_key="_native_pending_until"
+        ).exclude(pk__in=overlapping_fallback_ids):
+            if (
+                row.timestamp in returned
+                or parse_datetime(row.json_data["_native_pending_until"]) > coverage_end
+            ):
+                continue
+            deadline = pending.get(row.timestamp)
+            if deadline is None:
+                row.json_data.pop("_native_pending_until")
+            else:
+                row.json_data["_native_pending_until"] = deadline.isoformat()
+            updated.append(row)
+        return updated
 
     @classmethod
     def _overlap_candidates(
