@@ -17,6 +17,7 @@ from .base import (
     MINUTE,
     CandleCheckpointTestCase,
     collect_derived,
+    seed_trades,
     ticks,
     write,
 )
@@ -36,13 +37,19 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
                     at = DAY + i * MINUTE
                     write(symbol, at, MINUTE, ticks([100 + i], start=at))
                 collect_derived(candle, DAY + 2 * MINUTE, end, retry=True)
-                self.assertEqual(self.state(candle)[0][0], DAY)
-                self.assertEqual(self.state(candle)[0][1], 5 - first_minute)
+                self.assertEqual(self.state(candle)[0]["timestamp"], DAY)
+                self.assertEqual(self.state(candle)[0]["ticks"], 5 - first_minute)
                 for i, price in ((0, 999), (1, 101)):
                     at = DAY + i * MINUTE
                     write(symbol, at, MINUTE, ticks([price], start=at))
                 self.callback(symbol, end)
-                self.assertEqual(self.state(candle), [(DAY, 5, 999, 999, 104)])
+                (bar,) = self.state(candle)
+                self.assertEqual(bar["timestamp"], DAY)
+                self.assertEqual(bar["ticks"], 5)
+                self.assertEqual(
+                    (bar["open"], bar["high"], bar["low"], bar["close"]),
+                    (999, 999, 101, 104),
+                )
 
     def test_retry_before_first_checkpoint_extends_the_existing_phase(self):
         sym, candle = self.model(TimeBasedCandle, window="4h")
@@ -60,17 +67,17 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
         )
         collect_derived(candle, DAY + HOUR, DAY + 13 * HOUR)
         collect_derived(candle, DAY + 30 * MINUTE, DAY + 6 * HOUR, retry=True)
-        repaired = list(candle.get_candle_data())
+        repaired = self.state(candle)
         self.assertEqual(
             [row["timestamp"] for row in repaired],
             [DAY - 3 * HOUR, DAY + HOUR, DAY + 9 * HOUR],
         )
         collect_derived(candle, DAY - 3 * HOUR, DAY + 13 * HOUR, retry=True)
-        self.assertEqual(list(candle.get_candle_data()), repaired)
+        self.assertEqual(self.state(candle), repaired)
 
     def test_clipped_retry_retains_daily_checkpoint_and_next_day_progress(self):
         sym, c = self.model(TimeBasedCandle, window="1h")
-        write(
+        seed_trades(
             sym,
             DAY,
             24 * HOUR,
@@ -98,7 +105,7 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
                 offsets = (
                     [8 * 3600 + 600] if late_trade else [4 * 3600 + 600, 8 * 3600 + 600]
                 )
-                write(sym, DAY, 24 * HOUR, ticks(prices, offsets=offsets))
+                seed_trades(sym, DAY, 24 * HOUR, ticks(prices, offsets=offsets))
                 collect_derived(c, DAY, DAY + 24 * HOUR)
                 if late_trade:
                     write(
@@ -109,7 +116,9 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
                     )
                 collect_derived(c, DAY + 90 * MINUTE, DAY + 210 * MINUTE, retry=True)
                 result = self.state(c)
-                self.assertEqual(result[0][0], DAY if late_trade else DAY + 4 * HOUR)
+                self.assertEqual(
+                    result[0]["timestamp"], DAY if late_trade else DAY + 4 * HOUR
+                )
                 if late_trade:
                     # The trade replacement invalidated the entire old tail.
                     collect_derived(c, DAY + 4 * HOUR, DAY + 24 * HOUR)
@@ -156,7 +165,7 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
             write(sym, DAY + i * MINUTE, MINUTE, ticks([p], start=DAY + i * MINUTE))
         collect_derived(c, DAY + 2 * MINUTE, DAY + 3 * MINUTE, retry=True)
         actual = self.state(c)
-        self.assertEqual((actual[0][1], actual[0][3]), (3, 350))
+        self.assertEqual((actual[0]["ticks"], actual[0]["high"]), (3, 350))
         collect_derived(c, DAY, DAY + 3 * MINUTE, retry=True)
         self.assertEqual(actual, self.state(c))
 
@@ -198,7 +207,7 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
                 collect_derived(candle, DAY + 4 * MINUTE, end, retry=True)
                 collect_derived(candle, DAY, end)
                 self.assertEqual(
-                    [row[-1] for row in self.state(candle)],
+                    [row["close"] for row in self.state(candle)],
                     [100, 999, 102, 103, 104, 105],
                 )
 
@@ -244,10 +253,10 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
                 end = DAY + 24 * HOUR
                 for hour in range(24):
                     at = DAY + hour * HOUR
-                    write(symbol, at, HOUR, ticks([100 + hour], start=at))
+                    seed_trades(symbol, at, HOUR, ticks([100 + hour], start=at))
                 if prior_day:
                     at = DAY - 24 * HOUR
-                    write(symbol, at, 24 * HOUR, ticks([50], start=at))
+                    seed_trades(symbol, at, 24 * HOUR, ticks([50], start=at))
                 collect_derived(candle, DAY - 24 * HOUR if prior_day else DAY, end)
                 storage.convert_candle_cache_to_daily(candle)
                 self.assertEqual(
@@ -294,4 +303,6 @@ class FixedWindowRetryTest(CandleCheckpointTestCase):
                     write(symbol, at, MINUTE, ticks([150], start=at))
                 write(symbol, start, MINUTE, ticks([200], start=start))
                 collect_derived(candle, start, start + MINUTE, retry=True)
-                self.assertEqual([row[-1] for row in self.state(candle)], [100, 200])
+                self.assertEqual(
+                    [row["close"] for row in self.state(candle)], [100, 200]
+                )

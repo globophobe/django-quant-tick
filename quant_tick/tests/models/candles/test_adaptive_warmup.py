@@ -17,6 +17,7 @@ from .base import (
     MINUTE,
     CandleCheckpointTestCase,
     collect_derived,
+    seed_trades,
     ticks,
     write,
 )
@@ -42,10 +43,10 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                 warmup = eligible - day
                 for hour in range(1, 24):
                     at = warmup + hour * HOUR
-                    write(symbol, at, HOUR, ticks([100], start=at))
+                    seed_trades(symbol, at, HOUR, ticks([100], start=at))
                 for i in range(2):
                     at = eligible + i * day
-                    write(symbol, at, day, ticks([100] * 24, start=at))
+                    seed_trades(symbol, at, day, ticks([100] * 24, start=at))
                 self.callback(symbol, eligible + 2 * day)
                 self.assertEqual(len(self.state(candle)), 24)
                 at = DAY - 40 * day
@@ -75,7 +76,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                 candle.save(update_fields=["date_from"])
                 for i in range(0 if callback else 1, days):
                     at = DAY + i * day
-                    write(symbol, at, day, ticks([100 + i], start=at))
+                    seed_trades(symbol, at, day, ticks([100 + i], start=at))
                 gap = MAX_CALLBACK_CANDLE_GAP if callback else pd.Timedelta(0)
                 candle.candles(DAY + day, DAY + days * day, max_gap=gap)
                 if not callback:
@@ -134,13 +135,13 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
         )
         candle.date_from = (DAY + day).date()
         candle.save(update_fields=["date_from"])
-        write(symbol, DAY - day, day, ticks([90], start=DAY - day))
+        seed_trades(symbol, DAY - day, day, ticks([90], start=DAY - day))
         for hour in range(1, 24):
             at = DAY + hour * HOUR
-            write(symbol, at, HOUR, ticks([100], start=at))
+            seed_trades(symbol, at, HOUR, ticks([100], start=at))
         for i in range(1, 4):
             at = DAY + i * day
-            write(symbol, at, day, ticks([100 + i], start=at))
+            seed_trades(symbol, at, day, ticks([100 + i], start=at))
         collect_derived(candle, DAY + day, DAY + 4 * day)
         write(symbol, DAY + 3 * day, day, ticks([203], start=DAY + 3 * day))
         collect_derived(candle, DAY + day, DAY + 4 * day, retry=True)
@@ -167,7 +168,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
         )
         candle.date_from = DAY.date()
         candle.save(update_fields=["date_from"])
-        write(symbol, DAY - 40 * day, HOUR, ticks([100], start=DAY - 40 * day))
+        seed_trades(symbol, DAY - 40 * day, HOUR, ticks([100], start=DAY - 40 * day))
         TradeData.objects.bulk_create(
             [
                 TradeData(
@@ -180,7 +181,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                 for i in range(1, 242)
             ]
         )
-        write(symbol, DAY, day, ticks([100] * 24))
+        seed_trades(symbol, DAY, day, ticks([100] * 24))
         collect_derived(candle, DAY, DAY + day)
         with patch.object(
             TradeDataQuerySet,
@@ -235,7 +236,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                         else:
                             write(symbol, at, HOUR, frame)
                 for at in (DAY + day, DAY + 2 * day):
-                    write(symbol, at, day, ticks([100] * 24, start=at))
+                    seed_trades(symbol, at, day, ticks([100] * 24, start=at))
                 self.callback(symbol, DAY + 2 * day)
                 before = self.state(candle)
                 self.assertTrue(before)
@@ -246,7 +247,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                     self.callback(symbol, DAY + 3 * day)
                     self.assertTrue(
                         CandleData.objects.filter(
-                            candle=candle, timestamp__lt=before[0][0]
+                            candle=candle, timestamp__lt=before[0]["timestamp"]
                         ).exists()
                     )
                 collect_derived(candle, DAY + 2 * day, DAY + 3 * day)
@@ -268,7 +269,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
         target = DAY + 7 * 24 * HOUR
         for i in range(168):
             at = DAY + i * HOUR
-            write(symbol, at, HOUR, ticks([100], start=at))
+            seed_trades(symbol, at, HOUR, ticks([100], start=at))
         for i in range(30):
             at = target + i * MINUTE
             write(symbol, at, MINUTE, ticks([101], start=at))
@@ -306,16 +307,16 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
             },
         )
         old = DAY - 40 * day
-        write(symbol, old, HOUR, ticks([50], start=old))
+        seed_trades(symbol, old, HOUR, ticks([50], start=old))
         for hour in range(1, 24):
             at = DAY - day + hour * HOUR
-            write(symbol, at, HOUR, ticks([100], start=at))
+            seed_trades(symbol, at, HOUR, ticks([100], start=at))
         for hour in range(24):
             if hour != 12:
                 at = DAY + hour * HOUR
-                write(symbol, at, HOUR, ticks([100], start=at))
+                seed_trades(symbol, at, HOUR, ticks([100], start=at))
         for at in (DAY + day, DAY + 2 * day):
-            write(symbol, at, day, ticks([100] * 24, start=at))
+            seed_trades(symbol, at, day, ticks([100] * 24, start=at))
         self.callback(symbol, DAY + 2 * day)
         before = self.state(candle)
         write(symbol, old, HOUR, ticks([999], start=old))
@@ -335,7 +336,9 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
             "moving_average_number_of_days": 1,
             "target_candles_per_day": 1,
         }
-        write(symbol, DAY - 40 * day, day, ticks([100] * 24, start=DAY - 40 * day))
+        seed_trades(
+            symbol, DAY - 40 * day, day, ticks([100] * 24, start=DAY - 40 * day)
+        )
         counts = []
         days = 0
         for size in (1, 31):
@@ -371,7 +374,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
             moving_average_number_of_days=1,
             target_candles_per_day=1,
         )
-        write(symbol, DAY - day, day, ticks([100], start=DAY - day))
+        seed_trades(symbol, DAY - day, day, ticks([100], start=DAY - day))
         for minute in range(60):
             at = DAY + minute * MINUTE
             write(symbol, at, MINUTE, ticks([100], start=at))
@@ -396,8 +399,8 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
         )
         candle.date_from = DAY.date()
         candle.save(update_fields=["date_from"])
-        write(symbol, DAY - day, day, ticks([100], start=DAY - day))
-        write(symbol, DAY, day, ticks([100, 110]))
+        seed_trades(symbol, DAY - day, day, ticks([100], start=DAY - day))
+        seed_trades(symbol, DAY, day, ticks([100, 110]))
         collect_derived(candle, DAY, DAY + day)
         self.assertEqual(len(self.state(candle)), 2)
         write(symbol, DAY - day, day, ticks([100, 110], start=DAY - day))
@@ -434,7 +437,7 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
 
         self.callback(symbol, end)
         repaired = self.state(candle)
-        self.assertEqual([row[2] for row in repaired], [101, 102, 103, 104])
+        self.assertEqual([row["open"] for row in repaired], [101, 102, 103, 104])
         self.callback(symbol, end)
         self.assertEqual(self.state(candle), repaired)
         self.assertFalse(
@@ -449,10 +452,10 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
             target_candles_per_day=1,
         )
         day = 24 * HOUR
-        write(symbol, DAY, day, ticks([100]))
+        seed_trades(symbol, DAY, day, ticks([100]))
         for index in (1, 2):
             at = DAY + index * day
-            write(symbol, at, day, ticks([100, 110], start=at))
+            seed_trades(symbol, at, day, ticks([100, 110], start=at))
         collect_derived(candle, DAY + day, DAY + 3 * day)
         for price in (110, 120):
             write(symbol, DAY, day, ticks([price]))

@@ -23,6 +23,7 @@ from .base import (
     MINUTE,
     CandleCheckpointTestCase,
     collect_derived,
+    seed_trades,
     ticks,
     write,
 )
@@ -89,7 +90,9 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
                     self.callback(symbol, end)
                     collect_derived(fresh, DAY, end, retry=True)
                     self.assertEqual(self.state(candle), self.state(fresh))
-                    self.assertTrue(any(row[3] == 999 for row in self.state(candle)))
+                    self.assertTrue(
+                        any(row["high"] == 999 for row in self.state(candle))
+                    )
 
     def test_repair_rewinds_before_first_compacted_threshold_checkpoint(self):
         symbol, candle = self.model(
@@ -99,7 +102,7 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
         candle.save(update_fields=["date_from"])
         for hour in range(24):
             at = DAY + hour * HOUR
-            write(symbol, at, HOUR, ticks([100 + hour], start=at, offsets=[1]))
+            seed_trades(symbol, at, HOUR, ticks([100 + hour], start=at, offsets=[1]))
         collect_derived(candle, DAY, DAY + 24 * HOUR)
         storage.convert_candle_cache_to_daily(candle)
         self.assertEqual(CandleCache.objects.get(candle=candle).frequency, 1440)
@@ -111,12 +114,15 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
         )
         collect_derived(fresh, DAY, DAY + 24 * HOUR)
         candle.refresh_from_db()
-        self.assertEqual(list(candle.get_candle_data()), list(fresh.get_candle_data()))
+        self.assertEqual(self.state(candle), self.state(fresh))
         bars = self.state(candle)
         self.assertEqual(
-            (bars[3][0], bars[3][3]), (DAY + 9 * HOUR + pd.Timedelta(seconds=1), 999)
+            (bars[3]["timestamp"], bars[3]["high"]),
+            (DAY + 9 * HOUR + pd.Timedelta(seconds=1), 999),
         )
-        self.assertEqual(bars[4][0], DAY + 12 * HOUR + pd.Timedelta(seconds=1))
+        self.assertEqual(
+            bars[4]["timestamp"], DAY + 12 * HOUR + pd.Timedelta(seconds=1)
+        )
 
     def test_earlier_retry_resumes_regeneration_from_its_last_checkpoint(self):
         symbol, candle = self.model(
@@ -134,7 +140,7 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
         fresh = ConstantCandle.objects.create(symbol=symbol, json_data=candle.json_data)
         collect_derived(fresh, DAY, DAY + 7 * MINUTE)
         candle.refresh_from_db()
-        self.assertEqual(list(candle.get_candle_data()), list(fresh.get_candle_data()))
+        self.assertEqual(self.state(candle), self.state(fresh))
 
     def test_trade_writes_before_fixed_series_start_do_not_replay_history(self):
         for bound in ("candle", "symbol"):
@@ -145,21 +151,21 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
                 owner.save(update_fields=["date_from"])
                 for hour in range(12):
                     at = DAY + hour * HOUR
-                    write(symbol, at, HOUR, ticks([100 + hour], start=at))
+                    seed_trades(symbol, at, HOUR, ticks([100 + hour], start=at))
                 collect_derived(candle, DAY, DAY + 12 * HOUR)
-                before = list(candle.get_candle_data())
+                before = self.state(candle)
                 for at in (DAY - 100 * 24 * HOUR, DAY - HOUR):
                     write(symbol, at, HOUR, ticks([444], start=at))
                 candle.refresh_from_db()
                 with patch.object(TradeData, "get_data_frame") as read:
                     collect_derived(candle, DAY + 12 * HOUR, DAY + 13 * HOUR)
                 read.assert_not_called()
-                self.assertEqual(list(candle.get_candle_data()), before)
+                self.assertEqual(self.state(candle), before)
                 # A partition starting on that same date still affects the series.
                 write(symbol, DAY, HOUR, ticks([500]))
                 candle.refresh_from_db()
                 collect_derived(candle, DAY + 12 * HOUR, DAY + 13 * HOUR)
-                self.assertEqual(self.state(candle)[0][4], 500)
+                self.assertEqual(self.state(candle)[0]["close"], 500)
 
         for kind, config in (
             (ConstantCandle, {"target_value": 3}),
@@ -173,10 +179,10 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
                 candle.date_from = DAY.date()
                 candle.save(update_fields=["date_from"])
                 day = 24 * HOUR
-                write(symbol, DAY - day, day, ticks([50], start=DAY - day))
+                seed_trades(symbol, DAY - day, day, ticks([50], start=DAY - day))
                 for i in range(6):
                     at = DAY + i * day
-                    write(symbol, at, day, ticks([100 + i], start=at))
+                    seed_trades(symbol, at, day, ticks([100 + i], start=at))
                 collect_derived(candle, DAY, DAY + 6 * day)
                 before = self.state(candle)
                 old = DAY - 100 * day
@@ -222,8 +228,8 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
                     self.assertEqual(state.recent_error_count, 0)
                     self.assertIsNone(state.next_fetch_at)
                     rows = self.state(candle)
-                    self.assertEqual(sum(row[1] for row in rows), 4)
-                    self.assertEqual(rows[-1][-1], 200)
+                    self.assertEqual(sum(row["ticks"] for row in rows), 4)
+                    self.assertEqual(rows[-1]["close"], 200)
                     fresh = cls.objects.create(
                         symbol=symbol, json_data=candle.json_data
                     )
@@ -296,16 +302,14 @@ class CandleCheckpointInputsTest(CandleCheckpointTestCase):
                         collect_derived(candle, DAY + 2 * MINUTE, DAY + 3 * MINUTE)
                         collect_derived(fresh, DAY, DAY + 3 * MINUTE)
                     candle.refresh_from_db()
-                    self.assertEqual(
-                        list(candle.get_candle_data()), list(fresh.get_candle_data())
-                    )
-                    self.assertEqual(self.state(candle)[0][2], 350)
+                    self.assertEqual(self.state(candle), self.state(fresh))
+                    self.assertEqual(self.state(candle)[0]["open"], 350)
 
     def test_tail_correction_loads_only_boundary_checkpoints(self):
         symbol, candle = self.model(TimeBasedCandle, window="1min")
         for index in range(256):
             at = DAY + index * MINUTE
-            write(symbol, at, MINUTE, ticks([100], start=at))
+            seed_trades(symbol, at, MINUTE, ticks([100], start=at))
         collect_derived(candle, DAY, DAY + 256 * MINUTE)
         self.assertEqual(CandleCache.objects.filter(candle=candle).count(), 256)
         from_db = CandleCache.from_db

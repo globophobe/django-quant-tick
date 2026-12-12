@@ -22,6 +22,8 @@ from .base import (
     MINUTE,
     CandleCheckpointTestCase,
     collect_derived,
+    seed_empty_partitions,
+    seed_trades,
     ticks,
     write,
 )
@@ -49,15 +51,22 @@ class CalendarResetTest(CandleCheckpointTestCase):
         candle.candles(midnight - 3 * MINUTE, midnight + MINUTE, max_gap=MINUTE)
         collect_derived(candle, midnight + MINUTE, midnight + 2 * MINUTE)
         result = self.state(candle)
-        self.assertEqual([row[1] for row in result], [3, 1, 3, 3])
+        self.assertEqual([row["ticks"] for row in result], [3, 1, 3, 3])
         fresh = ConstantCandle.objects.create(symbol=sym, json_data=candle.json_data)
         fresh.candles(midnight - 3 * MINUTE, midnight + 2 * MINUTE, max_gap=MINUTE)
         self.assertEqual(self.state(fresh), result)
 
+    def seed_december_history(self, symbol, december, prices):
+        """Seed the warmup and the quiet part of December 31 before 23:58 UTC."""
+        for offset in range(7, 0, -1):
+            at = december - offset * 24 * HOUR
+            seed_trades(symbol, at, 24 * HOUR, ticks(prices, start=at))
+        seed_empty_partitions(symbol, december, HOUR, 23, ok=None)
+        seed_empty_partitions(symbol, december + 23 * HOUR, MINUTE, 58, ok=None)
+
     def test_january_callback_retry_emits_the_pending_december_candle(self):
         january = pd.Timestamp("2026-01-01T00:00Z")
         december = january - 24 * HOUR
-        empty = ticks([1]).iloc[:0]
         for cls, tail, partial_repair, exact, tied in (
             (ConstantCandle, False, False, False, False),
             (AdaptiveCandle, False, False, False, False),
@@ -98,18 +107,7 @@ class CalendarResetTest(CandleCheckpointTestCase):
                     },
                 )
                 if cls is AdaptiveCandle:
-                    for offset in range(7, 0, -1):
-                        at = december - offset * 24 * HOUR
-                        write(symbol, at, 24 * HOUR, ticks([50, 51, 52], start=at))
-                    for hour in range(23):
-                        write(symbol, december + hour * HOUR, HOUR, empty)
-                    for minute in range(58):
-                        write(
-                            symbol,
-                            december + 23 * HOUR + minute * MINUTE,
-                            MINUTE,
-                            empty,
-                        )
+                    self.seed_december_history(symbol, december, [50, 51, 52])
                 start = january - 2 * MINUTE
                 prices = [10, 20, 30] if exact else [10, 20, 30, 40, 50]
                 offsets = [0] * len(prices) if tied else range(len(prices))
@@ -166,14 +164,11 @@ class CalendarResetTest(CandleCheckpointTestCase):
                     )
                 fresh = cls.objects.create(symbol=symbol, json_data=candle.json_data)
                 fresh.candles(start, end, max_gap=MAX_CALLBACK_CANDLE_GAP)
-                self.assertEqual(
-                    list(candle.get_candle_data()), list(fresh.get_candle_data())
-                )
+                self.assertEqual(self.state(candle), self.state(fresh))
 
     def test_january_repair_preserves_december_candle_across_tolerated_gap(self):
         january = pd.Timestamp("2026-01-01T00:00Z")
         december = january - 24 * HOUR
-        empty = ticks([1]).iloc[:0]
         for cls in (ConstantCandle, AdaptiveCandle):
             with self.subTest(kind=cls.__name__):
                 config = (
@@ -187,15 +182,9 @@ class CalendarResetTest(CandleCheckpointTestCase):
                 symbol, candle = self.model(
                     cls, sample_type="notional", cache_reset="year", **config
                 )
-                for offset in range(7, 0, -1):
-                    at = december - offset * 24 * HOUR
-                    write(symbol, at, 24 * HOUR, ticks([80, 90], start=at))
-                for hour in range(23):
-                    write(symbol, december + hour * HOUR, HOUR, empty)
-                for minute in range(59):
-                    at = december + 23 * HOUR + minute * MINUTE
-                    frame = ticks([100], start=at) if minute == 58 else empty
-                    write(symbol, at, MINUTE, frame)
+                self.seed_december_history(symbol, december, [80, 90])
+                at = january - 2 * MINUTE
+                write(symbol, at, MINUTE, ticks([100], start=at))
                 write(symbol, january, MINUTE, ticks([110], start=january))
                 candle.candles(january - 2 * MINUTE, january + MINUTE, max_gap=MINUTE)
                 saved = list(CandleData.objects.filter(candle=candle).values())
@@ -285,8 +274,10 @@ class CalendarResetTest(CandleCheckpointTestCase):
                 )
                 for offset in range(7, 0, -1):
                     at = december - offset * day
-                    write(symbol, at, day, ticks([90, 95], start=at))
-                write(symbol, december, day, ticks([100, 110, 120], start=december))
+                    seed_trades(symbol, at, day, ticks([90, 95], start=at))
+                seed_trades(
+                    symbol, december, day, ticks([100, 110, 120], start=december)
+                )
                 candle.candles(december, january)
                 saved = list(CandleData.objects.filter(candle=candle).values())
                 self.assertTrue(saved)

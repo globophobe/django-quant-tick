@@ -21,6 +21,8 @@ from .base import (
     MINUTE,
     CandleCheckpointTestCase,
     collect_derived,
+    seed_empty_partitions,
+    seed_trades,
     ticks,
     write,
 )
@@ -36,7 +38,7 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
             target_candles_per_day=1,
         )
         for at in (DAY, DAY + day):
-            write(symbol, at, day, ticks([100], start=at))
+            seed_trades(symbol, at, day, ticks([100], start=at))
         candle.candles(DAY, DAY + 2 * day)
         cache = CandleCache.objects.get(candle=candle)
         self.assertEqual(cache.timestamp, DAY + day)
@@ -51,13 +53,15 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
         self.assertFalse(
             TradeData.objects.filter(symbol=symbol, timestamp=warmup).exists()
         )
-        self.assertEqual([row[0] for row in self.state(candle)], [DAY + day])
+        self.assertEqual([row["timestamp"] for row in self.state(candle)], [DAY + day])
 
         cache.json_data["history_from"] = DAY
         cache.save(update_fields=["json_data"])
         write(symbol, warmup, day, ticks([100], start=warmup))
         candle.candles(DAY, DAY + 2 * day)
-        self.assertEqual([row[0] for row in self.state(candle)], [DAY, DAY + day])
+        self.assertEqual(
+            [row["timestamp"] for row in self.state(candle)], [DAY, DAY + day]
+        )
 
     def test_upgraded_adaptive_cache_preserves_skipped_days_through_compaction(self):
         day = 24 * HOUR
@@ -90,9 +94,11 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                 for hour in range(72):
                     at = DAY - day + hour * HOUR
                     if at != missing:
-                        write(symbol, at, HOUR, ticks([100], start=at))
+                        seed_trades(symbol, at, HOUR, ticks([100], start=at))
                 collect_derived(candle, DAY, DAY + 2 * day)
-                self.assertEqual([row[0] for row in self.state(candle)], [DAY + day])
+                self.assertEqual(
+                    [row["timestamp"] for row in self.state(candle)], [DAY + day]
+                )
                 for row in CandleCache.objects.filter(candle=candle):
                     # The pre-deploy conversion adds the requested start to d65fd8c state.
                     row.json_data = {
@@ -115,7 +121,7 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                 self.callback(symbol, DAY + 2 * day)
                 candle.refresh_from_db()
                 self.assertEqual(
-                    [row[0] for row in self.state(candle)], [DAY, DAY + day]
+                    [row["timestamp"] for row in self.state(candle)], [DAY, DAY + day]
                 )
 
     def test_adaptive_regeneration_resumes_after_a_missing_partition(self):
@@ -135,7 +141,7 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                     },
                 )
                 for at in (DAY, DAY + day):
-                    write(symbol, at, day, ticks([100] * 24, start=at))
+                    seed_trades(symbol, at, day, ticks([100] * 24, start=at))
                 collect_derived(candle, start, DAY + 2 * day)
                 for at in (start - day, start):
                     write(symbol, at, day, ticks([100] * 24, start=at))
@@ -146,13 +152,15 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                     self.assertFalse(self.state(candle))
                 else:
                     collect_derived(candle, start, DAY + 2 * day)
-                    self.assertEqual([row[0] for row in self.state(candle)], [start])
+                    self.assertEqual(
+                        [row["timestamp"] for row in self.state(candle)], [start]
+                    )
                 for at in (start + day, start + 2 * day):
                     write(symbol, at, day, ticks([100] * 24, start=at))
                 collect_derived(candle, start, DAY + 2 * day)
                 candle.refresh_from_db()
                 self.assertEqual(
-                    [row[0] for row in self.state(candle)],
+                    [row["timestamp"] for row in self.state(candle)],
                     [start + i * day for i in range(5)],
                 )
 
@@ -173,16 +181,18 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                     },
                 )
                 for at in (old - day, old, DAY):
-                    write(symbol, at, day, ticks([100] * 24, start=at))
+                    seed_trades(symbol, at, day, ticks([100] * 24, start=at))
                 for number in range(1, 10):
                     at = DAY + number * day
                     if gap and number == 1:
                         for hour in range(24):
                             if hour != 12:
                                 lower = at + hour * HOUR
-                                write(symbol, lower, HOUR, ticks([100], start=lower))
+                                seed_trades(
+                                    symbol, lower, HOUR, ticks([100], start=lower)
+                                )
                     else:
-                        write(symbol, at, day, ticks([100] * 24, start=at))
+                        seed_trades(symbol, at, day, ticks([100] * 24, start=at))
                 candle.candles(
                     DAY + day, DAY + 9 * day, max_gap=MAX_CALLBACK_CANDLE_GAP
                 )
@@ -209,17 +219,18 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
         candle.date_from = start.date()
         candle.save(update_fields=["date_from"])
         for at in (start - day, start, DAY, DAY + day):
-            write(symbol, at, day, ticks([100] * 24, start=at))
+            seed_trades(symbol, at, day, ticks([100] * 24, start=at))
         collect_derived(candle, DAY + day, DAY + 2 * day)
         write(symbol, DAY + day, day, ticks([200] * 24, start=DAY + day))
         collect_derived(candle, start, start + day, retry=True)
-        self.assertEqual([row[0] for row in self.state(candle)], [start])
+        self.assertEqual([row["timestamp"] for row in self.state(candle)], [start])
         for at in (start + day, start + 2 * day):
             write(symbol, at, day, ticks([100] * 24, start=at))
         collect_derived(candle, start + day, DAY + 2 * day)
         candle.refresh_from_db()
         self.assertEqual(
-            [row[0] for row in self.state(candle)], [start + i * day for i in range(5)]
+            [row["timestamp"] for row in self.state(candle)],
+            [start + i * day for i in range(5)],
         )
 
     def test_recent_adaptive_retry_uses_the_upgraded_history_start(self):
@@ -235,10 +246,10 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
         candle.save(update_fields=["date_from"])
         for hour in range(1, 24):
             at = DAY + hour * HOUR
-            write(symbol, at, HOUR, ticks([100], start=at))
+            seed_trades(symbol, at, HOUR, ticks([100], start=at))
         for i in (1, 2):
             at = DAY + i * day
-            write(symbol, at, day, ticks([100 + i], start=at))
+            seed_trades(symbol, at, day, ticks([100 + i], start=at))
         candle.candles(DAY + day, DAY + 3 * day, max_gap=MAX_CALLBACK_CANDLE_GAP)
         self.assertEqual(len(self.state(candle)), 1)
         cache = CandleCache.objects.get(candle=candle)
@@ -264,20 +275,31 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
         self.assertEqual(self.state(candle), self.state(fresh))
         self.assertEqual(len(self.state(candle)), 2)
 
+    def collect_via(self, route, candle, start, end):
+        if route == "command":
+            collect_derived(candle, start, end)
+        else:
+            self.callback(candle.symbol, end)
+            state = TaskState.objects.get()
+            self.assertEqual(state.recent_error_count, 0)
+            self.assertIsNone(state.next_fetch_at)
+
     def test_unverified_sources_allow_adaptive_repairs_and_appends(self):
         day = 24 * HOUR
         cases = (
-            (False, 1, 0, 0, False),
-            (True, 1, 0, 0, None),
-            (False, 7, 0, 2, False),
-            (True, 7, 0, 2, None),
-            (True, 7, 7, 0, False),
-            (False, 7, 7, 2, False),
-            (True, 7, 7, 2, None),
+            ("command", 1, "warmup", 0, False),
+            ("callback", 1, "warmup", 0, None),
+            ("command", 7, "warmup", 2, False),
+            ("callback", 7, "warmup", 2, None),
+            ("callback", 7, "output", 0, False),
+            ("command", 7, "output", 2, False),
+            ("callback", 7, "output", 2, None),
         )
-        for callback, days, offset, count, verified in cases:
+        for route, days, period, count, expected_ok in cases:
             with (
-                self.subTest(case=(callback, days, offset, count, verified)),
+                self.subTest(
+                    route=route, days=days, period=period, ticks=count, ok=expected_ok
+                ),
                 transaction.atomic(),
             ):
                 symbol, candle = self.model(
@@ -287,42 +309,34 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                     target_candles_per_day=2,
                     cache_reset=1440,
                 )
-                for i in range(days + 2):
-                    at = DAY + i * day
-                    write(symbol, at, day, ticks([100 + i] * 8, start=at))
-                start, end = DAY + days * day, DAY + (days + 2) * day
-                if offset == days:
-                    end -= day
+                start = DAY + days * day
+                end = start + (2 * day if period == "warmup" else day)
+                repair_start = DAY if period == "warmup" else start
+                # Only the first hour changes. Keep the rest of its day covered.
+                for i in range((end - DAY) // day):
+                    lower = DAY + i * day
+                    span = HOUR if lower == repair_start else day
+                    seed_trades(symbol, lower, span, ticks([100 + i] * 8, start=lower))
+                seed_empty_partitions(symbol, repair_start + HOUR, HOUR, 23, ok=True)
                 candle.candles(start, end, max_gap=MAX_CALLBACK_CANDLE_GAP)
-                at = DAY + offset * day
-                reference = pd.DataFrame(
-                    {"notional": 0, "volume": 0, "trades": 0},
-                    index=pd.date_range(at, periods=1440, freq="min", name="timestamp"),
-                )
-                if verified is False:
-                    reference.loc[at] = [8, 800, 8]
-                else:
-                    reference = reference.iloc[:0]
+
+                reference = pd.DataFrame()
+                if expected_ok is False:
+                    reference = pd.DataFrame(
+                        {"notional": [8], "volume": [800], "trades": [8]},
+                        index=pd.DatetimeIndex([repair_start], name="timestamp"),
+                    )
                 (source,) = TradeData.write(
                     symbol,
-                    at,
-                    at + day,
+                    repair_start,
+                    repair_start + HOUR,
                     reference,
-                    raw_trades=ticks([100] * 8, start=at).iloc[:count],
+                    raw_trades=ticks([100] * 8, start=repair_start).iloc[:count],
                 )
-                self.assertIs(source.ok, verified)
+                self.assertIs(source.ok, expected_ok)
                 candle.refresh_from_db()
 
-                def collect(until, callback=callback, candle=candle, start=start):
-                    if callback:
-                        self.callback(candle.symbol, until)
-                        state = TaskState.objects.get()
-                        self.assertEqual(state.recent_error_count, 0)
-                        self.assertIsNone(state.next_fetch_at)
-                    else:
-                        collect_derived(candle, start, until)
-
-                collect(end)
+                self.collect_via(route, candle, start, end)
                 candle.refresh_from_db()
                 fresh = AdaptiveCandle.objects.create(
                     symbol=symbol, json_data=candle.json_data
@@ -331,21 +345,24 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
                 self.assertEqual(self.state(candle), self.state(fresh))
                 self.assertTrue(CandleCache.objects.filter(candle=candle).exists())
 
-                write(symbol, end, day, ticks([200] * 8, start=end))
-                collect(end + day)
+                write(symbol, end, HOUR, ticks([200] * 8, start=end))
+                self.collect_via(route, candle, start, end + HOUR)
                 self.assertTrue(
                     CandleData.objects.filter(
                         candle=candle, timestamp__gte=end
                     ).exists()
                 )
                 source.refresh_from_db()
-                self.assertIs(source.ok, verified)
+                self.assertIs(source.ok, expected_ok)
 
                 # A later verified trade retry must rebuild the best-effort output.
-                write(symbol, at, day, ticks([100] * 4, start=at))
+                repaired = write(
+                    symbol, repair_start, HOUR, ticks([100] * 4, start=repair_start)
+                )
+                self.assertIs(repaired.ok, True)
                 candle.refresh_from_db()
-                collect(end + day)
-                collect_derived(fresh, start, end + day, retry=True)
+                self.collect_via(route, candle, start, end + HOUR)
+                collect_derived(fresh, start, end + HOUR, retry=True)
                 candle.refresh_from_db()
                 self.assertEqual(self.state(candle), self.state(fresh))
                 transaction.set_rollback(True)
@@ -357,7 +374,7 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
             moving_average_number_of_days=1,
             target_candles_per_day=1,
         )
-        write(sym, DAY - 24 * HOUR, 24 * HOUR, ticks([10], start=DAY - 24 * HOUR))
+        seed_trades(sym, DAY - 24 * HOUR, 24 * HOUR, ticks([10], start=DAY - 24 * HOUR))
         for minute in range(10):
             at = DAY + minute * MINUTE
             write(sym, at, MINUTE, ticks([100 + minute], start=at))
@@ -379,8 +396,8 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
             target_candles_per_day=1,
         )
         day = 24 * HOUR
-        write(sym, DAY - day, day, ticks([50, 60], start=DAY - day))
-        write(sym, DAY, day, ticks([100], start=DAY))
+        seed_trades(sym, DAY - day, day, ticks([50, 60], start=DAY - day))
+        seed_trades(sym, DAY, day, ticks([100], start=DAY))
         write(sym, DAY + day, MINUTE, ticks([110], start=DAY + day))
         collect_derived(c, DAY, DAY + day)
         self.assertEqual(self.state(c), [])
@@ -398,7 +415,7 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
         day = 24 * HOUR
         for i in (0, 1):
             start = DAY + i * day
-            write(sym, start, day, ticks([10, 20], start=start))
+            seed_trades(sym, start, day, ticks([10, 20], start=start))
         collect_derived(c, DAY, DAY + day * 2, retry=True)
         actual = self.state(c)
         self.assertEqual(len(actual), 1)

@@ -7,7 +7,8 @@ from django.core.management import call_command
 from django.test import TestCase, override_settings
 
 from quant_tick.constants import FileData
-from quant_tick.models import CandleData, TradeData
+from quant_tick.lib import aggregate_candle
+from quant_tick.models import TradeData
 from quant_tick.services.aggregate_candles import aggregate_candle_data
 from quant_tick.tests.base import BaseSymbolTest
 
@@ -29,6 +30,33 @@ def ticks(prices, *, start=DAY, offsets=None, side=1):
                 "tickRule": side,
             }
             for i, (price, offset) in enumerate(zip(prices, offsets, strict=True))
+        ]
+    )
+
+
+def seed_trades(symbol, start, span, frame):
+    """Load existing raw history before collection. Use write() for changes."""
+    TradeData.objects.create(
+        symbol=symbol,
+        timestamp=start,
+        frequency=span // MINUTE,
+        uid=frame.iloc[0].uid,
+        raw_data=TradeData.prepare_data(frame),
+        json_data={"candle": aggregate_candle(frame)},
+        ok=True,
+    )
+
+
+def seed_empty_partitions(symbol, start, span, count, *, ok):
+    TradeData.objects.bulk_create(
+        [
+            TradeData(
+                symbol=symbol,
+                timestamp=start + index * span,
+                frequency=span // MINUTE,
+                ok=ok,
+            )
+            for index in range(count)
         ]
     )
 
@@ -68,12 +96,8 @@ class CandleCheckpointTestCase(BaseSymbolTest, TestCase):
             ),
         )
 
-    def state(self, c):
-        return list(
-            CandleData.objects.filter(candle=c)
-            .order_by("timestamp", "pk")
-            .values_list("timestamp", "ticks", "open", "high", "close")
-        )
+    def state(self, candle):
+        return list(candle.get_candle_data())
 
     def callback(self, symbol, end):
         with patch(

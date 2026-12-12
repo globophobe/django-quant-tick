@@ -33,12 +33,12 @@ class ThresholdRecoveryTest(CandleCheckpointTestCase):
         cache.json_data = {"sample_value": 0}
         cache.save(update_fields=["json_data"])
         collect_derived(candle, DAY + 2 * MINUTE, DAY + 3 * MINUTE)
-        result = list(candle.get_candle_data())
+        result = self.state(candle)
         self.assertEqual([row["ticks"] for row in result], [3, 3, 3])
         collect_derived(candle, DAY + MINUTE, DAY + 3 * MINUTE, retry=True)
-        self.assertEqual(list(candle.get_candle_data()), result)
+        self.assertEqual(self.state(candle), result)
         collect_derived(candle, DAY, DAY + 3 * MINUTE, retry=True)
-        self.assertEqual(list(candle.get_candle_data()), result)
+        self.assertEqual(self.state(candle), result)
 
     def test_threshold_candle_includes_trades_backfilled_into_a_tolerated_gap(self):
         sym, candle = self.model(ConstantCandle, sample_type="notional", target_value=4)
@@ -51,7 +51,9 @@ class ThresholdRecoveryTest(CandleCheckpointTestCase):
             at = DAY + minute * MINUTE
             write(sym, at, MINUTE, ticks([price], start=at, offsets=[1]))
         collect_derived(candle, DAY + 4 * MINUTE, DAY + 5 * MINUTE)
-        self.assertEqual(self.state(candle)[0][1:], (4, 100, 400, 400))
+        bar = self.state(candle)[0]
+        self.assertEqual(bar["ticks"], 4)
+        self.assertEqual((bar["open"], bar["high"], bar["close"]), (100, 400, 400))
 
     def test_threshold_repair_includes_trades_backfilled_before_the_first_candle(self):
         sym, candle = self.model(ConstantCandle, sample_type="notional", target_value=3)
@@ -64,7 +66,7 @@ class ThresholdRecoveryTest(CandleCheckpointTestCase):
         write(sym, DAY, MINUTE, ticks([500], offsets=[30]))
         write(sym, DAY + 2 * MINUTE, MINUTE, ticks([40, 50], start=DAY + 2 * MINUTE))
         collect_derived(candle, DAY + 2 * MINUTE, DAY + 3 * MINUTE)
-        self.assertEqual(len(list(candle.get_candle_data())), 2)
+        self.assertEqual(len(self.state(candle)), 2)
 
     def test_older_threshold_resume_does_not_replay_completed_trades(self):
         for count in (120, 240):

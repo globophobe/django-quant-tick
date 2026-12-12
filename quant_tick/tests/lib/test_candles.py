@@ -17,27 +17,26 @@ from quant_tick.models.base import QuantTickDecoder, QuantTickEncoder
 
 
 class CandleTest(SimpleTestCase):
-    def get_data_frame(
-        self,
-        prices: list[float],
-        volumes: list[float] | None = None,
-        tick_rules: list[int] | None = None,
-    ) -> pd.DataFrame:
-        n = len(prices)
-        volumes = volumes or [1.0] * n
-        tick_rules = tick_rules or [1] * n
-        base_time = datetime(2024, 1, 1, tzinfo=UTC)
-
+    def get_data_frame(self, prices, volumes=None, tick_rules=None):
+        prices = [Decimal(str(price)) for price in prices]
+        if volumes is None:
+            # One unit per trade, including the zero-price cases.
+            notionals = [Decimal(1)] * len(prices)
+            volumes = prices
+        else:
+            volumes = [Decimal(str(volume)) for volume in volumes]
+            notionals = [
+                volume / price for volume, price in zip(volumes, prices, strict=True)
+            ]
         return pd.DataFrame(
             {
-                "timestamp": [base_time + pd.Timedelta(seconds=i) for i in range(n)],
-                "price": [Decimal(str(price)) for price in prices],
-                "volume": [Decimal(str(volume)) for volume in volumes],
-                "notional": [
-                    Decimal(str(price * volume))
-                    for price, volume in zip(prices, volumes, strict=True)
-                ],
-                "tickRule": tick_rules,
+                "timestamp": pd.date_range(
+                    "2024-01-01", periods=len(prices), freq="s", tz=UTC
+                ),
+                "price": prices,
+                "volume": volumes,
+                "notional": notionals,
+                "tickRule": tick_rules if tick_rules is not None else 1,
             }
         )
 
@@ -51,11 +50,11 @@ class CandleTest(SimpleTestCase):
         self.assertEqual(result["close"], Decimal(102))
 
     def test_volume_aggregation(self):
-        df = self.get_data_frame(prices=[100, 100], volumes=[5, 10])
+        df = self.get_data_frame(prices=[100, 100], volumes=[500, 1000])
         result = aggregate_candle(df)
 
-        self.assertEqual(result["volume"], Decimal(15))
-        self.assertEqual(result["notional"], Decimal(1500))
+        self.assertEqual(result["volume"], Decimal(1500))
+        self.assertEqual(result["notional"], Decimal(15))
 
     def test_volume_aggregation_rejects_partial_totalized_schema(self):
         df = self.get_data_frame(prices=[100])
@@ -67,14 +66,14 @@ class CandleTest(SimpleTestCase):
     def test_buy_volume_aggregation(self):
         df = self.get_data_frame(
             prices=[100, 100, 100],
-            volumes=[5, 10, 3],
+            volumes=[500, 1000, 300],
             tick_rules=[1, -1, 1],
         )
         result = aggregate_candle(df)
 
-        self.assertEqual(result["volume"], Decimal(18))
-        self.assertEqual(result["buyVolume"], Decimal(8))
-        self.assertEqual(result["buyNotional"], Decimal(800))
+        self.assertEqual(result["volume"], Decimal(1800))
+        self.assertEqual(result["buyVolume"], Decimal(800))
+        self.assertEqual(result["buyNotional"], Decimal(8))
 
     def test_ticks_count(self):
         df = self.get_data_frame(prices=[100, 100, 100], tick_rules=[1, -1, 1])
@@ -128,30 +127,30 @@ class CandleTest(SimpleTestCase):
         self.assertEqual(result["roundBuyVolume"], Decimal(1000))
         self.assertEqual(
             result["roundVolumeSumNotional"],
-            Decimal(100000),
+            Decimal(10),
         )
         self.assertEqual(
             result["roundBuyVolumeSumNotional"],
-            Decimal(100000),
+            Decimal(10),
         )
 
     def test_round_notional_filtering(self):
         df = self.get_data_frame(
-            prices=[100, 100, 101],
-            volumes=[4.5, 1.0, 1.0],
-            tick_rules=[1, -1, 1],
+            prices=[100, 100, 101, 100],
+            volumes=[450, 100, 101, 1],
+            tick_rules=[1, -1, 1, 1],
         )
         result = aggregate_candle(df, min_notional_exponent=1)
 
-        self.assertEqual(result["roundNotional"], Decimal("651.0"))
-        self.assertEqual(result["roundBuyNotional"], Decimal("551.0"))
+        self.assertEqual(result["roundNotional"], Decimal("6.5"))
+        self.assertEqual(result["roundBuyNotional"], Decimal("5.5"))
         self.assertEqual(
             result["roundNotionalSumVolume"],
-            Decimal("6.5"),
+            Decimal(651),
         )
         self.assertEqual(
             result["roundBuyNotionalSumVolume"],
-            Decimal("5.5"),
+            Decimal(551),
         )
 
     def test_round_stats_default_off(self):
@@ -166,7 +165,6 @@ class CandleTest(SimpleTestCase):
         bounds = [10000, 100000, 1000000, 10000000]
         values = [Decimal("9999.999999999999999999"), *map(Decimal, bounds)]
         df = self.get_data_frame([Decimal(1000)] * 5, values, [1, -1, 1, -1, 1])
-        df["notional"] = df.volume / Decimal(1000)
         df["ticks"] = [2, 3, 4, 5, 6]
         ordinary = aggregate_candle(df)
         result = aggregate_candle(df, volume_brackets=bounds)
@@ -188,7 +186,6 @@ class CandleTest(SimpleTestCase):
             [900, 900, 1500, 2000, 100, 200],
             [-1, -1, 1, -1, 1, -1],
         )
-        df["notional"] = df.volume / Decimal(1000)
         df["uid"], df["nanoseconds"], df["ticks"] = range(len(df)), 0, 1
         filtered = volume_filter_with_time_window(df, min_volume=1000, window=None)
         expected = aggregate_candle(filtered, volume_brackets=[1000, 2000])
@@ -267,7 +264,6 @@ class CandleTest(SimpleTestCase):
                     [10, 1000, 10],
                     [1, -1, 1],
                 )
-                df["notional"] = df.volume / df.price
                 df["uid"], df["nanoseconds"] = range(len(df)), 0
                 filtered = volume_filter_with_time_window(
                     aggregate_trades(df), min_volume=1000, window=None
