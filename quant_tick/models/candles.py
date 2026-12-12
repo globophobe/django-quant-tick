@@ -351,11 +351,14 @@ class Candle(AbstractCodeName, PolymorphicModel):
         self, timestamp_from: datetime, cache_data: dict | None
     ) -> datetime:
         """Return the first persisted candle timestamp made unsafe by retry."""
-        next_data = (cache_data or {}).get("next")
-        if not isinstance(next_data, dict):
-            return timestamp_from
-
-        next_timestamp = next_data.get("timestamp")
+        state = cache_data or {}
+        pending = state.get("next")
+        # A fixed window has an opening even before its first trade.
+        next_timestamp = (
+            pending.get("timestamp")
+            if isinstance(pending, dict)
+            else state.get("next_timestamp")
+        )
         if isinstance(next_timestamp, str):
             next_timestamp = parse_datetime(next_timestamp)
         elif isinstance(next_timestamp, pd.Timestamp):

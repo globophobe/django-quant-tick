@@ -61,13 +61,14 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
             json_data={"candle": {"notional": notional, "volume": notional * 100}},
         )
 
-    def make_candle(self, model=ConstantCandle, **config):
-        rows = [
-            (START + timedelta(hours=12), 4),
-            (START + DAY + timedelta(hours=6), 3),
-            (START + DAY + timedelta(hours=18), 5),
-            (START + 2 * DAY + timedelta(hours=12), 2),
-        ]
+    def make_candle(self, model=ConstantCandle, *, rows=None, **config):
+        if rows is None:
+            rows = [
+                (START + timedelta(hours=12), 4),
+                (START + DAY + timedelta(hours=6), 3),
+                (START + DAY + timedelta(hours=18), 5),
+                (START + 2 * DAY + timedelta(hours=12), 2),
+            ]
         frames = {}
         for index in range(3):
             day = START + index * DAY
@@ -88,7 +89,7 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 timestamp=day,
                 frequency=1440,
                 ok=True,
-                json_data={"candle": aggregate_candle(frame)},
+                json_data=None if frame.empty else {"candle": aggregate_candle(frame)},
             )
             frames[day] = frame
         candle = model.objects.create(
@@ -675,6 +676,16 @@ class DataCheckTest(BaseRandomTradeTest, BaseSymbolTest, TestCase):
                 self.assertEqual(
                     check_candle(candle, day, day + DAY, totals)["status"], "PASS"
                 )
+
+    def test_quiet_start_of_a_fixed_window_reconciles_both_days(self):
+        candle = self.make_candle(TimeBasedCandle, window="2d", rows=[(START + DAY, 8)])
+        self.assertEqual(CandleData.objects.get(candle=candle).timestamp, START)
+        for day, count in ((START, 0), (START + DAY, 1)):
+            with self.subTest(day=day):
+                totals, _ = trade_totals(self.symbol, day, day + DAY)
+                result = check_candle(candle, day, day + DAY, totals)
+                self.assertEqual(result["status"], "PASS")
+                self.assertEqual(result["completed_candles"], count)
 
     def test_bad_or_missing_cache_is_detected(self):
         candle = self.make_candle()
