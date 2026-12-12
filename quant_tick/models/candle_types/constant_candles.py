@@ -23,7 +23,7 @@ class ConstantCandle(Candle):
     day, week, month, quarter, or year boundaries.
     """
 
-    def get_initial_cache(self, timestamp: datetime) -> dict:
+    def get_initial_cache(self, timestamp: datetime, *, anchor=None) -> dict:
         cache = {}
         if "cache_reset" in self.json_data:
             cache["date"] = timestamp.date()
@@ -59,7 +59,7 @@ class ConstantCandle(Candle):
             return value
         return None
 
-    def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
+    def get_cache_data(self, timestamp: datetime, data: dict, *, run=None) -> dict:
         """Reset cache at configured calendar boundaries."""
         if self.should_reset_cache(timestamp, data):
             data = self.get_initial_cache(timestamp)

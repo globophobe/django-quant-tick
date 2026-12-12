@@ -139,7 +139,7 @@ class CandleDataFrameTest(BaseWriteTradeDataTest, TestCase):
                         )
                         if mode == "failed_retry"
                         else patch(
-                            "quant_tick.models.candles.pickle.load",
+                            "quant_tick.controllers.candles.pickle.load",
                             side_effect=EOFError("truncated prepared candle"),
                         )
                     )

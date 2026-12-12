@@ -11,7 +11,8 @@ from quant_tick.lib import (
     iter_timeframe,
     parse_datetime,
 )
-from quant_tick.models import Symbol, TradeData
+from quant_tick.models.symbols import Symbol
+from quant_tick.models.trades import TradeData
 
 
 class TradeDataIterator:

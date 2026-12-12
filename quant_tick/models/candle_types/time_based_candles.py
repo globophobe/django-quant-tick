@@ -31,12 +31,14 @@ class TimeBasedCandle(Candle):
         timestamp_from: datetime,
         timestamp_to: datetime,
         trade_data,
+        *,
+        anchor=None,
     ) -> dict | None:
         """Reuse complete metrics for aligned daily-or-higher slices; otherwise read trades."""
         if self.json_data.get("volume_brackets"):
             return None
-        window = self.json_data["window"]
-        window_minutes = int(pd.Timedelta(window).total_seconds() / 60)
+        step = pd.Timedelta(self.json_data["window"])
+        window_minutes = int(step.total_seconds() / 60)
         if window_minutes < Frequency.DAY:
             return None
         if self.json_data.get("min_volume_exponent") != 1:
@@ -64,33 +66,31 @@ class TimeBasedCandle(Candle):
         obj_to = trade_data.timestamp + pd.Timedelta(f"{trade_data.frequency}min")
         if timestamp_from != obj_from or timestamp_to != obj_to:
             return None
-        if timestamp_to > self.get_window_start(timestamp_from) + pd.Timedelta(window):
+        if timestamp_to > self.get_window_start(timestamp_from, anchor) + step:
             return None
         return dict(payload)
 
-    def get_collection_range(self, timestamp_from, timestamp_to, retry):
-        timestamp_from, timestamp_to = self.symbol.clamp_timestamp_range(
+    def get_collection_range(self, timestamp_from, timestamp_to, retry, *, run=None):
+        timestamp_from, timestamp_to = self.clamp_timestamp_range(
             timestamp_from, timestamp_to
         ) or (timestamp_to, timestamp_to)
-        if self.date_from:
-            timestamp_from = max(timestamp_from, parse_datetime(self.date_from))
-        if self.date_to:
-            timestamp_to = min(timestamp_to, parse_datetime(self.date_to))
-        self._window_anchor = self.get_series_anchor()
-        if not retry:
-            if self._window_anchor is None:
-                self._window_anchor = timestamp_from
-            return timestamp_from, timestamp_to
-        step = pd.Timedelta(self.json_data["window"])
-        start = self.get_window_start(timestamp_from)
-        if self._window_anchor is None:
-            self._window_anchor = start
-        windows, remainder = divmod(timestamp_to - start, step)
-        end = start + (windows + bool(remainder)) * step
-        return start, end
+        anchor = self.get_series_anchor()
+        if retry:
+            step = pd.Timedelta(self.json_data["window"])
+            timestamp_from = self.get_window_start(timestamp_from, anchor)
+            windows, remainder = divmod(timestamp_to - timestamp_from, step)
+            timestamp_to = timestamp_from + (windows + bool(remainder)) * step
+        if run is not None:
+            run.window_anchor = anchor if anchor is not None else timestamp_from
+        return timestamp_from, timestamp_to
 
-    def get_initial_cache(self, timestamp):
-        return {"next_timestamp": self.get_window_start(timestamp)}
+    def get_initial_cache(self, timestamp, *, anchor=None):
+        return {"next_timestamp": self.get_window_start(timestamp, anchor)}
+
+    def get_cache_data(self, timestamp, data, *, run=None):
+        if run and "next" not in data and "next_timestamp" not in data:
+            data["next_timestamp"] = self.get_window_start(timestamp, run.window_anchor)
+        return data
 
     def get_series_anchor(self):
         cache = CandleCache.objects.filter(candle=self).order_by("timestamp").first()
@@ -110,9 +110,8 @@ class TimeBasedCandle(Candle):
             )
         return anchor
 
-    def get_window_start(self, timestamp):
+    def get_window_start(self, timestamp, anchor=None):
         """Extend the original phase in both directions, including quiet windows."""
-        anchor = getattr(self, "_window_anchor", None)
         if anchor is None:
             anchor = self.get_series_anchor()
         step = pd.Timedelta(self.json_data["window"])
@@ -120,52 +119,65 @@ class TimeBasedCandle(Candle):
             return pd.Timestamp(timestamp).floor(step)
         return anchor + ((timestamp - anchor) // step) * step
 
-    def initialize(self, timestamp_from, timestamp_to, retry=False, **kwargs):
+    def initialize(
+        self,
+        timestamp_from,
+        timestamp_to,
+        retry=False,
+        *,
+        max_gap=timedelta(0),
+        run=None,
+    ):
         start, end, data = super().initialize(
-            timestamp_from, timestamp_to, retry, **kwargs
+            timestamp_from, timestamp_to, retry, max_gap=max_gap, run=run
         )
-        self._resume_until = None
-        caches = CandleCache.objects.filter(candle=self)
-        if caches.filter(timestamp=start, frequency=0).exists():
-            following = (
-                caches.filter(timestamp__gt=start, frequency__gt=0)
-                .order_by("timestamp")
-                .values_list("timestamp", flat=True)
-                .first()
-            )
-            max_gap = kwargs.get("max_gap", timedelta(0))
-            if (
-                following is not None
-                and TradeData.objects.connected_start(
-                    self.symbol, start, following, max_gap=max_gap
-                )
-                <= start + max_gap
-            ):
-                self._resume_until = following
+        if run is not None:
+            run.resume_until = self.get_resume_boundary(start, max_gap)
+        anchor = run.window_anchor if run else None
         if retry:
             if not data.get("next"):
-                data["next_timestamp"] = self.get_window_start(start)
-            step = pd.Timedelta(self.json_data["window"])
-            affected = CandleData.objects.filter(
-                candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
-            )
-            if affected.filter(
-                Q(timestamp__lt=self.get_window_start(start))
-                | Q(timestamp__gt=end - step)
-            ).exists():
-                raise ValueError("Candle retry cannot rebuild a complete saved window")
-            for cache in CandleCache.objects.filter(
-                pk__in=self.get_overlapping_cache_ids(timestamp_from, timestamp_to)
-            ).only("timestamp", "frequency"):
-                cache_end = cache.timestamp + pd.Timedelta(minutes=cache.frequency)
-                if (
-                    max(cache.timestamp, timestamp_from) < start
-                    or min(cache_end, timestamp_to) > end
-                ):
-                    raise ValueError(
-                        "Candle retry cannot rebuild a complete saved checkpoint"
-                    )
+                data["next_timestamp"] = self.get_window_start(start, anchor)
+            self.check_retry_range(timestamp_from, timestamp_to, start, end, anchor)
         return start, end, data
+
+    def get_resume_boundary(self, start, max_gap):
+        caches = CandleCache.objects.filter(candle=self)
+        if not caches.filter(timestamp=start, frequency=0).exists():
+            return None
+        following = (
+            caches.filter(timestamp__gt=start, frequency__gt=0)
+            .order_by("timestamp")
+            .values_list("timestamp", flat=True)
+            .first()
+        )
+        if following is None:
+            return None
+        connected = TradeData.objects.connected_start(
+            self.symbol, start, following, max_gap=max_gap
+        )
+        return following if connected <= start + max_gap else None
+
+    def check_retry_range(self, timestamp_from, timestamp_to, start, end, anchor):
+        step = pd.Timedelta(self.json_data["window"])
+        affected = CandleData.objects.filter(
+            candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
+        )
+        if affected.filter(
+            Q(timestamp__lt=self.get_window_start(start, anchor))
+            | Q(timestamp__gt=end - step)
+        ).exists():
+            raise ValueError("Candle retry cannot rebuild a complete saved window")
+        for cache in CandleCache.objects.filter(
+            pk__in=self.get_overlapping_cache_ids(timestamp_from, timestamp_to)
+        ).only("timestamp", "frequency"):
+            cache_end = cache.timestamp + pd.Timedelta(minutes=cache.frequency)
+            if (
+                max(cache.timestamp, timestamp_from) < start
+                or min(cache_end, timestamp_to) > end
+            ):
+                raise ValueError(
+                    "Candle retry cannot rebuild a complete saved checkpoint"
+                )
 
     def get_retry_timestamp_from(
         self,
@@ -197,10 +209,17 @@ class TimeBasedCandle(Candle):
         return timestamp_from
 
     @transaction.atomic
-    def write_cache(self, timestamp_from, timestamp_to, data=None, data_frame=None):
+    def write_cache(
+        self,
+        timestamp_from,
+        timestamp_to,
+        data=None,
+        data_frame=None,
+        *,
+        resume_until=None,
+    ):
         super().write_cache(timestamp_from, timestamp_to, data, data_frame)
-        following = getattr(self, "_resume_until", None)
-        if following is not None and timestamp_from < timestamp_to < following:
+        if resume_until is not None and timestamp_from < timestamp_to < resume_until:
             # A later retained checkpoint must not hide the unfinished rebuild.
             CandleCache.objects.filter(
                 candle=self, timestamp=timestamp_to, frequency=0
@@ -231,9 +250,9 @@ class TimeBasedCandle(Candle):
         end += pd.Timedelta(self.json_data["window"])
         self.on_retry(restart, end)
 
-    def _prepare_retry_deletion(self, start, end, data):
-        # The aligned retry window already identifies every row to replace.
-        return partial(self.on_retry, start, end)
+    def prepare_retry_deletion(self, start, end, data, *, anchor=None):
+        delete_from = self.get_window_start(start, anchor)
+        return partial(self.on_retry, start, end, timestamp_delete_from=delete_from)
 
     def get_max_timestamp_to(
         self, timestamp_from: datetime, timestamp_to: datetime
@@ -260,11 +279,7 @@ class TimeBasedCandle(Candle):
         elif "next_timestamp" in cache_data:
             ts_from = cache_data.pop("next_timestamp")
         else:
-            ts_from = (
-                self.get_window_start(timestamp_from)
-                if getattr(self, "_window_anchor", None) is not None
-                else timestamp_from
-            )
+            ts_from = timestamp_from
 
         max_ts_to = self.get_max_timestamp_to(ts_from, timestamp_to)
         ts_to = None
@@ -352,22 +367,20 @@ class TimeBasedCandle(Candle):
                     )
                 )
             if end > timestamp_to:
-                data = dict(cache.json_data)
-                data.pop("sources", None)
-                data.pop("targets", None)
                 retained.append(
                     CandleCache(
                         candle=self,
                         timestamp=timestamp_to,
                         frequency=int((end - timestamp_to).total_seconds() / 60),
-                        json_data=data,
+                        json_data=cache.json_data,
                     )
                 )
         overlapping.delete()
         CandleCache.objects.bulk_create(retained)
+        delete_from = timestamp_delete_from or self.get_window_start(timestamp_from)
         CandleData.objects.filter(
             candle=self,
-            timestamp__gte=self.get_window_start(timestamp_from),
+            timestamp__gte=delete_from,
             timestamp__lt=timestamp_to,
         ).delete()
 

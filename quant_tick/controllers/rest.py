@@ -17,7 +17,9 @@ from quant_tick.lib import (
     has_zero_trade_candle,
     iter_window,
 )
-from quant_tick.models import Symbol, TradeData, WebSocketData
+from quant_tick.models.symbols import Symbol
+from quant_tick.models.trades import TradeData
+from quant_tick.models.websocket import WebSocketData
 
 from .base import BaseController
 from .iterators import TradeDataIterator

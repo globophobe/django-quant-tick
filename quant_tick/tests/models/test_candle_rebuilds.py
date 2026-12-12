@@ -1,4 +1,3 @@
-import json
 from decimal import Decimal
 from io import StringIO
 from unittest.mock import patch
@@ -6,7 +5,7 @@ from unittest.mock import patch
 import pandas as pd
 from django.core.management import call_command
 from django.db import connection, transaction
-from django.db.models.query import ValuesIterable
+from django.db.models.query import ValuesListIterable
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
@@ -22,7 +21,6 @@ from quant_tick.models import (
     TimeBasedCandle,
     TradeData,
 )
-from quant_tick.models.base import QuantTickEncoder
 from quant_tick.models.trades import TradeDataQuerySet
 from quant_tick.services.aggregate_candles import (
     MAX_CALLBACK_CANDLE_GAP,
@@ -425,6 +423,7 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
                     missing=missing,
                     symbol=symbol,
                     original=original,
+                    **kwargs,
                 ):
                     nonlocal inserted
                     if not inserted:
@@ -433,7 +432,7 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
                         for at in missing:
                             write(symbol, at, HOUR, ticks([100], start=at))
                         inserted = True
-                    return original(instance, timestamp, data)
+                    return original(instance, timestamp, data, **kwargs)
 
                 with (
                     patch.object(AdaptiveCandle, "get_cache_data", complete_warmup),
@@ -581,8 +580,8 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
         )
         original = AdaptiveCandle.get_cache_data
 
-        def update_threshold(instance, *args):
-            result = original(instance, *args)
+        def update_threshold(instance, *args, **kwargs):
+            result = original(instance, *args, **kwargs)
             write(symbol, old, day, ticks([100, 110], start=old))
             return result
 
@@ -616,7 +615,7 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
         original = AdaptiveCandle.get_cache_data
         inserted = False
 
-        def insert_earlier_history(instance, timestamp, data):
+        def insert_earlier_history(instance, timestamp, data, **kwargs):
             nonlocal inserted
             if not inserted:
                 self.assertEqual(timestamp, DAY + day)
@@ -625,7 +624,7 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
                 at = DAY - day - HOUR
                 write(symbol, at, HOUR, ticks([100], start=at))
                 inserted = True
-            return original(instance, timestamp, data)
+            return original(instance, timestamp, data, **kwargs)
 
         payload = [
             {
@@ -1630,14 +1629,12 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
             at = target + i * MINUTE
             write(symbol, at, MINUTE, ticks([101], start=at))
         loaded = []
-        read = ValuesIterable.__iter__
+        read = ValuesListIterable.__iter__
 
         def count(iterator):
             queryset = iterator.queryset
             if queryset.model is TradeData and tuple(queryset.query.values_select) == (
                 "pk",
-                "timestamp",
-                "frequency",
                 "json_data",
             ):
                 rows = list(read(iterator))
@@ -1646,7 +1643,7 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
             else:
                 yield from read(iterator)
 
-        with patch.object(ValuesIterable, "__iter__", count):
+        with patch.object(ValuesListIterable, "__iter__", count):
             collect_derived(candle, target, target + 30 * MINUTE)
         self.assertEqual(loaded, [168])
         self.assertEqual(CandleData.objects.filter(candle=candle).count(), 30)
@@ -1925,17 +1922,14 @@ class CandleCheckpointInputsTest(_CandleCheckpointTestCase):
                 caches = list(CandleCache.objects.filter(candle=c))
                 self.assertEqual(len(caches), 120)
                 self.assertFalse(self.state(c))
-                counts = [
-                    len(row.json_data.get("sources", {}).get("segments", []))
-                    for row in caches
-                ]
-                self.assertLess(max(counts), window)
-                self.assertEqual(sum(counts), 2 * sum(counts[:60]))
-                sizes = [
-                    len(json.dumps(row.json_data, cls=QuantTickEncoder))
-                    for row in caches
-                ]
-                self.assertLessEqual(sum(sizes), 2 * sum(sizes[:60]) + 1000)
+                for row in caches:
+                    next_window = (pd.Timestamp(row.timestamp) + MINUTE).floor(
+                        f"{window}min"
+                    )
+                    self.assertEqual(
+                        row.json_data,
+                        {"history_from": DAY, "next_timestamp": next_window},
+                    )
 
     def test_pending_threshold_source_prefix(self):
         for preceding_file in (False, True):
