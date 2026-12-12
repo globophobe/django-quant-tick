@@ -52,6 +52,15 @@ class AggregateTradeViewTest(TestCase):
         )
 
     def test_get_with_exchange_processes_all_symbols(self, mock_api):
+        def check_lease(symbol, *args, **kwargs):
+            active = TaskState.objects.filter(
+                task_type=TaskType.AGGREGATE_TRADES, lock_token__isnull=False
+            )
+            self.assertEqual(
+                list(active.values_list("api_symbol", flat=True)), [symbol.api_symbol]
+            )
+
+        mock_api.side_effect = check_lease
         response = self.client.get(self.get_url())
 
         self.assertEqual(response.status_code, 200)

@@ -28,18 +28,17 @@ from quant_tick.forms import (
     format_form_errors,
 )
 from quant_tick.lib import get_current_time
-from quant_tick.lib.task_errors import is_transient_task_error
 from quant_tick.models import Symbol, TaskState
 from quant_tick.services.task_lease import (
-    TaskLeaseHeartbeat,
+    TaskLease,
     TaskLeaseLost,
     clear_task_recent_error,
     mark_task_recent_error,
 )
 from quant_tick.views.aggregate_trades import (
-    TRANSIENT_COLLECTION_ERRORS,
     get_timestamp_range,
     is_soft_collection_error,
+    is_transient_collection_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,14 +97,6 @@ class FetchExchangeDataView(View):
             configured |= Q(symbol_type=SymbolType.PERPETUAL)
         return list(queryset.filter(configured))
 
-    def get_task_state(self, symbol: Symbol) -> TaskState:
-        task_state, _ = TaskState.objects.get_or_create(
-            task_type=TaskType.FETCH_EXCHANGE_DATA,
-            exchange=symbol.exchange,
-            api_symbol=symbol.api_symbol,
-        )
-        return task_state
-
     def fetch_symbol_exchange_data(
         self,
         symbol: Symbol,
@@ -162,6 +153,34 @@ class FetchExchangeDataView(View):
             counts["perpetual_stats"] = 1
         return counts
 
+    def fetch_with_lease(
+        self, lease: TaskLease, symbol: Symbol, start, end, retry, current_timestamp_to
+    ) -> dict | None:
+        try:
+            lease.start_heartbeat()
+            counts = self.fetch_symbol_exchange_data(
+                symbol,
+                start,
+                end,
+                retry,
+                current_timestamp_to=current_timestamp_to,
+                assert_lease_owned=lease.assert_owned,
+            )
+        except TaskLeaseLost:
+            raise
+        except Exception as exc:
+            if is_soft_collection_error(exc):
+                lease.assert_owned()
+                logger.warning("%s: fetch exchange data skipped: %s", symbol, exc)
+            else:
+                mark_task_recent_error(
+                    state=lease.state, backoff=not is_transient_collection_error(exc)
+                )
+                logger.exception("%s: fetch exchange data failed", symbol)
+            return None
+        clear_task_recent_error(state=lease.state)
+        return counts
+
     def fetch_exchange_data(
         self,
         exchange: str,
@@ -180,57 +199,28 @@ class FetchExchangeDataView(View):
             "skipped": 0,
         }
         for symbol in self.get_symbols(exchange, api_symbol):
-            task_state = self.get_task_state(symbol)
-            if not task_state.can_run():
-                counts["skipped"] += 1
-                continue
-            if not task_state.acquire():
-                counts["skipped"] += 1
-                continue
-            lease_heartbeat = TaskLeaseHeartbeat(state=task_state)
-            try:
+            task_state = TaskState.for_symbol(TaskType.FETCH_EXCHANGE_DATA, symbol)
+            with TaskLease(task_state) as lease:
+                if lease.skipped:
+                    counts["skipped"] += 1
+                    continue
                 try:
-                    lease_heartbeat.start()
-                    symbol_counts = self.fetch_symbol_exchange_data(
+                    symbol_counts = self.fetch_with_lease(
+                        lease,
                         symbol,
                         timestamp_from,
                         timestamp_to,
                         retry,
-                        current_timestamp_to=current_timestamp_to,
-                        assert_lease_owned=lease_heartbeat.assert_owned,
+                        current_timestamp_to,
                     )
                 except TaskLeaseLost:
-                    raise
-                except TRANSIENT_COLLECTION_ERRORS:
-                    mark_task_recent_error(state=task_state, backoff=False)
+                    logger.exception("%s: task lease ownership lost", symbol)
+                    symbol_counts = None
+                if symbol_counts is None:
                     counts["failed"] += 1
-                    logger.exception("%s: fetch exchange data failed", symbol)
-                except Exception as exc:
-                    if is_soft_collection_error(exc):
-                        lease_heartbeat.assert_owned()
-                        counts["failed"] += 1
-                        logger.warning(
-                            "%s: fetch exchange data skipped: %s", symbol, exc
-                        )
-                    elif is_transient_task_error(exc):
-                        mark_task_recent_error(state=task_state, backoff=False)
-                        counts["failed"] += 1
-                        logger.exception("%s: fetch exchange data failed", symbol)
-                    else:
-                        mark_task_recent_error(state=task_state)
-                        counts["failed"] += 1
-                        logger.exception("%s: fetch exchange data failed", symbol)
                 else:
-                    clear_task_recent_error(state=task_state)
-                    counts["funding"] += symbol_counts["funding"]
-                    counts["perpetual_stats"] += symbol_counts["perpetual_stats"]
-                    counts["exchange_candles"] += symbol_counts["exchange_candles"]
-            except TaskLeaseLost:
-                counts["failed"] += 1
-                logger.exception("%s: task lease ownership lost", symbol)
-            finally:
-                lease_heartbeat.stop()
-                task_state.release()
+                    for key, count in symbol_counts.items():
+                        counts[key] += count
         return counts
 
     def fetch_exchange_data_for_exchanges(

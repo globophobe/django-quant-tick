@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from datetime import datetime
 from threading import Event, Thread
+from typing import Literal, Self
 
 from django.db import close_old_connections, transaction
 from django.utils import timezone
@@ -70,23 +71,55 @@ def clear_task_recent_error(*, state: TaskState) -> None:
         current.clear_recent_error()
 
 
-class TaskLeaseHeartbeat:
-    def __init__(self, *, state: TaskState) -> None:
+class TaskLease:
+    """Acquire one task, keep its token alive during work, and release it on exit.
+
+    Check skipped before doing work. Start the heartbeat inside the caller's
+    error handler so an initial renewal failure follows the same retry policy.
+    """
+
+    def __init__(self, state: TaskState) -> None:
         self.state = state
-        ttl_seconds = max(1.0, get_task_lock_lease().total_seconds())
-        self.interval_seconds = max(1.0, min(60.0, ttl_seconds / 3.0))
+        self.skipped: Literal["backoff", "locked"] | None = None
+        self._acquired = False
         self._stop = Event()
         self._lost = Event()
         self._error = ""
         self._thread = Thread(
-            target=self._run,
-            name=f"task-lease-{state.pk}",
-            daemon=True,
+            target=self._run, name=f"task-lease-{state.pk}", daemon=True
         )
 
-    def start(self) -> None:
+    def __enter__(self) -> Self:
+        if self._acquired or self.skipped:
+            raise RuntimeError("TaskLease is single-use")
+        if not self.state.can_run():
+            self.skipped = "backoff"
+        elif not self.state.acquire():
+            self.skipped = "locked"
+        else:
+            self._acquired = True
+        return self
+
+    def _require_active(self) -> None:
+        if not self._acquired or self._stop.is_set():
+            raise TaskLeaseLost(f"task lease inactive for TaskState {self.state.pk}")
+
+    def start_heartbeat(self) -> None:
+        self._require_active()
+        ttl = get_task_lock_lease().total_seconds()
+        self.interval_seconds = max(1.0, min(60.0, ttl / 3.0))
         renew_task_lease(state=self.state)
         self._thread.start()
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if not self._acquired:
+            return
+        self._stop.set()
+        try:
+            if self._thread.is_alive():
+                self._thread.join(timeout=self.interval_seconds + 1.0)
+        finally:
+            self.state.release()
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval_seconds):
@@ -101,14 +134,10 @@ class TaskLeaseHeartbeat:
                 close_old_connections()
 
     def assert_owned(self) -> None:
+        self._require_active()
         if self._lost.is_set():
             raise TaskLeaseLost(
                 "task lease heartbeat lost ownership for "
                 f"TaskState {self.state.pk}: {self._error}"
             )
         assert_task_lease_owned(state=self.state)
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=max(2.0, self.interval_seconds + 1.0))

@@ -21,7 +21,7 @@ from quant_tick.lib.task_errors import is_transient_task_error
 from quant_tick.models import Symbol, TaskState
 from quant_tick.services.aggregate_candles import aggregate_candle_data
 from quant_tick.services.task_lease import (
-    TaskLeaseHeartbeat,
+    TaskLease,
     TaskLeaseLost,
     clear_task_recent_error,
     mark_task_recent_error,
@@ -30,7 +30,10 @@ from quant_tick.services.task_lease import (
 logger = logging.getLogger(__name__)
 
 SOFT_COLLECTION_STATUS_CODES = {530}
-TRANSIENT_COLLECTION_ERRORS = (httpx2.TransportError,)
+
+
+def is_transient_collection_error(exc: Exception) -> bool:
+    return isinstance(exc, httpx2.TransportError) or is_transient_task_error(exc)
 
 
 def is_soft_collection_error(exc: Exception) -> bool:
@@ -80,42 +83,13 @@ class AggregateTradeDataView(View):
             queryset = queryset.filter(api_symbol=api_symbol)
         return queryset
 
-    def get_task_state(self, symbol: Symbol) -> TaskState:
-        task_state, _ = TaskState.objects.get_or_create(
-            task_type=TaskType.AGGREGATE_TRADES,
-            exchange=symbol.exchange,
-            api_symbol=symbol.api_symbol,
-        )
-        return task_state
-
-    def acquire_tasks(self, params: list[tuple]) -> tuple[list[tuple], dict[str, int]]:
-        tasks = []
-        skipped = {"backoff": 0, "locked": 0}
-        for symbol, timestamp_from, timestamp_to in params:
-            task_state = self.get_task_state(symbol)
-            if not task_state.can_run():
-                skipped["backoff"] += 1
-                continue
-            if not task_state.acquire():
-                skipped["locked"] += 1
-                continue
-            tasks.append((task_state, symbol, timestamp_from, timestamp_to))
-        return tasks, skipped
-
-    def get_params(self, request: HttpRequest) -> list[tuple]:
+    def get_params(self, request: HttpRequest):
         form = self.get_query_form(request)
-        timestamp_from, timestamp_to = get_timestamp_range(
-            form.cleaned_data["time_ago"]
-        )
-        queryset = self.get_queryset(form.cleaned_data)
-        return [
-            (
-                symbol,
-                timestamp_from,
-                timestamp_to,
-            )
-            for symbol in queryset
-        ]
+        start, end = get_timestamp_range(form.cleaned_data["time_ago"])
+        symbols = {}
+        for symbol in self.get_queryset(form.cleaned_data):
+            symbols.setdefault(symbol.api_symbol, symbol)
+        return symbols.values(), start, end
 
     def get_recent_retry_window(
         self,
@@ -128,77 +102,62 @@ class AggregateTradeDataView(View):
             return None
         return retry_from, timestamp_to
 
+    def collect(self, symbol, start, end, lease: TaskLease) -> None:
+        logger.info("%s: starting...", symbol)
+        retry_window = self.get_recent_retry_window(start, end)
+        if retry_window is not None:
+            api(
+                symbol,
+                *retry_window,
+                RETRY_INDETERMINATE,
+                assert_lease_owned=lease.assert_owned,
+            )
+            lease.assert_owned()
+        api(symbol, start, end, False, assert_lease_owned=lease.assert_owned)
+        lease.assert_owned()
+
     def get(self, request: HttpRequest, *args, **kwargs) -> JsonResponse:
         try:
-            params = self.get_params(request)
+            symbols, start, end = self.get_params(request)
         except ValueError as exc:
             return JsonResponse({"error": str(exc)}, status=400)
-        tasks, skipped = self.acquire_tasks(params)
-        if params and not tasks:
-            skipped_reason = "backoff" if skipped["backoff"] else "locked"
-            return JsonResponse({"ok": True, "skipped": skipped_reason})
-        try:
-            aggregate_candle_params = []
-            released = set()
-            for task_state, symbol, timestamp_from, timestamp_to in tasks:
-                lease_heartbeat = TaskLeaseHeartbeat(state=task_state)
+
+        aggregate_candle_params = []
+        skipped = []
+        for symbol in symbols:
+            task_state = TaskState.for_symbol(TaskType.AGGREGATE_TRADES, symbol)
+            with TaskLease(task_state) as lease:
+                if lease.skipped:
+                    skipped.append(lease.skipped)
+                    continue
                 try:
-                    lease_heartbeat.start()
-                    logger.info(f"{symbol!s}: starting...")
-                    retry_window = self.get_recent_retry_window(
-                        timestamp_from,
-                        timestamp_to,
-                    )
-                    if retry_window is not None:
-                        api(
-                            symbol,
-                            *retry_window,
-                            RETRY_INDETERMINATE,
-                            assert_lease_owned=lease_heartbeat.assert_owned,
-                        )
-                        lease_heartbeat.assert_owned()
-                    api(
-                        symbol,
-                        timestamp_from,
-                        timestamp_to,
-                        False,
-                        assert_lease_owned=lease_heartbeat.assert_owned,
-                    )
-                    lease_heartbeat.assert_owned()
-                    aggregate_candle_params.append(
-                        {"exchange": symbol.exchange, "api_symbol": symbol.api_symbol}
-                    )
+                    lease.start_heartbeat()
+                    self.collect(symbol, start, end, lease)
                 except TaskLeaseLost:
                     raise
                 except ArchiveDownloadError:
-                    lease_heartbeat.assert_owned()
+                    lease.assert_owned()
                     raise
                 except httpx2.HTTPStatusError as exc:
-                    lease_heartbeat.assert_owned()
+                    lease.assert_owned()
                     if is_soft_collection_error(exc):
                         logger.warning("%s: collection skipped: %s", symbol, exc)
                         continue
                     mark_task_recent_error(state=task_state)
                     raise
-                except TRANSIENT_COLLECTION_ERRORS:
-                    mark_task_recent_error(state=task_state, backoff=False)
-                    raise
                 except Exception as exc:
                     mark_task_recent_error(
-                        state=task_state,
-                        backoff=not is_transient_task_error(exc),
+                        state=task_state, backoff=not is_transient_collection_error(exc)
                     )
                     raise
-                else:
-                    clear_task_recent_error(state=task_state)
-                finally:
-                    lease_heartbeat.stop()
-                    task_state.release()
-                    released.add(task_state.pk)
-        finally:
-            for task_state, *_rest in tasks:
-                if task_state.pk not in locals().get("released", set()):
-                    task_state.release()
+                clear_task_recent_error(state=task_state)
+                aggregate_candle_params.append(
+                    {"exchange": symbol.exchange, "api_symbol": symbol.api_symbol}
+                )
+
+        if skipped and len(skipped) == len(symbols):
+            reason = "backoff" if "backoff" in skipped else "locked"
+            return JsonResponse({"ok": True, "skipped": reason})
         if aggregate_candle_params:
             aggregate_candle_data(aggregate_candle_params)
         return JsonResponse({"ok": True})

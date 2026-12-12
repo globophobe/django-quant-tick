@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.db import OperationalError
 from django.test import TestCase
@@ -154,7 +155,31 @@ class AggregateCandleServiceTest(TestCase):
         self.assertEqual(timestamp_to, datetime(2026, 5, 9, 12, 30, tzinfo=UTC))
         self.assertTrue(retry)
 
-    def test_aggregate_processes_multiple_payloads(self):
+    def test_second_acquisition_failure_leaves_first_symbol_available(self):
+        candle = Candle.objects.create(symbol=self.symbol)
+        other = Symbol.objects.create(exchange=Exchange.COINBASE, api_symbol="other")
+        Candle.objects.create(symbol=other)
+        acquire = TaskState.acquire
+
+        def fail_second(state):
+            if state.api_symbol == other.api_symbol:
+                raise OperationalError("second acquisition failed")
+            return acquire(state)
+
+        with (
+            patch.object(TaskState, "acquire", fail_second),
+            patch.object(Candle, "candles", autospec=True) as collect,
+            self.assertRaisesRegex(OperationalError, "second acquisition failed"),
+        ):
+            aggregate_candle_data([{"api_symbol": "test"}, {"api_symbol": "other"}])
+
+        first = TaskState.objects.get(api_symbol=self.symbol.api_symbol)
+        self.assertIsNone(first.lock_token)
+        self.assertIsNone(first.locked_until)
+        collect.assert_called_once()
+        self.assertEqual(collect.call_args.args[0], candle)
+
+    def test_overlapping_payloads_process_each_symbol_once_with_its_first_range(self):
         Candle.objects.create(symbol=self.symbol)
         binance_symbol = Symbol.objects.create(
             exchange=Exchange.BINANCE,
@@ -181,11 +206,33 @@ class AggregateCandleServiceTest(TestCase):
                         "exchange": Exchange.BINANCE,
                         "api_symbol": "BTCUSDT",
                     },
+                    {},
                 ]
             )
 
         self.assertEqual(response, {"ok": True, "processed": 2})
-        self.assertEqual(mock_candles.call_count, 2)
+        self.assertEqual(
+            [call.args[2] for call in mock_candles.call_args_list], [True, False]
+        )
+
+    def test_heartbeat_start_failure_releases_the_lease_and_records_the_error(self):
+        Candle.objects.create(symbol=self.symbol)
+        with (
+            patch(
+                "quant_tick.services.task_lease.Thread.start",
+                side_effect=RuntimeError("cannot start"),
+            ),
+            patch.object(Candle, "candles") as collect,
+            self.assertRaisesRegex(RuntimeError, "cannot start"),
+        ):
+            aggregate_candle_data([{}])
+
+        collect.assert_not_called()
+        state = TaskState.objects.get(api_symbol=self.symbol.api_symbol)
+        self.assertIsNone(state.lock_token)
+        self.assertIsNone(state.locked_until)
+        self.assertEqual(state.recent_error_count, 1)
+        self.assertIsNotNone(state.next_fetch_at)
 
     def test_aggregate_skips_when_task_is_backed_off(self):
         Candle.objects.create(symbol=self.symbol)
@@ -206,7 +253,9 @@ class AggregateCandleServiceTest(TestCase):
 
     def test_aggregate_skips_when_task_is_locked(self):
         Candle.objects.create(symbol=self.symbol)
-        TaskState.objects.create(
+        owner = uuid4()
+        state = TaskState.objects.create(
+            lock_token=owner,
             task_type=TaskType.AGGREGATE_CANDLES,
             exchange=Exchange.COINBASE,
             api_symbol="test",
@@ -220,6 +269,8 @@ class AggregateCandleServiceTest(TestCase):
 
         self.assertEqual(response, {"ok": True, "skipped": "locked"})
         mock_candles.assert_not_called()
+        state.refresh_from_db()
+        self.assertEqual(state.lock_token, owner)
 
     def test_stale_worker_cannot_release_or_mark_successor_lease(self):
         Candle.objects.create(symbol=self.symbol)

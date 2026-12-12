@@ -389,6 +389,31 @@ class FetchExchangeDataViewTest(TestCase):
             ).exists()
         )
 
+    def test_heartbeat_renewal_error_leaves_next_symbol_runnable(self):
+        with (
+            patch(
+                "quant_tick.services.task_lease.renew_task_lease",
+                side_effect=[OperationalError("connection lost"), None],
+            ),
+            patch.object(
+                FetchExchangeDataView,
+                "fetch_symbol_exchange_data",
+                return_value={"exchange_candles": 1},
+            ) as fetch,
+            self.assertLogs("quant_tick.views.fetch_exchange_data", level="ERROR"),
+        ):
+            response = self.client.get(
+                self.get_url(), {"exchange": Exchange.HYPERLIQUID}
+            )
+
+        self.assertEqual(response.json()["failed"], 1)
+        self.assertEqual(response.json()["exchange_candles"], 1)
+        self.assertEqual(fetch.call_args.args[0].api_symbol, "SOL")
+        state = TaskState.objects.get(exchange=Exchange.HYPERLIQUID, api_symbol="BTC")
+        self.assertIsNone(state.lock_token)
+        self.assertEqual(state.recent_error_count, 1)
+        self.assertIsNone(state.next_fetch_at)
+
     @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
     @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
     def test_get_skips_http_530_without_backoff(

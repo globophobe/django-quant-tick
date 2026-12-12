@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from typing import Self
 from uuid import uuid4
 
 from django.conf import settings
@@ -8,6 +9,8 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import Exchange, TaskType
+
+from .symbols import Symbol
 
 QUANT_TICK_TASK_BACKOFF_BASE = timedelta(minutes=10)
 QUANT_TICK_TASK_BACKOFF_CAP = timedelta(hours=1)
@@ -111,6 +114,13 @@ class TaskState(models.Model):
         blank=True,
     )
     lock_token = models.UUIDField(_("lock token"), null=True, blank=True)
+
+    @classmethod
+    def for_symbol(cls, task_type: TaskType, symbol: Symbol) -> Self:
+        state, _ = cls.objects.get_or_create(
+            task_type=task_type, exchange=symbol.exchange, api_symbol=symbol.api_symbol
+        )
+        return state
 
     def can_run(self, *, now: datetime | None = None) -> bool:
         """Whether the task is outside its backoff window."""
