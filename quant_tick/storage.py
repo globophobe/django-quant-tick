@@ -1,27 +1,22 @@
 import datetime
 import logging
-import warnings
 from collections.abc import Callable
-from decimal import Decimal
 from functools import partial
 from itertools import groupby
 from pathlib import Path
 
 import pandas as pd
-from django.db import close_old_connections, transaction
+from django.db import transaction
 from django.db.models import Count, Q, QuerySet
 from django.db.models.functions import TruncHour
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import FileData, Frequency
 from quant_tick.lib import (
-    aggregate_candle,
     get_existing,
     get_min_time,
     has_timestamps,
-    is_decimal_close,
     iter_timeframe,
-    merge_cache,
     parse_datetime,
 )
 from quant_tick.models import Candle, CandleCache, Symbol, TradeData
@@ -30,6 +25,8 @@ from quant_tick.models.trades import (
     upload_filtered_data_to,
     upload_raw_data_to,
 )
+from quant_tick.services.trade_compaction import TradeCompactor
+from quant_tick.services.trade_coverage import has_matching_trade_coverage
 
 logger = logging.getLogger(__name__)
 
@@ -182,22 +179,6 @@ def convert_trade_data_to_daily(
     logger.info(f"{symbol!s}: done")
 
 
-def _compaction_source_snapshot(rows):
-    return {
-        row.pk: (
-            row.timestamp,
-            row.frequency,
-            row.uid,
-            row.raw_data.name,
-            row.aggregated_data.name,
-            row.filtered_data.name,
-            row.json_data,
-            row.ok,
-        )
-        for row in rows
-    }
-
-
 def convert_trade_data(
     symbol: Symbol,
     trade_data: QuerySet,
@@ -205,183 +186,9 @@ def convert_trade_data(
     timestamp_to: datetime.datetime,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Compact stored trades, or complete summaries when no files are stored.
-
-    Each output file must cover all source partitions and match their saved
-    totals and each summary's source representation before replacement.
-    Rebuild full metrics from complete files; otherwise use complete summaries
-    only when no files are present.
-    """
-    objs = list(trade_data)
-    source_snapshot = _compaction_source_snapshot(objs)
-    delta = timestamp_to - timestamp_from
-    frequency = int(delta.total_seconds() / 60)
-    assert frequency in (Frequency.HOUR, Frequency.DAY)
-    first = objs[0]
-
-    prepared_files = {}
-    candle_df = None
-    trade_candles = [
-        dict(obj.json_data["candle"])
-        for obj in objs
-        if obj.json_data is not None and "candle" in obj.json_data
-    ]
-    stored_fields = symbol.trade_data_fields
-    for file_data in TradeData.CANDLE_SOURCE_PRIORITY:
-        if file_data not in stored_fields:
-            continue
-        data_frames = {
-            obj: obj.get_data_frame(file_data)
-            for obj in objs
-            if getattr(obj, file_data).name
-        }
-
-        if len(data_frames):
-            try:
-                for obj in objs:
-                    payload = (obj.json_data or {}).get("candle")
-                    if obj not in data_frames:
-                        if (
-                            obj.ok is not True
-                            or payload is not None
-                            or any(getattr(obj, field).name for field in FileData)
-                        ):
-                            raise ValueError("Incomplete compaction file coverage.")
-                        continue
-                    summary = _frame_candle(data_frames[obj], obj)
-                    totals = _coverage_totals(summary or None)
-                    if (payload is not None or obj.ok is True) and not _matching_totals(
-                        totals, _coverage_totals(payload)
-                    ):
-                        raise ValueError("Compaction file differs from saved totals.")
-                    if (
-                        payload is not None
-                        and file_data == obj.get_candle_source_data()
-                        and not _matching_candle_metrics(summary, payload)
-                    ):
-                        raise ValueError(
-                            "Compaction file differs from its saved summary."
-                        )
-            except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
-                logger.warning(
-                    "Preserving %s source partitions with incomplete trade files",
-                    symbol,
-                    exc_info=True,
-                )
-                return
-            # Ignore: The behavior of DataFrame concatenation with empty or
-            # all-NA entries is deprecated.
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=FutureWarning)
-                df = pd.concat(data_frames.values())
-            if "ticks" in df.columns:
-                df["ticks"] = df.ticks.fillna(1)
-
-            key = (
-                "notional"
-                if file_data in (FileData.RAW, FileData.AGGREGATED)
-                else "totalNotional"
-            )
-            expected = sum(getattr(frame, key).sum() for frame in data_frames.values())
-            actual = df[key].sum()
-            assert is_decimal_close(expected, actual)
-
-            df.reset_index(inplace=True)
-            if len(df):
-                prepared_files[file_data] = TradeData.prepare_data(df)
-                if candle_df is None:
-                    candle_df = df
-
-    json_data = None
-    # Validated quiet partitions have no candle and contribute zero totals.
-    quiet = sum(obj.ok is True and obj.json_data is None for obj in objs)
-    if candle_df is not None:
-        candle = aggregate_candle(
-            candle_df,
-            min_volume_exponent=1,
-            min_notional_exponent=1,
-        )
-        json_data = {"candle": candle}
-    elif trade_candles:
-        if len(trade_candles) + quiet != len(objs):
-            logger.warning(
-                "Preserving %s source partitions with incomplete trade summaries",
-                symbol,
-            )
-            return
-        try:
-            candle = trade_candles[0]
-            for payload in trade_candles[1:]:
-                candle = merge_cache(candle, dict(payload))
-        except ValueError:
-            logger.warning("Preserving %s incompatible trade summaries", symbol)
-            return
-        json_data = {"candle": candle}
-
-    validation_states = {obj.ok for obj in objs}
-    if False in validation_states:
-        validation_state = False
-    elif None in validation_states:
-        validation_state = None
-    else:
-        validation_state = True
-
-    target = TradeData(
-        symbol=symbol,
-        timestamp=first.timestamp,
-        uid=first.uid,
-        frequency=frequency,
-        ok=validation_state,
-        json_data=json_data,
-    )
-    target_names = {
-        target._meta.get_field(str(file_data)).generate_filename(
-            target,
-            prepared.name,
-        )
-        for file_data, prepared in prepared_files.items()
-    }
-    source_names = {
-        getattr(obj, file_data).name
-        for obj in objs
-        for file_data in FileData
-        if getattr(obj, file_data).name
-    }
-    if target_names & source_names:
-        raise RuntimeError("Compacted target file conflicts with a source file.")
-
-    # Reading source files can leave the connection idle long enough to be dropped.
-    close_old_connections()
-    with TradeData.storage_transaction(symbol, assert_lease_owned):
-        locked_objs = list(
-            TradeData.objects.select_for_update().filter(pk__in=source_snapshot)
-        )
-        if _compaction_source_snapshot(locked_objs) != source_snapshot:
-            raise RuntimeError("TradeData changed during compaction.")
-        if assert_lease_owned is not None:
-            assert_lease_owned()
-
-        target.save(force_insert=True)
-        update_fields = []
-        for file_data, prepared in prepared_files.items():
-            getattr(target, file_data).save(prepared.name, prepared, save=False)
-            update_fields.append(str(file_data))
-        if assert_lease_owned is not None:
-            assert_lease_owned()
-        if update_fields:
-            target.save(update_fields=update_fields)
-
-        for obj in locked_objs:
-            obj._skip_signal = True
-            obj.delete()
-
-    logger.info(
-        _("Converted {timestamp_from} {timestamp_to} to {frequency}").format(
-            timestamp_from=timestamp_from,
-            timestamp_to=timestamp_to,
-            frequency="daily" if frequency == Frequency.DAY else "hourly",
-        )
-    )
+    """Compact one complete hour or day from the supplied trade partitions."""
+    compactor = TradeCompactor(symbol, trade_data, assert_lease_owned)
+    compactor.run(timestamp_from, timestamp_to)
 
 
 def clean_trade_data_with_non_existing_files(
@@ -502,311 +309,6 @@ def _clean_unlinked_trade_data_files(
     logger.info(f"{symbol!s}: deleted {deleted} unlinked trade files")
 
 
-def _coverage_totals(candle: dict | None) -> dict[str, Decimal]:
-    fields = ("volume", "notional", "ticks")
-    totals = (
-        {key: Decimal(str(candle[key])) for key in fields}
-        if candle is not None
-        else dict.fromkeys(fields, Decimal(0))
-    )
-    if any(not value.is_finite() for value in totals.values()):
-        raise ValueError("Invalid trade coverage totals.")
-    return totals
-
-
-def _matching_totals(actual, expected, *, require_equal=True):
-    # Signed quantities are not monotonic: a larger total cannot prove coverage.
-    return all(
-        (not require_equal and 0 <= value <= actual[key])
-        or is_decimal_close(actual[key], value)
-        for key, value in expected.items()
-    )
-
-
-def _frame_candle(frame, partition):
-    if len(frame):
-        end = partition.timestamp + pd.Timedelta(minutes=partition.frequency)
-        if (
-            frame.timestamp.isna().any()
-            or not (
-                (frame.timestamp >= partition.timestamp) & (frame.timestamp < end)
-            ).all()
-        ):
-            raise ValueError("Trade file timestamps exceed its partition.")
-    return (
-        aggregate_candle(frame, min_volume_exponent=1, min_notional_exponent=1)
-        if len(frame)
-        else {}
-    )
-
-
-def _matching_candle_metrics(
-    actual,
-    expected,
-    *,
-    require_equal=True,
-    match_open=False,
-    match_close=False,
-):
-    """Compare observations and both sides of each recorded buy/total metric."""
-    actual, expected = dict(actual), dict(expected)
-    for metrics in (actual, expected):
-        for key in list(metrics):
-            if key.startswith("buy"):
-                total_key = key[3].lower() + key[4:]
-            elif "Buy" in key:
-                total_key = key.replace("Buy", "")
-            else:
-                continue
-            if total_key in metrics:
-                metrics["sell_" + total_key] = Decimal(
-                    str(metrics[total_key])
-                ) - Decimal(str(metrics[key]))
-    for key in expected:
-        if key not in actual:
-            return False
-        if key == "timestamp":
-            value, observed = pd.Timestamp(actual[key]), pd.Timestamp(expected[key])
-            if pd.isna(value) or pd.isna(observed):
-                return False
-            if value != observed and (require_equal or match_open or value > observed):
-                return False
-            continue
-        if actual[key] == expected[key]:
-            continue
-        if actual[key] is None or expected[key] is None:
-            return False
-        value, observed = Decimal(str(actual[key])), Decimal(str(expected[key]))
-        if value == observed:
-            continue
-        if (
-            require_equal
-            or (key == "open" and match_open)
-            or (key == "close" and match_close)
-        ):
-            return False
-        count = (
-            "sell_ticks"
-            if key.startswith("sell_")
-            else "buyTicks"
-            if key.startswith("buy") or "Buy" in key
-            else None
-        )
-        if (
-            count in expected
-            and count in actual
-            and Decimal(str(actual[count])) == Decimal(str(expected[count]))
-        ):
-            # All trades on this side are present; extra opposite-side trades
-            # cannot explain a different side quantity.
-            return False
-        if key == "high" and value < observed or key == "low" and value > observed:
-            return False
-        if key not in {"open", "high", "low", "close"} and not 0 <= observed <= value:
-            return False
-    return True
-
-
-def _matching_summary_coverage(covering, rows):
-    totals = _coverage_totals(None)
-    candle = (covering.json_data or {}).get("candle") or {}
-    reported = _coverage_totals(candle or None)
-    covered_minutes = get_existing(
-        {"timestamp": row.timestamp, "frequency": row.frequency} for row in rows
-    )
-    covers_full_window = has_timestamps(
-        covering.timestamp,
-        covering.timestamp + pd.Timedelta(minutes=covering.frequency),
-        covered_minutes,
-    )
-    has_negative_quantity = False
-    for row in rows:
-        if "timestamp" in candle and row.timestamp <= pd.Timestamp(
-            candle["timestamp"]
-        ) < row.timestamp + pd.Timedelta(minutes=row.frequency):
-            observed = (row.json_data or {}).get("candle")
-            if (
-                not observed
-                or "timestamp" in observed
-                and pd.Timestamp(observed["timestamp"])
-                != pd.Timestamp(candle["timestamp"])
-            ):
-                return False
-        for key, value in _coverage_totals((row.json_data or {}).get("candle")).items():
-            totals[key] += value
-            has_negative_quantity |= value < 0
-    # Even with missing minutes, equal counts leave no trades to explain a difference.
-    require_matching_totals = (
-        covers_full_window
-        or has_negative_quantity
-        or reported["ticks"] == totals["ticks"]
-    )
-    if not _matching_totals(reported, totals, require_equal=require_matching_totals):
-        return False
-    populated = [row for row in rows if (row.json_data or {}).get("candle") is not None]
-    candles = [row.json_data["candle"] for row in populated]
-    metrics = {}
-    if candles:
-        if "timestamp" in candles[0]:
-            metrics["timestamp"] = candles[0]["timestamp"]
-        for key, item in (("open", candles[0]), ("close", candles[-1])):
-            if key in item:
-                metrics[key] = item[key]
-        for key, aggregate in (("high", max), ("low", min)):
-            values = [Decimal(str(item[key])) for item in candles if key in item]
-            if values:
-                metrics[key] = aggregate(values)
-        for key in set().union(*candles) - {
-            "timestamp",
-            "open",
-            "high",
-            "low",
-            "close",
-        }:
-            values = [Decimal(str(item[key])) for item in candles if key in item]
-            if len(values) != len(candles):
-                return False
-            metrics[key] = sum(values, Decimal(0))
-    return _matching_candle_metrics(
-        candle,
-        metrics,
-        require_equal=require_matching_totals,
-        match_open=bool(populated)
-        and (
-            "timestamp" in candle
-            and "timestamp" in metrics
-            and pd.Timestamp(candle["timestamp"]) == pd.Timestamp(metrics["timestamp"])
-            or has_timestamps(
-                covering.timestamp,
-                populated[0].timestamp + pd.Timedelta(minutes=populated[0].frequency),
-                covered_minutes,
-            )
-        ),
-        match_close=bool(populated)
-        and has_timestamps(
-            populated[-1].timestamp,
-            covering.timestamp + pd.Timedelta(minutes=covering.frequency),
-            covered_minutes,
-        ),
-    )
-
-
-def _matching_trade_observations(actual, expected):
-    """Preserve ordered observations, ignoring partition-local row identifiers."""
-    if len(actual) != len(expected):
-        return False
-    frames = [frame.reset_index(drop=True).copy() for frame in (actual, expected)]
-    for frame in frames:
-        if "totalTicks" not in frame:
-            frame["ticks"] = frame.ticks.fillna(1) if "ticks" in frame else 1
-    actual, expected = frames
-    columns = [key for key in expected.columns if key not in {"uid", "index", "symbol"}]
-    if not set(columns).issubset(actual.columns):
-        return False
-    actual, expected = actual[columns], expected[columns]
-    return (
-        (actual.eq(expected) | (actual.isna() & expected.isna()))
-        .fillna(False)
-        .all()
-        .all()
-    )
-
-
-def _has_matching_trade_coverage(covering: TradeData, finer: list[TradeData]) -> bool:
-    """Verify finer observations and summaries before discarding their copies.
-
-    Match each file to the same representation. A summary describes its chosen
-    candle source; aggregated and raw trades can legitimately have different OHLC.
-    """
-    totals = _coverage_totals((covering.json_data or {}).get("candle"))
-    observed = sorted(
-        (
-            row
-            for row in finer
-            if row.ok is True or (row.json_data or {}).get("candle") is not None
-        ),
-        key=lambda row: (row.timestamp, -row.frequency),
-    )
-    for row in observed:
-        if row.timestamp != get_min_time(row.timestamp, f"{row.frequency}min"):
-            return False
-        if (row.json_data or {}).get("candle") is None and any(
-            getattr(row, field).name for field in FileData
-        ):
-            return False
-    file_coverage = False
-    for field in FileData:
-        if not getattr(covering, field).name:
-            continue
-        frame = covering.get_data_frame(field)
-        summary = _frame_candle(frame, covering)
-        actual = _coverage_totals(summary or None)
-        if not _matching_totals(actual, totals):
-            return False
-        if field == covering.get_candle_source_data() and not _matching_candle_metrics(
-            summary, (covering.json_data or {}).get("candle") or {}
-        ):
-            return False
-        for frequency in {row.frequency for row in finer}:
-            groups = (
-                frame.groupby(
-                    frame.timestamp.dt.floor(f"{frequency}min"), sort=False
-                ).indices
-                if len(frame)
-                else {}
-            )
-            for row in finer:
-                if row.frequency != frequency:
-                    continue
-                subset = frame.iloc[groups.get(row.timestamp, [])]
-                if row.ok is True or (row.json_data or {}).get("candle") is not None:
-                    candle = (row.json_data or {}).get("candle") or {}
-                    summary = _frame_candle(subset, row)
-                    if not _matching_totals(
-                        _coverage_totals(summary or None),
-                        _coverage_totals(candle or None),
-                    ):
-                        return False
-                    source = (
-                        row.get_candle_source_data()
-                        or covering.get_candle_source_data()
-                    )
-                    if field == source and not _matching_candle_metrics(
-                        summary, candle
-                    ):
-                        return False
-                if getattr(row, field).name and not _matching_trade_observations(
-                    subset, row.get_data_frame(field)
-                ):
-                    return False
-        file_coverage = True
-
-    selected, nested = [], {}
-    end = covering.timestamp + pd.Timedelta(minutes=covering.frequency)
-    for row in observed:
-        row_end = row.timestamp + pd.Timedelta(minutes=row.frequency)
-        if row.timestamp < covering.timestamp or row_end > end:
-            return False
-        if selected:
-            parent = selected[-1]
-            parent_end = parent.timestamp + pd.Timedelta(minutes=parent.frequency)
-            if row.timestamp < parent_end:
-                if row_end > parent_end:
-                    return False
-                nested.setdefault(parent.pk, []).append(row)
-                continue
-        selected.append(row)
-    # Files proved every finer interval separately, including signed quantities.
-    # Whole-partition totals can legitimately include additional trades elsewhere.
-    if file_coverage:
-        return True
-    for parent in selected:
-        children = nested.get(parent.pk, [])
-        if children and not _matching_summary_coverage(parent, children):
-            return False
-    return _matching_summary_coverage(covering, selected)
-
-
 def _clean_overlapping_trade_data_rows(
     *,
     symbol: Symbol,
@@ -864,7 +366,7 @@ def _clean_overlapping_trade_data_rows(
             ):
                 continue
             try:
-                if not _has_matching_trade_coverage(covering, finer):
+                if not has_matching_trade_coverage(covering, finer):
                     logger.warning(
                         "Incomplete covering TradeData %s; preserving finer partitions",
                         covering.pk,

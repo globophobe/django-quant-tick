@@ -141,7 +141,7 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
             stored.write(TradeData.prepare_data(data_frames[30].iloc[:0]).read())
             stored.truncate()
         saved = list(TradeData.objects.filter(symbol=symbol).values())
-        with self.assertLogs("quant_tick.storage", level="WARNING"):
+        with self.assertLogs("quant_tick.services.trade_compaction", level="WARNING"):
             convert_trade_data_to_daily(
                 symbol, timestamp_from, timestamp_from + pd.Timedelta("1h")
             )
@@ -162,7 +162,7 @@ class TradeDataStorageTest(BaseWriteTradeDataTest, TestCase):
                 TradeData, "get_data_frame", autospec=True, side_effect=record_read
             ),
             patch(
-                "quant_tick.storage.close_old_connections",
+                "quant_tick.services.trade_compaction.close_old_connections",
                 side_effect=lambda: events.append("refresh"),
             ),
         ):
