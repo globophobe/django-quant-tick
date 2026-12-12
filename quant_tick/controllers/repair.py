@@ -16,7 +16,6 @@ from quant_tick.lib import (
     iter_timeframe,
     iter_window,
 )
-from quant_tick.models import TradeData
 
 
 class ExchangeRepair(ExchangeREST):
@@ -63,17 +62,7 @@ class ExchangeRepair(ExchangeREST):
             for minute, next_minute in iter_window(start, end, value="1min"):
                 frames = partitions.get(minute)
                 if frames is not None:
-                    validation = TradeData._get_validation_frame(
-                        **self.get_data_frame_kwargs(*frames)
-                    )
-                    self.on_data_frame(
-                        self.symbol,
-                        minute,
-                        next_minute,
-                        validation,
-                        candles,
-                        **self.get_data_frame_kwargs(*frames),
-                    )
+                    self._on_trade_frames(minute, next_minute, candles, frames)
                 elif has_zero_trade_candle(
                     self.symbol.exchange, candles, minute, next_minute
                 ):

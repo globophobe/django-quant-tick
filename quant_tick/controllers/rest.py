@@ -2,6 +2,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -162,6 +163,35 @@ def throttle_api_requests(
                 max_requests_reset,
                 reset=True,
             )
+
+
+type TradePartition = tuple[DataFrame | None, DataFrame | None, DataFrame | None]
+
+
+@dataclass
+class TradeFrames:
+    """Collect enabled representations in source order for one partition write."""
+
+    raw: list[DataFrame] = field(default_factory=list)
+    aggregated: list[DataFrame] = field(default_factory=list)
+    filtered: list[DataFrame] = field(default_factory=list)
+
+    def append(self, partition: TradePartition) -> None:
+        raw, aggregated, filtered = partition
+        if raw is not None:
+            self.raw.append(raw)
+        if aggregated is not None:
+            self.aggregated.append(aggregated)
+        if filtered is not None:
+            self.filtered.append(filtered)
+
+    def add_websocket_minutes(
+        self, partitions: dict[datetime, TradePartition], start: datetime, end: datetime
+    ) -> None:
+        # Outside the repair span, only confirmed quiet minutes can be absent.
+        for minute, _ in iter_window(start, end, value="1min"):
+            if minute in partitions:
+                self.append(partitions[minute])
 
 
 class ExchangeREST(BaseController):
@@ -338,12 +368,8 @@ class ExchangeREST(BaseController):
             websocket_rows = self.get_websocket_rows(
                 self.timestamp_from, self.timestamp_to
             )
-        timestamp_from = max(
-            self.timestamp_from,
-            min(
-                self.get_websocket_timestamp_from(),
-                min(websocket_rows, default=self.timestamp_to),
-            ),
+        timestamp_from = self._websocket_start(
+            self.timestamp_from, self.timestamp_to, websocket_rows
         )
         timestamp_to = self.timestamp_to
         if timestamp_from >= timestamp_to:
@@ -398,26 +424,14 @@ class ExchangeREST(BaseController):
                 )
                 continue
 
-            raw_trades, aggregated_trades, filtered_trades = frames
-            data_frame = TradeData._get_validation_frame(
-                raw_trades=raw_trades,
-                aggregated_trades=aggregated_trades,
-                filtered_trades=filtered_trades,
-            )
-            if data_frame is None:
-                data_frame = pd.DataFrame([])
-            self.on_data_frame(
-                self.symbol,
-                ts_from,
-                ts_to,
-                data_frame,
-                candles,
-                **self.get_data_frame_kwargs(
-                    raw_trades,
-                    aggregated_trades,
-                    filtered_trades,
-                ),
-            )
+            self._on_trade_frames(ts_from, ts_to, candles, frames)
+
+    def _on_trade_frames(self, start, end, candles, frames: TradePartition):
+        kwargs = self.get_data_frame_kwargs(*frames)
+        validation = TradeData._get_validation_frame(**kwargs)
+        if validation is None:
+            validation = pd.DataFrame()
+        self.on_data_frame(self.symbol, start, end, validation, candles, **kwargs)
 
     def validate_websocket_partitions(
         self,
@@ -427,7 +441,7 @@ class ExchangeREST(BaseController):
         *,
         websocket_rows=None,
         validated_only=True,
-    ) -> dict[datetime, tuple[DataFrame | None, DataFrame | None, DataFrame | None]]:
+    ) -> dict[datetime, TradePartition]:
         if websocket_rows is None:
             websocket_rows = {}
         websocket_rows.update(self.get_websocket_rows(timestamp_from, timestamp_to))
@@ -447,6 +461,13 @@ class ExchangeREST(BaseController):
     def get_websocket_timestamp_from() -> datetime:
         return get_min_time(get_current_time() - WEBSOCKET_DATA_LOOKBACK, "1min")
 
+    def _websocket_start(self, start, end, minutes, lookback_start=None):
+        """Earlier retained minutes extend the normal WebSocket lookback."""
+        if lookback_start is None:
+            lookback_start = self.get_websocket_timestamp_from()
+        first_available = min(minutes, default=end)
+        return max(start, min(lookback_start, first_available))
+
     def validate_websocket_partition(
         self,
         row: WebSocketData,
@@ -454,33 +475,19 @@ class ExchangeREST(BaseController):
         candles: DataFrame,
         *,
         validated_only=True,
-    ) -> tuple[DataFrame | None, DataFrame | None, DataFrame | None] | None:
-        raw_trades, aggregated_trades, filtered_trades = row.get_data_frames(
-            self.symbol
-        )
-        if raw_trades is None and aggregated_trades is None and filtered_trades is None:
+    ) -> TradePartition | None:
+        frames = row.get_data_frames(self.symbol)
+        if all(frame is None for frame in frames):
             return None
         try:
+            kwargs = self.get_data_frame_kwargs(*frames)
             ok = TradeData.validate(
-                self.symbol,
-                row.timestamp,
-                timestamp_to,
-                candles,
-                raw_trades=raw_trades,
-                aggregated_trades=aggregated_trades,
-                filtered_trades=filtered_trades,
+                self.symbol, row.timestamp, timestamp_to, candles, **kwargs
             )
             if ok is not True and validated_only:
                 return None
-            raw_trades, aggregated_trades, filtered_trades = (
-                TradeData._prepare_partition_data(
-                    self.symbol,
-                    row.timestamp,
-                    timestamp_to,
-                    raw_trades=raw_trades,
-                    aggregated_trades=aggregated_trades,
-                    filtered_trades=filtered_trades,
-                )
+            prepared = TradeData._prepare_partition_data(
+                self.symbol, row.timestamp, timestamp_to, **kwargs
             )
         except Exception:
             logger.exception("%s: websocket data validation failed", self.symbol)
@@ -491,179 +498,75 @@ class ExchangeREST(BaseController):
             ok,
             row.timestamp.isoformat(),
         )
-        return self.get_enabled_trade_frames(
-            raw_trades,
-            aggregated_trades,
-            filtered_trades,
-        )
+        return self.get_enabled_trade_frames(*prepared)
 
     def on_websocket_partitions(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
         candles: DataFrame,
-        websocket_partitions: dict[
-            datetime, tuple[DataFrame | None, DataFrame | None, DataFrame | None]
-        ],
+        websocket_partitions: dict[datetime, TradePartition],
         *,
         websocket_timestamp_from: datetime | None = None,
     ) -> None:
-        raw_frames: list[DataFrame] = []
-        aggregated_frames: list[DataFrame] = []
-        filtered_frames: list[DataFrame] = []
-
-        def append_frames(
-            raw_trades: DataFrame | None,
-            aggregated_trades: DataFrame | None,
-            filtered_trades: DataFrame | None,
-        ) -> None:
-            if raw_trades is not None:
-                raw_frames.append(raw_trades)
-            if aggregated_trades is not None:
-                aggregated_frames.append(aggregated_trades)
-            if filtered_trades is not None:
-                filtered_frames.append(filtered_trades)
-
-        def append_rest_range(
-            ts_from: datetime,
-            ts_to: datetime,
-            data_frame: DataFrame | None = None,
-        ) -> None:
-            data_frame = (
-                self.fetch_rest_data_frame(ts_from, ts_to)
-                if data_frame is None
-                else data_frame
-            )
-            raw_trades, aggregated_trades, filtered_trades = (
-                TradeData._prepare_partition_data(
-                    self.symbol,
-                    ts_from,
-                    ts_to,
-                    raw_trades=data_frame,
-                )
-            )
-            append_frames(
-                *self.get_enabled_trade_frames(
-                    raw_trades,
-                    aggregated_trades,
-                    filtered_trades,
-                )
-            )
-
-        if websocket_timestamp_from is None:
-            websocket_timestamp_from = self.get_websocket_timestamp_from()
-        websocket_timestamp_from = max(
-            timestamp_from,
-            min(
-                websocket_timestamp_from,
-                min(websocket_partitions, default=timestamp_to),
-            ),
+        websocket_start = self._websocket_start(
+            timestamp_from, timestamp_to, websocket_partitions, websocket_timestamp_from
         )
-        invalid_ranges = self.get_invalid_websocket_ranges(
-            websocket_timestamp_from,
-            timestamp_to,
-            websocket_partitions,
-            candles,
+        gaps = self.get_invalid_websocket_ranges(
+            websocket_start, timestamp_to, websocket_partitions, candles
         )
-        if self.should_fetch_rest_only_for_websocket_ranges(invalid_ranges):
+        if self.should_fetch_rest_only_for_websocket_ranges(gaps):
             self.on_rest_data_frame(timestamp_from, timestamp_to, candles)
             return
 
-        if timestamp_from < websocket_timestamp_from:
-            append_rest_range(timestamp_from, websocket_timestamp_from)
-
-        rest_timestamp_from = None
-        rest_timestamp_to = None
-        rest_data_frame = None
-        if invalid_ranges:
-            # If any websocket minutes in the covered span are invalid, use REST
-            # for that whole span. This avoids mixing websocket and REST ordering
-            # within the repair window.
-            rest_timestamp_from = invalid_ranges[0][0]
-            rest_timestamp_to = invalid_ranges[-1][1]
-            rest_data_frame = self.fetch_rest_data_frame(
-                rest_timestamp_from,
-                rest_timestamp_to,
+        frames = TradeFrames()
+        if timestamp_from < websocket_start:
+            frames.append(self._fetch_rest_frames(timestamp_from, websocket_start))
+        if gaps:
+            # One REST span preserves provider ordering even between separate gaps.
+            repair_start, repair_end = gaps[0][0], gaps[-1][1]
+            frames.add_websocket_minutes(
+                websocket_partitions, websocket_start, repair_start
             )
-
-        for ts_from, ts_to in iter_window(
-            websocket_timestamp_from,
-            timestamp_to,
-            value="1min",
-        ):
-            if rest_timestamp_from is not None and ts_from == rest_timestamp_from:
-                append_rest_range(
-                    rest_timestamp_from,
-                    rest_timestamp_to,
-                    rest_data_frame,
-                )
-            if (
-                rest_timestamp_from is not None
-                and rest_timestamp_from <= ts_from < rest_timestamp_to
-            ):
-                continue
-            frames = websocket_partitions.get(ts_from)
-            if frames is None:
-                # Match REST validation semantics: an empty trade minute is valid
-                # when the exchange candle has zero volume/notional.
-                if has_zero_trade_candle(self.symbol.exchange, candles, ts_from, ts_to):
-                    continue
-                append_rest_range(ts_from, ts_to)
-                continue
-            append_frames(*frames)
-
-        raw_trades = self.concat_trade_frames(raw_frames)
-        aggregated_trades = self.concat_trade_frames(aggregated_frames)
-        filtered_trades = self.concat_trade_frames(filtered_frames)
-        data_frame = TradeData._get_validation_frame(
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
+            frames.append(self._fetch_rest_frames(repair_start, repair_end))
+            websocket_start = repair_end
+        frames.add_websocket_minutes(
+            websocket_partitions, websocket_start, timestamp_to
         )
-        if data_frame is None:
-            data_frame = pd.DataFrame([])
-        self.on_data_frame(
-            self.symbol,
-            timestamp_from,
-            timestamp_to,
-            data_frame,
-            candles,
-            **self.get_data_frame_kwargs(
-                raw_trades,
-                aggregated_trades,
-                filtered_trades,
-            ),
+        combined = self._combine_trade_frames(frames)
+        self._on_trade_frames(timestamp_from, timestamp_to, candles, combined)
+
+    def _fetch_rest_frames(self, start, end) -> TradePartition:
+        raw = self.fetch_rest_data_frame(start, end)
+        prepared = TradeData._prepare_partition_data(
+            self.symbol, start, end, raw_trades=raw
+        )
+        return self.get_enabled_trade_frames(*prepared)
+
+    def _combine_trade_frames(self, frames: TradeFrames) -> TradePartition:
+        return (
+            self.concat_trade_frames(frames.raw),
+            self.concat_trade_frames(frames.aggregated),
+            self.concat_trade_frames(frames.filtered),
         )
 
     def get_invalid_websocket_ranges(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
-        websocket_partitions: dict[
-            datetime, tuple[DataFrame | None, DataFrame | None, DataFrame | None]
-        ],
+        websocket_partitions: dict[datetime, TradePartition],
         candles: DataFrame,
     ) -> list[tuple[datetime, datetime]]:
         ranges = []
-        range_from = None
-        range_to = None
-        for ts_from, ts_to in iter_window(timestamp_from, timestamp_to, value="1min"):
-            if ts_from in websocket_partitions or has_zero_trade_candle(
-                self.symbol.exchange,
-                candles,
-                ts_from,
-                ts_to,
+        for start, end in iter_window(timestamp_from, timestamp_to, value="1min"):
+            if start in websocket_partitions or has_zero_trade_candle(
+                self.symbol.exchange, candles, start, end
             ):
-                if range_from is not None:
-                    ranges.append((range_from, range_to))
-                    range_from = None
-                    range_to = None
                 continue
-            if range_from is None:
-                range_from = ts_from
-            range_to = ts_to
-        if range_from is not None:
-            ranges.append((range_from, range_to))
+            if ranges and ranges[-1][1] == start:
+                ranges[-1] = ranges[-1][0], end
+            else:
+                ranges.append((start, end))
         return ranges
 
     def has_zero_trade_candles(
@@ -742,7 +645,7 @@ class ExchangeREST(BaseController):
         raw_trades: DataFrame | None,
         aggregated_trades: DataFrame | None,
         filtered_trades: DataFrame | None,
-    ) -> tuple[DataFrame | None, DataFrame | None, DataFrame | None]:
+    ) -> TradePartition:
         if not self.symbol.save_raw:
             raw_trades = None
         if not self.symbol.save_aggregated:
