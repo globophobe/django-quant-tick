@@ -3,6 +3,7 @@
 import logging
 import pickle
 from collections.abc import Callable
+from contextlib import closing
 from datetime import datetime, timedelta
 from itertools import batched
 from tempfile import SpooledTemporaryFile
@@ -127,32 +128,32 @@ class CandleAggregator:
         """Consume each checkpoint before advancing the mutable running totals."""
         processed_until = start
         candle = self.candle
-        for lower, upper, trade_data in candle.iter_all(
-            start, end, max_gap=self.max_gap, include_skipped=True
-        ):
-            processed_until = upper
-            self.source_ids.add(trade_data.pk)
-            action = candle.get_partition_action(
-                lower, upper, max_gap=self.max_gap, run=self
-            )
-            match action:
-                case PartitionAction.SKIP:
-                    if retry and candle.has_saved_output(lower, upper):
-                        raise ValueError(
-                            "Candle retry cannot aggregate a partition with unavailable warmup"
+        trades = candle.iter_all(start, end, max_gap=self.max_gap, include_skipped=True)
+        with closing(trades):
+            for lower, upper, trade_data in trades:
+                processed_until = upper
+                self.source_ids.add(trade_data.pk)
+                action = candle.get_partition_action(
+                    lower, upper, max_gap=self.max_gap, run=self
+                )
+                match action:
+                    case PartitionAction.SKIP:
+                        if retry and candle.has_saved_output(lower, upper):
+                            raise ValueError(
+                                "Candle retry cannot aggregate a partition with unavailable warmup"
+                            )
+                        continue
+                    case PartitionAction.CHECKPOINT:
+                        rows = []
+                    case PartitionAction.AGGREGATE:
+                        rows, checkpoint = self._aggregate(
+                            lower, upper, trade_data, checkpoint
                         )
-                    continue
-                case PartitionAction.CHECKPOINT:
-                    rows = []
-                case PartitionAction.AGGREGATE:
-                    rows, checkpoint = self._aggregate(
-                        lower, upper, trade_data, checkpoint
-                    )
-                case _:
-                    assert_never(action)
-            checkpoint["history_from"] = self.history_from
-            yield _Partition(lower, upper, checkpoint, rows)
-            logger.info("Candle %s: %s", candle, upper.replace(tzinfo=None))
+                    case _:
+                        assert_never(action)
+                checkpoint["history_from"] = self.history_from
+                yield _Partition(lower, upper, checkpoint, rows)
+                logger.info("Candle %s: %s", candle, upper.replace(tzinfo=None))
 
         if retry and processed_until < end:
             raise ValueError(

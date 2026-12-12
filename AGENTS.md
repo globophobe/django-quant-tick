@@ -11,6 +11,7 @@
 
 ## Testing Policy
 
+- Use SQLite for routine tests. Production runs on PostgreSQL, so use local PostgreSQL for focused checks of database-specific behavior such as row locking and server-side cursors.
 - Prefer strengthening or correcting existing tests over adding new ones.
 - Do not preserve misleading legacy tests; rename, rewrite, or remove them.
 - Focus tests on production paths, domain invariants, and specific regressions.

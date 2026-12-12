@@ -1,3 +1,4 @@
+from inspect import GEN_CLOSED, getgeneratorstate
 from unittest.mock import patch
 
 from django.db import connection
@@ -223,11 +224,15 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
             write(symbol, old, day, ticks([100, 110], start=old))
             return result
 
+        # Keep the iterator alive so garbage collection cannot mask a leaked cursor.
+        trades = candle.iter_all(DAY, DAY + MINUTE, include_skipped=True)
         with (
+            patch.object(candle, "iter_all", return_value=trades),
             patch.object(AdaptiveCandle, "get_cache_data", update_threshold),
             self.assertRaisesRegex(RuntimeError, "(Trade source|Candle state) changed"),
         ):
             candle.candles(DAY, DAY + MINUTE)
+        self.assertEqual(getgeneratorstate(trades), GEN_CLOSED)
         self.assertFalse(CandleData.objects.filter(candle=candle).exists())
         candle.candles(DAY, DAY + MINUTE)
         self.assertEqual(CandleData.objects.filter(candle=candle).count(), 1)
