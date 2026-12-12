@@ -406,6 +406,41 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
         candle.refresh_from_db()
         self.assertEqual(len(self.state(candle)), 1)
 
+    def test_callback_consumes_restart_after_skipping_the_warmup_day(self):
+        symbol, candle = self.model(
+            AdaptiveCandle,
+            sample_type="notional",
+            moving_average_number_of_days=1,
+            target_candles_per_day=2,
+        )
+        day = 24 * HOUR
+        end = DAY + 2 * day
+        write(symbol, DAY, day, ticks([100] * 4))
+        write(symbol, DAY + day, day, ticks([101, 102, 103, 104], start=DAY + day))
+        self.callback(symbol, end)
+        self.assertEqual(len(self.state(candle)), 2)
+
+        write(symbol, DAY, day, ticks([100, 100]))
+        restart = CandleCache.objects.get(candle=candle, frequency=0)
+        self.assertEqual(restart.timestamp, DAY)
+        with (
+            patch.object(
+                AdaptiveCandle, "write_data", side_effect=RuntimeError("failed")
+            ),
+            self.assertRaisesRegex(RuntimeError, "failed"),
+        ):
+            collect_derived(candle, DAY, end)
+        self.assertEqual(CandleCache.objects.get(candle=candle), restart)
+
+        self.callback(symbol, end)
+        repaired = self.state(candle)
+        self.assertEqual([row[2] for row in repaired], [101, 102, 103, 104])
+        self.callback(symbol, end)
+        self.assertEqual(self.state(candle), repaired)
+        self.assertFalse(
+            CandleCache.objects.filter(candle=candle, frequency=0).exists()
+        )
+
     def test_repeated_warmup_corrections_retain_initial_checkpoint(self):
         symbol, candle = self.model(
             AdaptiveCandle,

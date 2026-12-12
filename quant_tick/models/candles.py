@@ -161,6 +161,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
             anchor = run.window_anchor if run else None
             return start, end, self.get_initial_cache(start, anchor=anchor)
 
+        if run is not None and cache.frequency == 0:
+            run.restart = cache
         cache_end = cache.timestamp + timedelta(minutes=cache.frequency)
         data = cache.json_data
         if not retry:

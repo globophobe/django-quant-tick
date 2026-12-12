@@ -16,7 +16,7 @@ from quant_tick.lib.volume_brackets import parse_volume_brackets
 from quant_tick.models.trades import TradeData
 
 if TYPE_CHECKING:
-    from quant_tick.models.candles import Candle
+    from quant_tick.models.candles import Candle, CandleCache
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,7 @@ class CandleAggregator:
         self.missing_history_through: datetime | None = None
         self.daily_target = None
         self.window_anchor: datetime | None = None
+        self.restart: CandleCache | None = None
         self.resume_until: datetime | None = None
 
         timestamp_from, timestamp_to = candle.get_collection_range(
@@ -149,8 +150,12 @@ class CandleAggregator:
     def _append(self, partition):
         with TradeData.storage_transaction(self.candle.symbol, self.assert_lease_owned):
             self._check_inputs(partition.end)
+            # A skipped warmup can leave the restart before the first written slice.
+            if self.restart is not None and self.restart.timestamp < partition.start:
+                self.restart.delete()
             self._write(partition)
             self.revision = self.candle.cache_revision()
+        self.restart = None
         self.source_from = partition.end
         self.source_ids.clear()
         self.missing_history_through = None
