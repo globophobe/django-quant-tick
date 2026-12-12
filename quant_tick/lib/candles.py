@@ -1,6 +1,6 @@
 import logging
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import NamedTuple
 
@@ -11,12 +11,18 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange
 
 from .aggregate import filter_by_timestamp
-from .calendar import iter_window
+from .calendar import get_min_time, iter_window
 from .dataframe import has_column_group, is_decimal_close
 from .volume_brackets import aggregate_volume_brackets, parse_volume_brackets
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal(0)
+
+
+def adaptive_warmup_bounds(reference, config):
+    """The configured days preceding the reference's UTC day, end exclusive."""
+    end = get_min_time(reference, "1d")
+    return end - timedelta(days=config["moving_average_number_of_days"]), end
 
 
 def parse_trade_count(value: object, *, venue: str) -> int | None:

@@ -62,9 +62,7 @@ def convert_candle_cache_to_daily(
         with transaction.atomic():
             if assert_lease_owned is not None:
                 assert_lease_owned()
-            Candle.objects.non_polymorphic().select_for_update().only("pk").get(
-                pk=candle.pk
-            )
+            candle.lock_for_update()
             target_cache = CandleCache.objects.filter(
                 candle=candle,
                 timestamp__gte=daily_ts_from,

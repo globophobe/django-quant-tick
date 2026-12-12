@@ -7,8 +7,8 @@ from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import Frequency, PartitionAction
 from quant_tick.lib import parse_datetime
+from quant_tick.lib.candles import adaptive_warmup_bounds
 
-from ..candles import adaptive_warmup_bounds
 from ..trades import TradeData
 from .constant_candles import ConstantCandle
 

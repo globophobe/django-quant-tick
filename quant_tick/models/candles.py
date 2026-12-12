@@ -3,18 +3,18 @@ import re
 from collections.abc import Callable, Generator, Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
-from functools import cached_property, partial
+from functools import partial
 
 import pandas as pd
 from django.db import models, transaction
-from django.db.models import F, OuterRef, Subquery, Sum
-from django.db.models.fields.json import KeyTextTransform
+from django.db.models import F, OuterRef, Subquery
 from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 from polymorphic.models import PolymorphicModel
 
-from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP, FileData, PartitionAction
+from quant_tick.constants import FileData, PartitionAction
+from quant_tick.controllers.candle_invalidation import CandleInvalidator
 from quant_tick.controllers.candles import CandleAggregator
 from quant_tick.lib import (
     aggregate_candle,
@@ -36,69 +36,6 @@ logger = logging.getLogger(__name__)
 def camel_to_snake(value: str) -> str:
     """Convert camelCase to snake_case."""
     return re.sub(r"(?<!^)(?=[A-Z])", "_", value).lower()
-
-
-def adaptive_warmup_bounds(reference, config):
-    """The configured days preceding the reference's UTC day, end exclusive."""
-    end = get_min_time(reference, "1d")
-    return end - timedelta(days=config["moving_average_number_of_days"]), end
-
-
-class _AdaptiveRepairHistory:
-    """Reuse trade-history reads across the adaptive series affected by one write."""
-
-    def __init__(self, symbol):
-        self.symbol = symbol
-        self._prefixes = {}
-        self._activity = {}
-
-    @cached_property
-    def first_trade(self):
-        return (
-            TradeData.objects.filter(symbol=self.symbol)
-            .order_by("timestamp")
-            .values_list("timestamp", flat=True)
-            .first()
-        )
-
-    def connected_start(self, lower, upper):
-        key = lower, upper
-        if key not in self._prefixes:
-            self._prefixes[key] = TradeData.objects.connected_start(
-                self.symbol, lower, upper, max_gap=MAX_CALLBACK_CANDLE_GAP
-            )
-        return self._prefixes[key]
-
-    def enables_skipped_day(self, start, first_checkpoint, days, sample_type):
-        first_trade = self.first_trade
-        if first_trade is None or first_trade <= start:
-            return False
-        # Earlier history can make the leading gap on the first trade's day tolerable.
-        lower = get_min_time(first_trade, "1d")
-        upper = lower + timedelta(days=days)
-        if (
-            first_trade == lower
-            or first_trade - lower > MAX_CALLBACK_CANDLE_GAP
-            or upper >= first_checkpoint
-            or self.connected_start(lower, upper) - lower > MAX_CALLBACK_CANDLE_GAP
-        ):
-            return False
-        key = lower, upper, sample_type
-        if key not in self._activity:
-            totals = TradeData.objects.filter(
-                symbol=self.symbol, timestamp__gte=lower, timestamp__lt=upper
-            ).aggregate(
-                total=Sum(
-                    Cast(
-                        KeyTextTransform.from_lookup(
-                            f"json_data__candle__{sample_type}"
-                        ),
-                        BigDecimalField("total"),
-                    )
-                )
-            )
-            self._activity[key] = totals["total"] or Decimal(0)
-        return self._activity[key] > 0
 
 
 class Candle(AbstractCodeName, PolymorphicModel):
@@ -269,7 +206,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         return timestamp_from, timestamp_to
 
     @staticmethod
-    def _checkpoint_history_from(saved, first_timestamp, config):
+    def checkpoint_history_from(saved, first_timestamp, config):
         if saved is not None:
             return parse_datetime(saved)
         if config.get("moving_average_number_of_days"):
@@ -279,18 +216,24 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
         return first_timestamp
 
-    def get_history_from(self, timestamp_from, retry):
-        """Keep the original requested start, extending it on an earlier retry."""
+    def get_first_checkpoint(self):
+        """Return the first processed timestamp and original request start."""
         first = (
             CandleCache.objects.filter(candle=self)
             .order_by("timestamp")
-            .values("timestamp", "json_data__history_from")
+            .values_list("timestamp", "json_data__history_from")
             .first()
         )
+        if first is None:
+            return None
+        timestamp, saved = first
+        return timestamp, self.checkpoint_history_from(saved, timestamp, self.json_data)
+
+    def get_history_from(self, timestamp_from, retry):
+        """Keep the original requested start, extending it on an earlier retry."""
+        first = self.get_first_checkpoint()
         if first is not None:
-            saved = self._checkpoint_history_from(
-                first["json_data__history_from"], first["timestamp"], self.json_data
-            )
+            _, saved = first
             timestamp_from = min(timestamp_from, saved) if retry else saved
         return self.clamp_history_from(timestamp_from)
 
@@ -339,19 +282,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
     @classmethod
     def invalidate_from(cls, symbol, timestamp, timestamp_to):
         """Roll back series affected by a historical trade write under the symbol lock."""
-        candidates = cls._series_processed_after(symbol, timestamp)
-        history = _AdaptiveRepairHistory(symbol)
-        affected_ids = [
-            series.pk
-            for series in candidates
-            if cls._needs_trade_rollback(series, timestamp_to, history)
-        ]
-        for candle in cls.objects.filter(pk__in=affected_ids).select_related("symbol"):
-            candle.rollback_cache(timestamp, timestamp_to)
+        CandleInvalidator(cls, symbol).run(timestamp, timestamp_to)
 
     @classmethod
-    def _series_processed_after(cls, symbol, changed_from):
-        """An append at or beyond the latest checkpoint cannot invalidate earlier output."""
+    def get_repair_candidates(cls, symbol, changed_from):
+        """Read only the history bounds of series processed past the change."""
         latest = (
             CandleCache.objects.filter(candle_id=OuterRef("pk"))
             .order_by("-timestamp")
@@ -379,55 +314,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
             )
         )
 
-    @classmethod
-    def _needs_trade_rollback(cls, series, changed_until, history):
-        config = series.json_data
-        days = config.get("moving_average_number_of_days", 0)
-        history_from = cls._checkpoint_history_from(
-            series.history_from, series.first_timestamp, config
-        )
-        start = max(
-            parse_datetime(value)
-            for value in (series.date_from, history.symbol.date_from, history_from)
-            if value is not None
-        )
-        if days:
-            start, _ = adaptive_warmup_bounds(start, config)
-
-        # The correction reaches processed trades or their adaptive warmup.
-        if changed_until > start:
-            return True
-        return bool(days) and history.enables_skipped_day(
-            start, series.first_timestamp, days, config["sample_type"]
-        )
-
-    def rollback_cache(self, timestamp, timestamp_to):
-        """Retain reusable state and discard output dependent on changed inputs."""
-        Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
-        first = CandleCache.objects.filter(candle=self).order_by("timestamp").first()
-        if first is None:
-            return
-        history_from = self.get_history_from(first.timestamp, False)
-        # The first checkpoint records a usable start inside this series;
-        # unrelated trades before the requested range cannot move it backward.
-        start = max(history_from, min(timestamp, first.timestamp))
-        timestamp = max(timestamp, start)
-        previous = self.get_retry_cache(timestamp, timestamp)
-        if previous:
-            restart = previous.timestamp + timedelta(minutes=previous.frequency)
-            data = previous.json_data
-        else:
-            restart = start
-            # Retain the initial state and original phase when no earlier
-            # checkpoint survives, including a compacted first day.
-            data = self.get_initial_cache(start)
-        restart, data = self.get_repair_state(timestamp, restart, data)
-        data["history_from"] = history_from
-        self.delete_dependent_data(restart, timestamp_to, data)
-        # The remaining state ends here even when a later explicit retry starts
-        # beyond it. A normal append across a gap has no such restart cache.
-        self.write_restart(restart, data)
-
     def delete_dependent_data(self, restart, timestamp_to, data):
         """Stateful candles depend on every subsequent source partition."""
         delete_from = self.get_retry_timestamp_delete_from(restart, data)
@@ -442,9 +328,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
             .first()
         )
 
-    def lock_for_write(self, revision):
-        """Check inputs under the symbol lock and share compaction's candle lock."""
+    def lock_for_update(self):
+        """Lock the base row shared by collection, invalidation and compaction."""
         Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
+
+    def lock_for_write(self, revision):
+        self.lock_for_update()
         if self.cache_revision() != revision:
             raise RuntimeError(
                 "Candle state changed during aggregation; retry collection"
