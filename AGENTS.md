@@ -30,6 +30,8 @@ live in `demo/`.
 - Preserve venue prices, quantities, funding rates and timestamps in their
   documented units, including zero, negative or contradictory values. Additional
   data-quality filters require an explicit request.
+- Verify [trade timestamp precision](NOTES.md) against raw venue responses
+  when investigating timestamp mismatches during compaction.
 - Preserve source order and distinct trades with equal timestamps. Sort or
   deduplicate only for known venue ordering or duplication issues.
 - Report inconsistent OHLC to Sentry once per affected native fetch if the high
