@@ -131,21 +131,24 @@ class TimeBasedCandle(Candle):
         start, end, data = super().initialize(
             timestamp_from, timestamp_to, retry, max_gap=max_gap, run=run
         )
-        if run is not None:
-            run.resume_until = self.get_resume_boundary(start, max_gap)
         anchor = run.window_anchor if run else None
+        if run is not None:
+            run.resume_until = (
+                self.get_resume_boundary(start, max_gap, anchor)
+                if run.restart is not None
+                else None
+            )
         if retry:
             if not data.get("next"):
                 data["next_timestamp"] = self.get_window_start(start, anchor)
             self.check_retry_range(timestamp_from, timestamp_to, start, end, anchor)
         return start, end, data
 
-    def get_resume_boundary(self, start, max_gap):
-        caches = CandleCache.objects.filter(candle=self)
-        if not caches.filter(timestamp=start, frequency=0).exists():
-            return None
+    def get_resume_boundary(self, start, max_gap, anchor=None):
         following = (
-            caches.filter(timestamp__gt=start, frequency__gt=0)
+            CandleCache.objects.filter(
+                candle=self, timestamp__gt=start, frequency__gt=0
+            )
             .order_by("timestamp")
             .values_list("timestamp", flat=True)
             .first()
@@ -155,7 +158,11 @@ class TimeBasedCandle(Candle):
         connected = TradeData.objects.connected_start(
             self.symbol, start, following, max_gap=max_gap
         )
-        return following if connected <= start + max_gap else None
+        if connected > start + max_gap:
+            return None
+        # The first trade after a gap may be inside a saved window.
+        boundary = self.get_window_start(following, anchor)
+        return boundary if boundary > start else None
 
     def check_retry_range(self, timestamp_from, timestamp_to, start, end, anchor):
         step = pd.Timedelta(self.json_data["window"])
@@ -207,24 +214,6 @@ class TimeBasedCandle(Candle):
             ):
                 return cache_end
         return timestamp_from
-
-    @transaction.atomic
-    def write_cache(
-        self,
-        timestamp_from,
-        timestamp_to,
-        data=None,
-        data_frame=None,
-        *,
-        resume_until=None,
-    ):
-        super().write_cache(timestamp_from, timestamp_to, data, data_frame)
-        if resume_until is not None and timestamp_from < timestamp_to < resume_until:
-            # A later retained checkpoint must not hide the unfinished rebuild.
-            CandleCache.objects.filter(
-                candle=self, timestamp=timestamp_to, frequency=0
-            ).delete()
-            super().write_cache(timestamp_to, timestamp_to, data)
 
     def get_repair_state(self, timestamp, restart, data):
         """Reuse partial totals only within the first changed window."""

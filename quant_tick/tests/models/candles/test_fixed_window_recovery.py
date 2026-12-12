@@ -503,6 +503,68 @@ class FixedWindowRecoveryTest(CandleCheckpointTestCase):
             saved,
         )
 
+    def test_interrupted_repair_preserves_the_next_completed_window(self):
+        symbol, candle = self.model(TimeBasedCandle, window="2min")
+        for i in range(6):
+            at = DAY + i * MINUTE
+            write(symbol, at, MINUTE, ticks([100 + i], start=at))
+        end = DAY + 6 * MINUTE
+        collect_derived(candle, DAY, end)
+        later = DAY + 4 * MINUTE
+        saved = CandleData.objects.get(candle=candle, timestamp=later)
+        retained = CandleCache.objects.filter(candle=candle, timestamp__gte=later)
+        checkpoints = list(retained.values())
+
+        changed = DAY + 2 * MINUTE
+        write(symbol, changed, MINUTE, ticks([777], start=changed))
+        collect_derived(candle, DAY, changed + MINUTE)
+        # The next run ends halfway through a window that is already complete.
+        collect_derived(candle, DAY, later + MINUTE)
+        self.assertEqual(CandleData.objects.get(candle=candle, timestamp=later), saved)
+        self.assertEqual(list(retained.values()), checkpoints)
+
+        for i in (6, 7):
+            at = DAY + i * MINUTE
+            write(symbol, at, MINUTE, ticks([100 + i], start=at))
+        self.callback(symbol, end + 2 * MINUTE)
+        self.assertEqual([row[2] for row in self.state(candle)], [100, 777, 104, 106])
+        self.assertEqual(CandleData.objects.get(candle=candle, timestamp=later), saved)
+        fresh = TimeBasedCandle.objects.create(
+            symbol=symbol, json_data=candle.json_data
+        )
+        collect_derived(fresh, DAY, end + 2 * MINUTE)
+        self.assertEqual(self.state(candle), self.state(fresh))
+
+    def test_repair_closes_across_a_gap_before_retained_windows_and_appends(self):
+        symbol, candle = self.model(TimeBasedCandle, window="2min")
+
+        def save(minute, price):
+            at = DAY + minute * MINUTE
+            write(symbol, at, MINUTE, ticks([price], start=at))
+
+        # The 00:02 window opens during a gap. Its first trade arrives at 00:03.
+        for minute in (0, 3, 4, 5, 7, 8, 9):
+            save(minute, 100 + minute)
+        self.callback(symbol, DAY + 10 * MINUTE)
+        retained = CandleData.objects.filter(
+            candle=candle, timestamp__in=[DAY + 2 * MINUTE, DAY + 8 * MINUTE]
+        )
+        saved = list(retained.values())
+        for minute in (0, 4, 7):
+            save(minute, 200 + minute)
+        for minute in (10, 11):
+            save(minute, 100 + minute)
+
+        self.callback(symbol, DAY + 12 * MINUTE)
+        self.assertEqual(
+            [(row[1], row[2]) for row in self.state(candle)],
+            [(1, 200), (1, 103), (2, 204), (1, 207), (2, 108), (2, 110)],
+        )
+        self.assertEqual(list(retained.values()), saved)
+        self.assertFalse(
+            CandleCache.objects.filter(candle=candle, frequency=0).exists()
+        )
+
     def test_partial_fixed_rebuild_resumes_before_retained_later_checkpoints(self):
         for partial_retry in (None, False, True):
             for retain_later in (False, True):

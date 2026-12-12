@@ -426,7 +426,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         self.delete_dependent_data(restart, timestamp_to, data)
         # The remaining state ends here even when a later explicit retry starts
         # beyond it. A normal append across a gap has no such restart cache.
-        self.write_cache(restart, restart, data)
+        self.write_restart(restart, data)
 
     def delete_dependent_data(self, restart, timestamp_to, data):
         """Stateful candles depend on every subsequent source partition."""
@@ -705,14 +705,21 @@ class Candle(AbstractCodeName, PolymorphicModel):
             volume_brackets=self.json_data.get("volume_brackets"),
         )
 
+    def write_restart(self, timestamp, data):
+        """Mark a resumption point without claiming any processed minutes."""
+        CandleCache.objects.filter(
+            candle=self, timestamp=timestamp, frequency=0
+        ).delete()
+        return CandleCache.objects.create(
+            candle=self, timestamp=timestamp, frequency=0, json_data=data
+        )
+
     def write_cache(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
         data: dict | None = None,
         data_frame: DataFrame | None = None,
-        *,
-        resume_until=None,
     ) -> None:
         """Replace cache rows in the requested window."""
         with transaction.atomic():

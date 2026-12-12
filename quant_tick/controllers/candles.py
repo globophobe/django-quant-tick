@@ -84,15 +84,44 @@ class CandleAggregator:
             candle.get_source_timestamp_from(timestamp_from, {}),
             candle.get_source_timestamp_from(start, checkpoint),
         )
-        partitions = self._partitions(start, end, checkpoint, retry)
         if retry:
+            partitions = self._partitions(start, end, checkpoint, retry=True)
             delete_replaced = candle.prepare_retry_deletion(
                 start, end, checkpoint, anchor=self.window_anchor
             )
             self._retry(partitions, delete_replaced, timestamp_to)
         else:
-            for partition in partitions:
+            self._resume(start, end, checkpoint)
+
+    def _resume(self, start, end, checkpoint):
+        """Stop at retained fixed windows, then resume from the next saved state."""
+        while start < end:
+            stop = min(end, self.resume_until) if self.resume_until else end
+            cursor = start
+            for partition in self._partitions(start, stop, checkpoint, retry=False):
                 self._append(partition)
+                cursor = partition.end
+                checkpoint = partition.checkpoint
+            if stop == end or stop - cursor > self.max_gap:
+                return
+            if cursor < stop:
+                self._finish_gap(cursor, stop, checkpoint)
+
+            start, end, checkpoint = self.candle.initialize(
+                stop, end, max_gap=self.max_gap, run=self
+            )
+            self.source_from = self.candle.get_source_timestamp_from(start, checkpoint)
+
+    def _finish_gap(self, start, end, checkpoint):
+        """A retained window can close an earlier candle across a tolerated gap."""
+        rows, _ = self.candle.aggregate(start, end, pd.DataFrame(), checkpoint)
+        with TradeData.storage_transaction(self.candle.symbol, self.assert_lease_owned):
+            self._check_inputs(end)
+            if rows:
+                self.candle.write_data(start, end, rows)
+            self.restart.delete()
+            self.revision = self.candle.cache_revision()
+        self.restart = None
 
     def _partitions(self, start, end, checkpoint, retry):
         """Consume each checkpoint before advancing the mutable running totals."""
@@ -150,12 +179,8 @@ class CandleAggregator:
     def _append(self, partition):
         with TradeData.storage_transaction(self.candle.symbol, self.assert_lease_owned):
             self._check_inputs(partition.end)
-            # A skipped warmup can leave the restart before the first written slice.
-            if self.restart is not None and self.restart.timestamp < partition.start:
-                self.restart.delete()
             self._write(partition)
             self.revision = self.candle.cache_revision()
-        self.restart = None
         self.source_from = partition.end
         self.source_ids.clear()
         self.missing_history_through = None
@@ -172,13 +197,21 @@ class CandleAggregator:
             ):
                 self._check_inputs(requested_end)
                 delete_replaced()
+                self.restart = None
                 for _ in range(count):
                     self._write(pickle.load(staged))
 
     def _write(self, partition):
         start, end, checkpoint, rows = partition
-        self.candle.write_cache(start, end, checkpoint, resume_until=self.resume_until)
+        # A gap or skipped warmup can leave the restart outside the written slice.
+        if self.restart is not None and self.restart.timestamp < start:
+            self.restart.delete()
+        self.candle.write_cache(start, end, checkpoint)
         self.candle.write_data(start, end, rows)
+        self.restart = None
+        if self.resume_until is not None and end < self.resume_until:
+            # Advance the restart until later checkpoints are safe to resume.
+            self.restart = self.candle.write_restart(end, checkpoint)
 
     def _check_inputs(self, end):
         self.candle.lock_for_write(self.revision)
