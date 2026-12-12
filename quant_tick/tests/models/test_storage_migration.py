@@ -50,6 +50,14 @@ class StorageMigrationTest(TransactionTestCase):
                     },
                 },
             )
+            totals = {
+                "volume": 60,
+                "buy_volume": 60,
+                "notional": 3,
+                "buy_notional": 3,
+                "ticks": 3,
+                "buy_ticks": 3,
+            }
             for opening, closing in ((10, 30), (40, 50)):
                 models["CandleData"].objects.create(
                     candle=candle,
@@ -58,13 +66,8 @@ class StorageMigrationTest(TransactionTestCase):
                     close=closing,
                     high=closing,
                     low=opening,
-                    volume=60,
-                    buy_volume=60,
-                    notional=3,
-                    buy_notional=3,
-                    ticks=3,
-                    buy_ticks=3,
                     realized_variance=Decimal("0.04"),
+                    **totals,
                 )
             trade = models["TradeData"].objects.create(
                 symbol=symbol,
@@ -90,8 +93,6 @@ class StorageMigrationTest(TransactionTestCase):
                 name: list(model.objects.order_by("pk").values())
                 for name, model in models.items()
             }
-            for row in before["CandleData"]:
-                row.pop("realized_variance")
             executor = MigrationExecutor(connection)
             executor.migrate(new)
             apps = executor.loader.project_state(new).apps
@@ -105,6 +106,13 @@ class StorageMigrationTest(TransactionTestCase):
                         ),
                         rows,
                     )
+
+            new_row = apps.get_model("quant_tick", "CandleData").objects.create(
+                candle_id=candle.pk, timestamp=start, **totals
+            )
+            legacy_row = models["CandleData"].objects.get(pk=new_row.pk)
+            self.assertIsNone(legacy_row.realized_variance)
+
             upgraded_trade = apps.get_model("quant_tick", "TradeData")
             row = upgraded_trade.objects.get(pk=trade.pk)
             for field in ("raw_data", "aggregated_data", "filtered_data"):

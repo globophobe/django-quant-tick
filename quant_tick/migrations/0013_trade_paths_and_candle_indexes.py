@@ -57,8 +57,15 @@ class Migration(migrations.Migration):
                 name="exchange_candle_native_close",
             ),
         ),
-        migrations.RemoveField(
+        migrations.AlterField(
             model_name="candledata",
             name="realized_variance",
+            field=models.DecimalField(
+                decimal_places=38,
+                editable=False,
+                max_digits=76,
+                null=True,
+                verbose_name="realized variance",
+            ),
         ),
     ]
