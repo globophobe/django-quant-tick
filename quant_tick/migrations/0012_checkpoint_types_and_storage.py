@@ -5,10 +5,23 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("quant_tick", "0012_phoenix_risk_parameters"),
+        ("quant_tick", "0011_checkpoint_files"),
     ]
 
     operations = [
+        migrations.AlterField(
+            model_name="checkpoint",
+            name="checkpoint_type",
+            field=models.CharField(
+                choices=[
+                    ("phoenix_positions", "Phoenix positions"),
+                    ("phoenix_snapshot", "Phoenix snapshot"),
+                    ("liquidation_exposure", "Liquidation exposure"),
+                    ("phoenix_risk_parameters", "Phoenix risk parameters"),
+                ],
+                max_length=255,
+            ),
+        ),
         migrations.AlterField(
             model_name="tradedata",
             name="aggregated_data",
