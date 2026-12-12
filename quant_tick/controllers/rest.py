@@ -18,7 +18,6 @@ from quant_tick.lib import (
     has_zero_trade_candle,
     iter_window,
 )
-from quant_tick.models.symbols import Symbol
 from quant_tick.models.trades import TradeData
 from quant_tick.models.websocket import WebSocketData
 
@@ -194,6 +193,49 @@ class TradeFrames:
                 self.append(partitions[minute])
 
 
+class TradePaginator:
+    """Walk REST history backwards, carrying older trades into adjacent windows."""
+
+    def __init__(self, controller: "ExchangeREST") -> None:
+        self.controller = controller
+        self.reset()
+
+    def reset(self) -> None:
+        self._buffer: list[dict] = []
+        self._pagination_id = None
+        self._last_page = False
+        self._next_end = None
+
+    @property
+    def exhausted(self) -> bool:
+        return self._last_page and not self._buffer
+
+    def fetch(self, start: datetime, end: datetime) -> DataFrame:
+        if self._next_end is not None and end != self._next_end:
+            self.reset()
+        if self._pagination_id is None:
+            self._pagination_id = self.controller.get_pagination_id(end)
+
+        self._fetch_until(start)
+        trades, self._buffer = self.controller.split_trades(start, end, self._buffer)
+        self._next_end = start
+
+        frame = self.controller.get_data_frame(trades)
+        if len(frame):
+            self.controller.assert_data_frame(start, end, frame, trades)
+        return frame
+
+    def _fetch_until(self, start: datetime) -> None:
+        while not self._last_page:
+            oldest = self.controller.get_oldest_timestamp(self._buffer)
+            if oldest is not None and oldest <= start:
+                break
+            data, self._last_page, self._pagination_id = self.controller.iter_api(
+                start, self._pagination_id
+            )
+            self._buffer.extend(self.controller.parse_data(data))
+
+
 class ExchangeREST(BaseController):
     """Base controller for REST trade ingestion.
 
@@ -207,10 +249,12 @@ class ExchangeREST(BaseController):
 
     partition_scoped = False
 
-    def get_pagination_id(self, timestamp_to: datetime) -> None:
+    def get_pagination_id(self, timestamp_to: datetime):
         raise NotImplementedError
 
-    def iter_api(self, symbol: Symbol, pagination_id: str, log_format: str) -> None:
+    def iter_api(
+        self, timestamp_from: datetime, pagination_id
+    ) -> tuple[list, bool, object]:
         raise NotImplementedError
 
     def get_max_timestamp_to(self) -> datetime:
@@ -231,110 +275,52 @@ class ExchangeREST(BaseController):
         ):
             yield start, end, self.get_candles(start, end)
 
-    def main(self, *, websocket_rows=None) -> DataFrame:
-        """Fetch, normalize, validate, and persist TradeData slices.
-
-        Ordinary partition backfills can stop at a venue-confirmed history end;
-        retries keep scanning the requested repair range.
-        """
+    def main(self, *, websocket_rows=None) -> None:
+        """Collect newest first. Only ordinary backfills probe for older history."""
         if self.retry is not True and websocket_rows is None:
             websocket_rows = self.get_websocket_rows(
                 self.timestamp_from, self.timestamp_to
             )
-        websocket_timestamp_from = self.get_websocket_timestamp_from()
-        buffered_trades = []
-        pagination_id = None
-        is_last_iteration = False
-        previous_timestamp_from = None
-        for timestamp_from, timestamp_to, candles in self.iter_candle_windows():
-            websocket_partitions = (
-                {}
-                if self.retry is True
-                else self.validate_websocket_partitions(
-                    timestamp_from,
-                    timestamp_to,
-                    candles,
-                    websocket_rows=websocket_rows,
-                )
-            )
-            websocket_window_from = max(timestamp_from, websocket_timestamp_from)
-            has_zero_websocket_range = (
-                self.retry is not True
-                and websocket_window_from < timestamp_to
-                and self.has_zero_trade_candles(
-                    candles,
-                    websocket_window_from,
-                    timestamp_to,
-                )
-            )
-            if websocket_partitions or has_zero_websocket_range:
-                self.on_websocket_partitions(
-                    timestamp_from,
-                    timestamp_to,
-                    candles,
-                    websocket_partitions,
-                    websocket_timestamp_from=websocket_timestamp_from,
-                )
-                buffered_trades = []
-                pagination_id = None
-                is_last_iteration = False
-                previous_timestamp_from = None
+        lookback_start = self.get_websocket_timestamp_from()
+        paginator = TradePaginator(self)
+        for start, end, candles in self.iter_candle_windows():
+            if self._collect_websocket_window(
+                start, end, candles, websocket_rows, lookback_start
+            ):
+                paginator.reset()
                 continue
+
             if self.partition_scoped:
-                data_frame = self.on_rest_data_frame(
-                    timestamp_from,
-                    timestamp_to,
-                    candles,
-                )
-                if (
-                    not self.retry
-                    and data_frame.empty
-                    and self.is_history_exhausted(timestamp_from)
-                ):
+                frame = self.on_rest_data_frame(start, end, candles)
+                if not self.retry and frame.empty and self.is_history_exhausted(start):
                     break
                 continue
-            if previous_timestamp_from == timestamp_to:
-                buffered_trades = [
-                    trade
-                    for trade in buffered_trades
-                    if trade["timestamp"] < timestamp_to
-                ]
-                if pagination_id is None:
-                    pagination_id = self.get_pagination_id(timestamp_to)
-            else:
-                buffered_trades = []
-                pagination_id = self.get_pagination_id(timestamp_to)
-                is_last_iteration = False
-            oldest_timestamp = self.get_oldest_timestamp(buffered_trades)
-            while not is_last_iteration and (
-                oldest_timestamp is None or oldest_timestamp > timestamp_from
-            ):
-                trade_data, is_last_iteration, pagination_id = self.iter_api(
-                    timestamp_from,
-                    pagination_id,
-                )
-                buffered_trades += self.parse_data(trade_data)
-                oldest_timestamp = self.get_oldest_timestamp(buffered_trades)
-            valid_trades, buffered_trades = self.split_trades(
-                timestamp_from,
-                timestamp_to,
-                buffered_trades,
-            )
-            data_frame = self.get_data_frame(valid_trades)
-            if len(data_frame):
-                self.assert_data_frame(
-                    timestamp_from,
-                    timestamp_to,
-                    data_frame,
-                    valid_trades,
-                )
-            self.on_data_frame(
-                self.symbol, timestamp_from, timestamp_to, data_frame, candles
-            )
-            previous_timestamp_from = timestamp_from
-            # Complete
-            if is_last_iteration and not buffered_trades:
+
+            frame = paginator.fetch(start, end)
+            self.on_data_frame(self.symbol, start, end, frame, candles)
+            if paginator.exhausted:
                 break
+
+    def _collect_websocket_window(
+        self, start, end, candles, websocket_rows, lookback_start
+    ) -> bool:
+        if self.retry is True:
+            return False
+
+        partitions = self.validate_websocket_partitions(
+            start, end, candles, websocket_rows=websocket_rows
+        )
+        recent_start = max(start, lookback_start)
+        quiet = recent_start < end and self.has_zero_trade_candles(
+            candles, recent_start, end
+        )
+        if not partitions and not quiet:
+            return False
+
+        self.on_websocket_partitions(
+            start, end, candles, partitions, websocket_timestamp_from=lookback_start
+        )
+        return True
 
     def get_websocket_rows(self, timestamp_from, timestamp_to):
         validated = TradeData.objects.overlapping(
@@ -612,33 +598,7 @@ class ExchangeREST(BaseController):
         timestamp_from: datetime,
         timestamp_to: datetime,
     ) -> DataFrame:
-        buffered_trades = []
-        pagination_id = self.get_pagination_id(timestamp_to)
-        is_last_iteration = False
-        oldest_timestamp = self.get_oldest_timestamp(buffered_trades)
-        while not is_last_iteration and (
-            oldest_timestamp is None or oldest_timestamp > timestamp_from
-        ):
-            trade_data, is_last_iteration, pagination_id = self.iter_api(
-                timestamp_from,
-                pagination_id,
-            )
-            buffered_trades += self.parse_data(trade_data)
-            oldest_timestamp = self.get_oldest_timestamp(buffered_trades)
-        valid_trades, _ = self.split_trades(
-            timestamp_from,
-            timestamp_to,
-            buffered_trades,
-        )
-        data_frame = self.get_data_frame(valid_trades)
-        if len(data_frame):
-            self.assert_data_frame(
-                timestamp_from,
-                timestamp_to,
-                data_frame,
-                valid_trades,
-            )
-        return data_frame
+        return TradePaginator(self).fetch(timestamp_from, timestamp_to)
 
     def get_enabled_trade_frames(
         self,

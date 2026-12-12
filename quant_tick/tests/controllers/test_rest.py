@@ -210,31 +210,23 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
             ],
         )
 
-    def test_main_reuses_next_partition_buffer(self):
-        ts0 = self.timestamp_from
+    def test_main_stops_after_consuming_the_final_page_across_windows(self):
+        start = self.timestamp_from
+        minute = self.one_minute
+        end = start + 10 * minute
         partitions = [
-            (ts0 + (self.one_minute * 5), ts0 + (self.one_minute * 10)),
-            (ts0, ts0 + (self.one_minute * 5)),
+            (start + 5 * minute, end),
+            (start + 2 * minute, start + 5 * minute),
+            (start, start + 2 * minute),
         ]
-        api_results = [
-            (
-                [
-                    self.get_trade(4, 9),
-                    self.get_trade(3, 8),
-                    self.get_trade(2, 4),
-                    self.get_trade(1, 3),
-                ],
-                True,
-                None,
-            )
-        ]
+        page = [self.get_trade(i, i) for i in (9, 8, 4, 3)]
         controller = DummyExchangeREST(
             self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 10),
+            timestamp_from=start,
+            timestamp_to=end,
             retry=False,
             verbose=False,
-            api_results=api_results,
+            api_results=[(page, True, None)],
         )
 
         with patch(
@@ -244,16 +236,13 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
             controller.main()
 
         self.assertEqual(controller.api_calls, 1)
-        self.assertEqual(len(controller.frames), 2)
-        first = controller.frames[0][2]
-        second = controller.frames[1][2]
+        self.assertEqual(controller.candle_calls, partitions[:2])
         self.assertEqual(
-            list(first.timestamp),
-            [ts0 + (self.one_minute * 8), ts0 + (self.one_minute * 9)],
-        )
-        self.assertEqual(
-            list(second.timestamp),
-            [ts0 + (self.one_minute * 3), ts0 + (self.one_minute * 4)],
+            [frame.timestamp.tolist() for _, _, frame, _, _ in controller.frames],
+            [
+                [start + 8 * minute, start + 9 * minute],
+                [start + 3 * minute, start + 4 * minute],
+            ],
         )
 
     def test_main_fetches_candles_for_iterator_window(self):
@@ -1089,30 +1078,26 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                     )
                     self.assertIs(validation, expected_ok)
 
-    def test_main_resets_pagination_across_partition_gaps(self):
-        ts0 = self.timestamp_from
+    def test_main_reuses_cursor_and_buffer_only_for_adjacent_windows(self):
+        start = self.timestamp_from
+        minute = self.one_minute
+        end = start + 10 * minute
         partitions = [
-            (ts0 + (self.one_minute * 9), ts0 + (self.one_minute * 10)),
-            (ts0, ts0 + self.one_minute),
-        ]
-        api_results = [
-            (
-                [
-                    self.get_trade(9, 9),
-                    self.get_trade(8, 8),
-                ],
-                False,
-                "stale-cursor",
-            ),
-            ([self.get_trade(0, 0)], True, None),
+            (start + 9 * minute, end),
+            (start + 7 * minute, start + 9 * minute),
+            (start, start + minute),
         ]
         controller = DummyExchangeREST(
             self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 10),
+            timestamp_from=start,
+            timestamp_to=end,
             retry=False,
             verbose=False,
-            api_results=api_results,
+            api_results=[
+                ([self.get_trade(9, 9), self.get_trade(8, 8)], False, "next"),
+                ([self.get_trade(7, 7), self.get_trade(99, 0)], False, "stale"),
+                ([self.get_trade(0, 0)], True, None),
+            ],
         )
 
         with patch(
@@ -1123,10 +1108,9 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
 
         self.assertEqual(
             controller.pagination_ids,
-            [
-                (ts0 + (self.one_minute * 10)).isoformat(),
-                (ts0 + self.one_minute).isoformat(),
-            ],
+            [end.isoformat(), "next", (start + minute).isoformat()],
         )
-        self.assertEqual(controller.api_calls, 2)
-        self.assertEqual(len(controller.frames), 2)
+        self.assertEqual(
+            [frame.uid.tolist() for _, _, frame, _, _ in controller.frames],
+            [["9"], ["7", "8"], ["0"]],
+        )
