@@ -273,7 +273,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         *,
         max_gap: timedelta = timedelta(0),
     ) -> None:
-        """Aggregate stored trades from the last usable checkpoint."""
+        """Resume from the last usable checkpoint using whole-minute bounds."""
         CandleAggregator(self).run(
             timestamp_from,
             timestamp_to,
@@ -609,13 +609,17 @@ class Candle(AbstractCodeName, PolymorphicModel):
         data: dict | None = None,
         data_frame: DataFrame | None = None,
     ) -> None:
-        """Replace cache rows in the requested window."""
+        """Record whole minutes of progress. Zero is reserved for restart markers."""
+        span_minutes, remainder = divmod(
+            timestamp_to - timestamp_from, timedelta(minutes=1)
+        )
+        if span_minutes < 1 or remainder:
+            raise ValueError("Candle checkpoints must span one or more whole minutes.")
         with transaction.atomic():
             queryset = CandleCache.objects.filter(
                 candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
             )
             queryset.delete()
-            span_minutes = int((timestamp_to - timestamp_from).total_seconds() / 60)
             CandleCache.objects.create(
                 candle=self,
                 timestamp=timestamp_from,

@@ -52,6 +52,8 @@ class CandleAggregator:
         parse_volume_brackets(candle.json_data.get("volume_brackets"))
         timestamp_from = parse_datetime(timestamp_from)
         timestamp_to = parse_datetime(timestamp_to)
+        if any(ts != ts.floor("min") for ts in (timestamp_from, timestamp_to)):
+            raise ValueError("Candle aggregation requires whole-minute boundaries.")
         self.assert_lease_owned = assert_lease_owned
         self.max_gap = max_gap
         with TradeData.storage_transaction(candle.symbol, assert_lease_owned):

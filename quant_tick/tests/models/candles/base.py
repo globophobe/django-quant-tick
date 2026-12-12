@@ -74,10 +74,10 @@ def collect_derived(candle, start, end, *, retry=False):
     call_command(
         "candles",
         code_name=[candle.code_name],
-        date_from=start.strftime("%Y-%m-%d"),
-        time_from=start.strftime("%H:%M"),
-        date_to=end.strftime("%Y-%m-%d"),
-        time_to=end.strftime("%H:%M"),
+        date_from=start.date().isoformat(),
+        time_from=start.timetz().isoformat(),
+        date_to=end.date().isoformat(),
+        time_to=end.timetz().isoformat(),
         retry=retry,
         stdout=StringIO(),
     )

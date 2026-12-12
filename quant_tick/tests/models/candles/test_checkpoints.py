@@ -30,6 +30,37 @@ from .base import (
 
 
 class CandleCheckpointInputsTest(CandleCheckpointTestCase):
+    def test_partial_minutes_cannot_create_candles_or_checkpoints(self):
+        symbol, candle = self.model(
+            ConstantCandle, sample_type="notional", target_value=1
+        )
+        for at in (DAY, DAY + MINUTE):
+            write(symbol, at, MINUTE, ticks([100], start=at, offsets=[45]))
+
+        with self.assertRaisesRegex(ValueError, "minute boundaries"):
+            collect_derived(candle, DAY + MINUTE / 2, DAY + 2 * MINUTE)
+        with self.assertRaisesRegex(ValueError, "minute boundaries"):
+            candle.candles(DAY, DAY + MINUTE + pd.Timedelta("1us"))
+        self.assertFalse(self.state(candle))
+        self.assertFalse(CandleCache.objects.filter(candle=candle).exists())
+
+        collect_derived(candle, DAY, DAY + 2 * MINUTE)
+        with self.assertRaisesRegex(ValueError, "minute boundaries"):
+            candle.candles(DAY, DAY + MINUTE / 2, retry=True)
+        collect_derived(candle, DAY, DAY + 2 * MINUTE)
+        self.assertEqual(len(self.state(candle)), 2)
+
+    def test_invalid_checkpoint_cannot_replace_a_restart(self):
+        _, candle = self.model(TimeBasedCandle, window="1min")
+        restart = candle.write_restart(DAY, {})
+        for span in (pd.Timedelta(0), MINUTE / 2, MINUTE * 1.5):
+            with (
+                self.subTest(span=span),
+                self.assertRaisesRegex(ValueError, "whole minutes"),
+            ):
+                candle.write_cache(DAY, DAY + span)
+        self.assertEqual(CandleCache.objects.get(candle=candle), restart)
+
     def test_non_utc_api_command_and_callback_preserve_collection_and_repair(self):
         for kind, config in (
             (ConstantCandle, {"sample_type": "notional", "target_value": 2}),
