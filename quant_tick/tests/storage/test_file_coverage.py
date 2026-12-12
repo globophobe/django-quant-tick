@@ -185,11 +185,11 @@ class FileCoverageTest(TradeStorageTransactionTestCase):
                     notional=Decimal(1),
                     tick_rule=1,
                 )
-                for second, price in ((0, 90), (0, 100), (1, 210))
+                for second, price in ((0, 90), (0, 100), (1, 210), (2, 50))
             ]
         )
         reference = pd.DataFrame(
-            [{"timestamp": start, "volume": 400, "notional": 3, "trades": 3}]
+            [{"timestamp": start, "volume": 450, "notional": 4, "trades": 4}]
         )
         (minute,) = TradeData.write(
             symbol, start, start + pd.Timedelta("1min"), reference, raw_trades=raw
@@ -206,6 +206,7 @@ class FileCoverageTest(TradeStorageTransactionTestCase):
             ]
         )
         originals = {field: minute.get_data_frame(field) for field in FileData}
+        self.assertTrue(pd.isna(originals[FileData.FILTERED].ticks.iloc[-1]))
         self.assertEqual(
             [
                 originals[field].price.iloc[0]

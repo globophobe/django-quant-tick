@@ -100,7 +100,8 @@ class TradeCompactor:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=FutureWarning)
             df = pd.concat(frames.values())
-        if "ticks" in df.columns:
+        # Filtered groups leave ticks empty when no trade met the threshold.
+        if "ticks" in df and "totalTicks" not in df:
             df["ticks"] = df.ticks.fillna(1)
         key = "totalNotional" if field == FileData.FILTERED else "notional"
         expected = sum(frame[key].sum() for frame in frames.values())
