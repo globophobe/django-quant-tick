@@ -20,6 +20,16 @@ def funding_integer(value: object, *, field: str = "Funding timestamp") -> int:
     return int(number)
 
 
+def funding_page_times(
+    page: list[dict], field: str, start_ms: int, end_ms: int
+) -> list[int]:
+    """Validate inclusive page bounds before normalization can hide stale rates."""
+    times = [funding_integer(row[field]) for row in page]
+    if any(not start_ms <= timestamp <= end_ms for timestamp in times):
+        raise ValueError("Funding timestamp outside the requested page")
+    return times
+
+
 class ExchangeFunding:
     interval: pd.Timedelta | None = None
     anchor_offset = pd.Timedelta(0)

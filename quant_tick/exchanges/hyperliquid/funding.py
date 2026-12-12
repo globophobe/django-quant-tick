@@ -4,10 +4,14 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
+from quant_tick.exchanges.funding import (
+    ExchangeFunding,
+    funding_integer,
+    funding_page_times,
+)
 
 from .api import normalize_coin, post_hyperliquid_info, to_millis
-from .constants import FUNDING_INTERVAL_MS, FUNDING_MAX_RESULTS
+from .constants import FUNDING_MAX_RESULTS
 
 
 class HyperliquidFunding(ExchangeFunding):
@@ -54,13 +58,9 @@ def hyperliquid_funding(
                 raise ValueError("Hyperliquid funding returned an unexpected market")
         if not data:
             break
+        times = funding_page_times(data, "time", cursor, end_ms - 1)
         rows.extend(data)
-        last_time = max(funding_integer(item["time"]) for item in data)
-        next_cursor = max(cursor + 1, last_time + 1)
-        if next_cursor <= cursor:
-            cursor = min(end_ms, cursor + FUNDING_INTERVAL_MS)
-        else:
-            cursor = next_cursor
+        cursor = max(times) + 1
         if len(data) < FUNDING_MAX_RESULTS:
             break
 

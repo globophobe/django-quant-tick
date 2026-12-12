@@ -179,6 +179,25 @@ class FundingRetryTest(CollectionRetryTestCase):
                         before.json_data,
                     )
 
+    def test_out_of_range_funding_pages_preserve_saved_rates(self):
+        boundary = START + 8 * HOUR
+        self.market.settlements = [ms(boundary)]
+        for exchange in PERPETUALS - {Exchange.PHOENIX}:
+            self.collect("funding", exchange, boundary, boundary + HOUR)
+            before = list(self.rates(exchange).values())
+            self.assertEqual(len(before), 1)
+            for page in (
+                [ms(boundary - 24 * HOUR)],
+                [ms(boundary), ms(boundary + 24 * HOUR)],
+            ):
+                with self.subTest(exchange=exchange, page=page):
+                    with (
+                        patch.object(self.market, "fund_times", return_value=page),
+                        self.assertRaisesRegex(ValueError, "outside"),
+                    ):
+                        self.collect("funding", exchange, boundary, boundary + HOUR)
+                    self.assertEqual(list(self.rates(exchange).values()), before)
+
     def test_funding_market_mismatch_preserves_saved_rate(self):
         boundary = START + 8 * HOUR
         for exchange in PERPETUALS - {Exchange.DERIBIT}:

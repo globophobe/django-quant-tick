@@ -233,7 +233,7 @@ class BybitFundingTest(SimpleTestCase):
             rows = _fetch_funding_rows(
                 "BTCUSDT",
                 timestamp_from,
-                timestamps[2],
+                timestamps[2] + timedelta(milliseconds=1),
                 category="linear",
             )
 

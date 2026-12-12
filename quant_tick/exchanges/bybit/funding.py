@@ -4,7 +4,11 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
+from quant_tick.exchanges.funding import (
+    ExchangeFunding,
+    funding_integer,
+    funding_page_times,
+)
 
 from .api import get_bybit_result, to_millis
 from .constants import (
@@ -75,7 +79,7 @@ def _fetch_funding_rows(
     category: str,
 ) -> list[dict]:
     start_ms = to_millis(timestamp_from)
-    cursor_end_ms = to_millis(timestamp_to)
+    cursor_end_ms = to_millis(timestamp_to) - 1
     rows = []
     while start_ms <= cursor_end_ms:
         result = get_bybit_funding_response(
@@ -97,14 +101,13 @@ def _fetch_funding_rows(
                 raise ValueError("Bybit funding returned an unexpected market")
         if not page:
             break
+        times = funding_page_times(
+            page, "fundingRateTimestamp", start_ms, cursor_end_ms
+        )
         rows.extend(page)
-        oldest_ms = min(funding_integer(item["fundingRateTimestamp"]) for item in page)
-        if len(page) < FUNDING_MAX_RESULTS or oldest_ms <= start_ms:
+        if len(page) < FUNDING_MAX_RESULTS:
             break
-        next_end_ms = oldest_ms - 1
-        if next_end_ms >= cursor_end_ms:
-            raise ValueError("Bybit funding pagination did not move backward")
-        cursor_end_ms = next_end_ms
+        cursor_end_ms = min(times) - 1
     return rows
 
 
