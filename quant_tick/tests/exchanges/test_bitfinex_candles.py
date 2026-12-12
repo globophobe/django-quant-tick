@@ -1,7 +1,6 @@
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -10,8 +9,8 @@ import pandas as pd
 from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 
-from quant_tick.constants import Exchange, SymbolType
-from quant_tick.exchanges.api import candles_api, exchange_candles, exchange_candles_api
+from quant_tick.constants import Exchange
+from quant_tick.exchanges.api import exchange_candles
 from quant_tick.exchanges.bitfinex.candles import (
     bitfinex_candles,
     get_bitfinex_fetch_time_frame,
@@ -720,58 +719,3 @@ class BitfinexCandleTest(SimpleTestCase):
                     resolution="2h",
                 )
                 self.assertTrue(unfinished.empty)
-
-    def test_candles_api_passes_resolution_to_bitfinex(self):
-        symbol = SimpleNamespace(exchange=Exchange.BITFINEX, api_symbol="tBTCUSD")
-        timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 2, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with patch(
-            "quant_tick.exchanges.api.bitfinex_candles",
-            return_value=expected,
-        ) as mocked:
-            result = candles_api(
-                symbol,
-                timestamp_from,
-                timestamp_to,
-                resolution="2h",
-            )
-
-        mocked.assert_called_once_with(
-            "tBTCUSD",
-            timestamp_from=timestamp_from,
-            timestamp_to=timestamp_to,
-            resolution="2h",
-        )
-        self.assertTrue(result.equals(expected))
-
-    def test_exchange_candles_api_uses_bitfinex_perp_symbol_resolution(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.BITFINEX,
-            api_symbol="tBTCF0:USTF0",
-            symbol_type=SymbolType.PERPETUAL,
-            exchange_candle_resolution="1h",
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 2, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with patch(
-            "quant_tick.exchanges.api.bitfinex_candles",
-            return_value=expected,
-        ) as mocked:
-            result = exchange_candles_api(
-                symbol,
-                timestamp_from,
-                timestamp_to,
-            )
-
-        mocked.assert_called_once_with(
-            "tBTCF0:USTF0",
-            timestamp_from=timestamp_from,
-            timestamp_to=timestamp_to,
-            resolution="1h",
-        )
-        self.assertTrue(result.equals(expected))

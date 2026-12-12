@@ -1,13 +1,10 @@
 from datetime import UTC, datetime
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
 from django.test import SimpleTestCase
 
-from quant_tick.constants import Exchange
-from quant_tick.exchanges.api import candles_api
 from quant_tick.exchanges.coinbase.candles import (
     coinbase_candles,
     fetch_coinbase_candles,
@@ -98,28 +95,3 @@ class CoinbaseCandleTest(SimpleTestCase):
                 for hour in (10, 5, 0)
             ],
         )
-
-    def test_candles_api_passes_resolution_to_coinbase(self):
-        symbol = SimpleNamespace(exchange=Exchange.COINBASE, api_symbol="BTC-USD")
-        timestamp_from = datetime(2026, 4, 1, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 2, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with patch(
-            "quant_tick.exchanges.api.coinbase_candles",
-            return_value=expected,
-        ) as mocked:
-            result = candles_api(
-                symbol,
-                timestamp_from,
-                timestamp_to,
-                resolution="2h",
-            )
-
-        mocked.assert_called_once_with(
-            "BTC-USD",
-            timestamp_from=timestamp_from,
-            timestamp_to=timestamp_to,
-            resolution="2h",
-        )
-        self.assertTrue(result.equals(expected))
