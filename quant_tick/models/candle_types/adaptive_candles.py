@@ -5,7 +5,7 @@ from decimal import Decimal
 from django.db.models import QuerySet, Sum
 from django.utils.translation import gettext_lazy as _
 
-from quant_tick.constants import Frequency
+from quant_tick.constants import Frequency, PartitionAction
 from quant_tick.lib import parse_datetime
 
 from ..candles import adaptive_warmup_bounds
@@ -125,29 +125,34 @@ class AdaptiveCandle(ConstantCandle):
                 run.missing_history_through = start
         return available
 
-    def can_aggregate(
+    def get_partition_action(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
         *,
         max_gap: timedelta = timedelta(0),
         run=None,
-    ) -> bool:
-        """Require usable daily history and a positive adaptive threshold."""
-        return (
-            super().can_aggregate(timestamp_from, timestamp_to, max_gap=max_gap)
-            and self.has_moving_average_history(
-                timestamp_from, max_gap=max_gap, run=run
-            )
-            and self.get_moving_average_value(timestamp_from, run=run) > 0
+    ) -> PartitionAction:
+        """A positive target can use gap tolerance. Quiet checkpoints need full coverage."""
+        available = self.has_moving_average_history(
+            timestamp_from, max_gap=max_gap, run=run
         )
+        target = None
+        if available:
+            target = self.get_moving_average_value(timestamp_from, run=run)
+            if target > 0:
+                return PartitionAction.AGGREGATE
 
-    def can_skip_aggregation(self, timestamp, *, max_gap, run=None):
-        """A complete warmup with a nonpositive target allows a quiet checkpoint."""
-        return (
-            self.has_moving_average_history(timestamp)
-            and self.get_moving_average_value(timestamp, run=run) <= 0
+        complete = (
+            self.has_moving_average_history(timestamp_from)
+            if max_gap > timedelta(0)
+            else available
         )
+        if not complete:
+            return PartitionAction.SKIP
+        if target is None:
+            target = self.get_moving_average_value(timestamp_from, run=run)
+        return PartitionAction.CHECKPOINT if target <= 0 else PartitionAction.SKIP
 
     def should_aggregate_candle(self, data: dict) -> bool:
         return data["sample_value"] >= data["target_value"]

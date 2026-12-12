@@ -6,7 +6,7 @@ import pandas as pd
 import time_machine
 from django.test import TestCase
 
-from quant_tick.constants import FileData, Frequency, SampleType
+from quant_tick.constants import FileData, Frequency, PartitionAction, SampleType
 from quant_tick.lib import get_current_time, get_min_time
 from quant_tick.models import (
     AdaptiveCandle,
@@ -135,8 +135,11 @@ class AdaptiveNotionalCandleTest(
             self.assertFalse(
                 self.candle.can_aggregate(start, end, max_gap=timedelta(hours=1))
             )
-            self.assertFalse(
-                self.candle.can_skip_aggregation(start, max_gap=timedelta(hours=1))
+            self.assertIs(
+                self.candle.get_partition_action(
+                    start, end, max_gap=timedelta(hours=1)
+                ),
+                PartitionAction.SKIP,
             )
 
     def test_one_candle_from_one_trade_in_the_first_hour_then_two_trades_with_retry(
@@ -188,6 +191,13 @@ class AdaptiveNotionalCandleTest(
             self.get_filtered(self.two_hours_from_now, notional=Decimal("0.5")),
         )
         self.assertFalse(self.candle.has_moving_average_history(self.timestamp_from))
+        with patch.object(
+            self.candle, "get_moving_average_value", return_value=Decimal(0)
+        ):
+            action = self.candle.get_partition_action(
+                self.timestamp_from, self.one_hour_from_now, max_gap=timedelta(hours=1)
+            )
+            self.assertIs(action, PartitionAction.SKIP)
 
         with (
             patch(
@@ -247,24 +257,24 @@ class AdaptiveNotionalCandleTest(
     ):
         history = TradeData.objects.get(symbol=self.symbol)
         cases = (
-            ("partial warmup", pd.Timedelta("23h59min"), Frequency.DAY, Decimal(1)),
-            ("empty window", pd.Timedelta("2d"), Frequency.DAY, Decimal(1)),
-            ("zero activity", pd.Timedelta("1d"), Frequency.DAY, Decimal(0)),
-            ("large history gap", pd.Timedelta("1d"), Frequency.HOUR, Decimal(1)),
+            ("partial warmup", "23h59min", Frequency.DAY, 1, PartitionAction.SKIP),
+            ("empty window", "2d", Frequency.DAY, 1, PartitionAction.SKIP),
+            ("zero activity", "1d", Frequency.DAY, 0, PartitionAction.CHECKPOINT),
+            ("large history gap", "1d", Frequency.HOUR, 1, PartitionAction.SKIP),
+            ("positive target", "1d", Frequency.DAY, 1, PartitionAction.AGGREGATE),
         )
-        for label, age, frequency, notional in cases:
+        for label, age, frequency, notional, expected in cases:
             with self.subTest(label=label):
-                history.timestamp = self.timestamp_from - age
+                history.timestamp = self.timestamp_from - pd.Timedelta(age)
                 history.frequency = frequency
-                history.json_data = {"candle": {"notional": notional}}
+                history.json_data = {"candle": {"notional": Decimal(notional)}}
                 history.save(update_fields=["timestamp", "frequency", "json_data"])
-                self.assertFalse(
-                    self.candle.can_aggregate(
-                        self.timestamp_from,
-                        self.one_hour_from_now,
-                        max_gap=timedelta(hours=1),
-                    )
+                action = self.candle.get_partition_action(
+                    self.timestamp_from,
+                    self.one_hour_from_now,
+                    max_gap=timedelta(hours=1),
                 )
+                self.assertIs(action, expected)
 
     def test_callback_stops_at_large_gap_and_resumes_after_repair(
         self, mock_get_current_time

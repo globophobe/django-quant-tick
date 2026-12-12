@@ -6,10 +6,11 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from itertools import batched
 from tempfile import SpooledTemporaryFile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, assert_never
 
 import pandas as pd
 
+from quant_tick.constants import PartitionAction
 from quant_tick.lib import parse_datetime
 from quant_tick.lib.volume_brackets import parse_volume_brackets
 from quant_tick.models.trades import TradeData
@@ -101,17 +102,24 @@ class CandleAggregator:
         ):
             processed_until = upper
             self.source_ids.add(trade_data.pk)
-            if candle.can_aggregate(lower, upper, max_gap=self.max_gap, run=self):
-                rows, checkpoint = self._aggregate(lower, upper, trade_data, checkpoint)
-            elif candle.can_skip_aggregation(lower, max_gap=self.max_gap, run=self):
-                # A warmup correction can make a previously quiet day eligible.
-                rows = []
-            elif retry and candle.has_saved_output(lower, upper):
-                raise ValueError(
-                    "Candle retry cannot aggregate a partition with unavailable warmup"
-                )
-            else:
-                continue
+            action = candle.get_partition_action(
+                lower, upper, max_gap=self.max_gap, run=self
+            )
+            match action:
+                case PartitionAction.SKIP:
+                    if retry and candle.has_saved_output(lower, upper):
+                        raise ValueError(
+                            "Candle retry cannot aggregate a partition with unavailable warmup"
+                        )
+                    continue
+                case PartitionAction.CHECKPOINT:
+                    rows = []
+                case PartitionAction.AGGREGATE:
+                    rows, checkpoint = self._aggregate(
+                        lower, upper, trade_data, checkpoint
+                    )
+                case _:
+                    assert_never(action)
             checkpoint["history_from"] = self.history_from
             yield _Partition(lower, upper, checkpoint, rows)
             logger.info("Candle %s: %s", candle, upper.replace(tzinfo=None))

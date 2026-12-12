@@ -14,7 +14,7 @@ from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 from polymorphic.models import PolymorphicModel
 
-from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP, FileData
+from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP, FileData, PartitionAction
 from quant_tick.controllers.candles import CandleAggregator
 from quant_tick.lib import (
     aggregate_candle,
@@ -638,20 +638,23 @@ class Candle(AbstractCodeName, PolymorphicModel):
         """Return a trade candle when this slice can use one."""
         return None
 
-    def can_aggregate(
+    def get_partition_action(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
         *,
         max_gap: timedelta = timedelta(0),
-        run=None,
-    ) -> bool:
-        """Whether this trade-data slice should be processed."""
-        return True
+        run: CandleAggregator | None = None,
+    ) -> PartitionAction:
+        return PartitionAction.AGGREGATE
 
-    def can_skip_aggregation(self, timestamp, *, max_gap, run=None):
-        """Whether complete inputs deliberately produce no candles."""
-        return False
+    def can_aggregate(
+        self, timestamp_from, timestamp_to, *, max_gap=timedelta(0), run=None
+    ):
+        action = self.get_partition_action(
+            timestamp_from, timestamp_to, max_gap=max_gap, run=run
+        )
+        return action is PartitionAction.AGGREGATE
 
     def aggregate(
         self,
