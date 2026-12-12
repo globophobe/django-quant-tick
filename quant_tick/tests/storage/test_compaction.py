@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pandas as pd
 from django.core.files.base import ContentFile
-from django.db import IntegrityError
+from django.db import IntegrityError, connection, transaction
 from django.test import TestCase
 
 from quant_tick.constants import Exchange, FileData, Frequency
@@ -70,7 +70,7 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
                 TradeData, "get_data_frame", autospec=True, side_effect=record_read
             ),
             patch(
-                "quant_tick.services.trade_compaction.close_old_connections",
+                "quant_tick.services.trade_compaction.close_old_task_connections",
                 side_effect=lambda: events.append("refresh"),
             ),
         ):
@@ -146,7 +146,9 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
             {"volume": Decimal(100), "notional": Decimal(1), "ticks": Decimal(1)},
         )
 
-        convert_trade_data_to_daily(symbol, start, end)
+        with transaction.atomic(), patch.object(connection, "close") as close:
+            convert_trade_data_to_daily(symbol, start, end)
+        close.assert_not_called()
 
         after, flags = trade_totals(symbol, start, end)
         self.assertEqual(after, before)

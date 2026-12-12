@@ -6,13 +6,13 @@ from collections.abc import Callable
 from datetime import datetime
 
 import pandas as pd
-from django.db import close_old_connections
 from django.db.models import QuerySet
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import FileData, Frequency
 from quant_tick.lib import aggregate_candle, is_decimal_close, merge_cache
 from quant_tick.models import Symbol, TradeData
+from quant_tick.models.task_state import close_old_task_connections
 from quant_tick.services.trade_coverage import validate_compaction_frames
 
 logger = logging.getLogger(__name__)
@@ -175,7 +175,7 @@ class TradeCompactor:
 
     def _commit(self, target):
         # Reading source files can leave the connection idle long enough to be dropped.
-        close_old_connections()
+        close_old_task_connections()
         with TradeData.storage_transaction(self.symbol, self.assert_lease_owned):
             locked = list(
                 TradeData.objects.select_for_update().filter(pk__in=self.snapshot)
