@@ -547,10 +547,6 @@ class BybitArchiveRecoveryTest(BaseWriteTradeDataTest, TestCase):
                 with (
                     time_machine.travel(start + timedelta(minutes=59), tick=False),
                     patch(
-                        "quant_tick.exchanges.bybit.controllers.get_archive_followup_start",
-                        return_value=start,
-                    ),
-                    patch(
                         f"quant_tick.exchanges.bybit.controllers.{archive}.get_data_frame_chunks",
                         side_effect=download,
                     ) as archive_download,

@@ -1,11 +1,12 @@
 import datetime
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import numpy as np
 import pandas as pd
 from pandas import DataFrame
 
+from quant_tick.constants import TradeDataRetry
 from quant_tick.lib import (
     calculate_notional,
     calculate_tick_rule,
@@ -16,9 +17,11 @@ from quant_tick.lib import (
     set_dtypes,
 )
 from quant_tick.lib.download import ArchiveDownloadError
+from quant_tick.models.symbols import Symbol
 
 from .base import BaseController
 from .iterators import TradeDataIterator
+from .rest import ExchangeREST
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,39 @@ def get_archive_followup_start(timestamp_from: datetime.datetime) -> datetime.da
     """
     cutoff = get_min_time(get_current_time(), "1d") - datetime.timedelta(days=7)
     return max(timestamp_from, cutoff)
+
+
+def collect_archive_trades(
+    symbol: Symbol,
+    timestamp_from: datetime.datetime,
+    timestamp_to: datetime.datetime,
+    on_data_frame: Callable,
+    *,
+    archive: type["ExchangeS3"],
+    followup: type[ExchangeREST],
+    retry: TradeDataRetry = False,
+    verbose: bool = False,
+) -> None:
+    """Save validated recent minutes, collect archives, then revisit recent gaps."""
+    options = {
+        "timestamp_to": timestamp_to,
+        "on_data_frame": on_data_frame,
+        "retry": retry,
+        "verbose": verbose,
+    }
+    recent_start = get_archive_followup_start(timestamp_from)
+    recent = None
+    websocket_rows = None
+    if recent_start < timestamp_to:
+        recent = followup(symbol, timestamp_from=recent_start, **options)
+        if retry is not True:
+            # Cleanup can remove these rows while the archive is downloading.
+            websocket_rows = recent.get_websocket_rows(recent_start, timestamp_to)
+            recent.collect_websocket(websocket_rows=websocket_rows)
+
+    archive(symbol, timestamp_from=timestamp_from, **options).main()
+    if recent is not None:
+        recent.main(websocket_rows=websocket_rows)
 
 
 class ExchangeS3(BaseController):

@@ -6,7 +6,7 @@ from quant_tick.controllers import (
     ChunkedExchangeS3,
     ExchangeWebSocket,
 )
-from quant_tick.controllers.s3 import get_archive_followup_start
+from quant_tick.controllers.s3 import collect_archive_trades
 from quant_tick.lib import gzip_chunk_downloader
 from quant_tick.models import Symbol, TradeData
 
@@ -28,27 +28,17 @@ def bybit_trades(
 ) -> None:
     """Validate WebSocket minutes before archives, then recover remaining minutes."""
     category = validate_bybit_trade_symbol(symbol)
-    kwargs = {
-        "timestamp_from": timestamp_from,
-        "timestamp_to": timestamp_to,
-        "on_data_frame": on_data_frame,
-        "retry": retry,
-        "verbose": verbose,
-    }
-    followup_from = get_archive_followup_start(timestamp_from)
-    followup = (
-        BybitTradesWebSocket(symbol, **{**kwargs, "timestamp_from": followup_from})
-        if followup_from < timestamp_to
-        else None
-    )
-    websocket_rows = None
-    if followup is not None and retry is not True:
-        websocket_rows = followup.get_websocket_rows(followup_from, timestamp_to)
-        followup.collect_websocket(websocket_rows=websocket_rows)
     archive = BybitSpotTradesS3 if category == "spot" else BybitTradesS3
-    archive(symbol, **kwargs).main()
-    if followup is not None:
-        followup.main(websocket_rows=websocket_rows)
+    collect_archive_trades(
+        symbol,
+        timestamp_from,
+        timestamp_to,
+        on_data_frame,
+        archive=archive,
+        followup=BybitTradesWebSocket,
+        retry=retry,
+        verbose=verbose,
+    )
 
 
 class BybitTradesS3(BybitS3Mixin, ChunkedExchangeS3):
