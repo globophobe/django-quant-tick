@@ -93,7 +93,11 @@ class BinanceFuturesTradesTest(SimpleTestCase):
         for retry in (False, True, RETRY_INDETERMINATE):
             for partial in (False, True):
                 with self.subTest(retry=retry, partial=partial):
-                    responses = [page(3000, windows[0][0])]
+                    # Read past the first window's inclusive start before saving it.
+                    responses = [
+                        page(3000, windows[0][0]),
+                        page(2000, windows[0][0] - timedelta(seconds=1)),
+                    ]
                     if partial:
                         responses.append(
                             page(1000, windows[1][0] + timedelta(minutes=30))

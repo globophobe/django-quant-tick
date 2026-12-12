@@ -62,8 +62,8 @@ def iter_api(
 ) -> list:
     """Return the rows, whether the API is exhausted, and the next cursor.
 
-    Reaching timestamp_from can end this fetch while leaving older pages
-    available for the next partition.
+    A full page ending at timestamp_from may leave more trades at that
+    same instant. The trade paginator follows the returned cursor.
     """
     results = []
     last_data = []
@@ -234,11 +234,15 @@ class TradePaginator:
     def _fetch_until(self, start: datetime) -> None:
         while not self._last_page:
             oldest = self.controller.get_oldest_timestamp(self._buffer)
-            if oldest is not None and oldest <= start:
+            # Trades at the inclusive start can span several pages.
+            if oldest is not None and oldest < start:
                 break
-            data, self._last_page, self._pagination_id = self.controller.iter_api(
+            data, self._last_page, next_id = self.controller.iter_api(
                 start, self._pagination_id
             )
+            if not self._last_page and next_id == self._pagination_id:
+                raise ValueError("REST pagination cursor did not advance")
+            self._pagination_id = next_id
             self._buffer.extend(self.controller.parse_data(data))
 
 
