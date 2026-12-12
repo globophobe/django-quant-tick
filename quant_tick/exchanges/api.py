@@ -13,7 +13,7 @@ from quant_tick.lib import (
     parse_fixed_resolution_minutes,
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
-from quant_tick.models.exchange_candles import native_close_after
+from quant_tick.services.hyperliquid_candles import native_close_after
 
 from .binance import binance_candles, binance_trades
 from .binance_futures import (
