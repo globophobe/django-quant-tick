@@ -45,8 +45,6 @@ live in `demo/`.
 - Check derived data and reconstructed state against venue inputs. Resampling,
   compaction, cleanup and retries must preserve the observations and coverage
   they claim to replace.
-- Trade-level realized variance and its endpoint metadata are retired. Never
-  regenerate them or require them for candle collection, compaction or cleanup.
 
 ## Configuration
 
@@ -124,5 +122,6 @@ checkpoint too late to infer that start.
   abbreviations consistently, such as `df` and `cfg`.
 - Document caller-visible behavior in docstrings. Reserve comments for
   non-obvious decisions and ordering constraints.
-- Keep documentation self-contained. Prefer "this project" and reserve the
-  package name for commands and identifiers. Omit references to downstream projects.
+- Keep documentation self-contained and omit references to downstream projects.
+- In comments and docstrings, prefer "this project" and reserve the package name
+  for commands and identifiers.
