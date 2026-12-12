@@ -422,47 +422,42 @@ class BybitTradesTest(SimpleTestCase):
         self.assertEqual(first.iloc[1]["timestamp"].microsecond, 64700)
         self.assertEqual(first.iloc[1]["nanoseconds"], 0)
         self.assertEqual(second["uid"].tolist(), ["second-hour"])
-        mixed = data.iloc[[0, 2, 1]].copy()
-        with self.assertRaisesRegex(ValueError, "timestamps are not monotonic"):
-            list(
-                controller.iter_archive_hours(
-                    [mixed.iloc[:2].copy(), mixed.iloc[2:].copy()]
-                )
-            )
+        mixed = data.iloc[[0, 2, 1]]
+        for chunks in ([mixed.copy()], [mixed.iloc[:2].copy(), mixed.iloc[2:].copy()]):
+            with (
+                self.subTest(chunks=len(chunks)),
+                self.assertRaisesRegex(ValueError, "timestamps are not monotonic"),
+            ):
+                list(controller.iter_archive_hours(chunks))
         with self.assertRaisesRegex(ValueError, "rows outside BTCUSDT"):
             controller.prepare_archive_chunk(pd.DataFrame([{"symbol": "ETHUSDT"}]))
 
-    def test_archive_preserves_source_order_for_exact_timestamp_ties(self):
-        rows = []
-        for uid in (
-            "bbb107e9-f7e8-53f3-b18a-ac9781c6eae8",
-            "aaa107e9-f7e8-53f3-b18a-ac9781c6eae8",
-        ):
-            rows.append(
-                {
-                    "timestamp": "1585180700.0647",
-                    "symbol": "BTCUSDT",
-                    "side": "Buy",
-                    "size": "0.001",
-                    "price": "6698.5",
-                    "tickDirection": "PlusTick",
-                    "trdMatchID": uid,
-                    "grossValue": "669850000",
-                    "foreignNotional": "6.6985",
-                }
+    def test_descending_archive_preserves_timestamp_ties_across_chunks(self):
+        def chunk(uid, timestamp):
+            return pd.DataFrame(
+                [
+                    {
+                        "timestamp": timestamp,
+                        "symbol": "BTCUSDT",
+                        "side": "Buy",
+                        "size": "0.001",
+                        "price": "6698.5",
+                        "trdMatchID": uid,
+                    }
+                ]
             )
 
-        parsed = self.get_controller().parse_dtypes_and_strip_columns(
-            pd.DataFrame(rows)
-        )
-
-        self.assertEqual(
-            parsed["uid"].tolist(),
-            [
-                "bbb107e9-f7e8-53f3-b18a-ac9781c6eae8",
-                "aaa107e9-f7e8-53f3-b18a-ac9781c6eae8",
-            ],
-        )
+        # The first two chunks tie. The last trade is one nanosecond earlier.
+        chunks = [
+            chunk("b", "1585180700.0647"),
+            chunk("a", "1585180700.0647"),
+            chunk("earlier", "1585180700.064699999"),
+        ]
+        controller = self.get_controller()
+        [(_, frame)] = controller.iter_archive_hours(chunks)
+        parsed = controller.parse_dtypes_and_strip_columns(frame)
+        self.assertEqual(parsed.uid.tolist(), ["earlier", "b", "a"])
+        self.assertEqual(parsed.nanoseconds.tolist(), [999, 0, 0])
 
     def test_inverse_archive_normalizes_contracts_to_base_notional(self):
         data = pd.DataFrame(

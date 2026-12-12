@@ -1,6 +1,9 @@
 import datetime
 import logging
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from itertools import groupby, pairwise
+from operator import itemgetter
 
 import numpy as np
 import pandas as pd
@@ -24,6 +27,8 @@ from .iterators import TradeDataIterator
 from .rest import ExchangeREST
 
 logger = logging.getLogger(__name__)
+
+NANOSECONDS_PER_HOUR = 3_600_000_000_000
 
 
 def use_s3() -> datetime:
@@ -192,6 +197,27 @@ class ExchangeS3(BaseController):
         return data_frame[self.columns]
 
 
+@dataclass
+class _ArchiveOrder:
+    """Equal timestamps leave the archive direction undecided across chunks."""
+
+    allow_descending: bool
+    last: int | None = None
+    ascending: bool = False
+    descending: bool = False
+
+    def check(self, timestamps: np.ndarray) -> None:
+        first = int(timestamps[0])
+        previous = self.last if self.last is not None else first
+        if first > previous or np.any(timestamps[1:] > timestamps[:-1]):
+            self.ascending = True
+        if first < previous or np.any(timestamps[1:] < timestamps[:-1]):
+            self.descending = True
+        if self.descending and (self.ascending or not self.allow_descending):
+            raise ValueError("archive timestamps are not monotonic")
+        self.last = int(timestamps[-1])
+
+
 class ChunkedExchangeS3(ExchangeS3):
     """Process complete daily archives in bounded timestamp frames."""
 
@@ -213,94 +239,49 @@ class ChunkedExchangeS3(ExchangeS3):
     ) -> pd.Series:
         raise NotImplementedError
 
+    def iter_archive_hours(
+        self, data_frames: Iterable[DataFrame]
+    ) -> Iterator[tuple[datetime.datetime, DataFrame]]:
+        order = _ArchiveOrder(allow_descending=self.allow_descending_archive)
+        parts = self._iter_hour_parts(data_frames, order)
+        for hour, group in groupby(parts, key=itemgetter(0)):
+            timestamp = pd.Timestamp(hour, unit="h", tz="UTC").to_pydatetime()
+            yield timestamp, self._combine_archive_hour(group, order)
+
+    def _iter_hour_parts(
+        self, data_frames: Iterable[DataFrame], order: _ArchiveOrder
+    ) -> Iterator[tuple[int, DataFrame]]:
+        for chunk in data_frames:
+            frame = self.prepare_archive_chunk(chunk)
+            if not len(frame):
+                continue
+            timestamps = self.get_archive_timestamp_nanoseconds(frame)
+            values = timestamps.to_numpy(dtype="int64", copy=False)
+            order.check(values)
+
+            hours = values // NANOSECONDS_PER_HOUR
+            boundaries = np.flatnonzero(hours[1:] != hours[:-1]) + 1
+            for start, stop in pairwise((0, *boundaries, len(frame))):
+                yield int(hours[start]), frame.iloc[start:stop]
+
     def _combine_archive_hour(
-        self,
-        parts: list[DataFrame],
-        *,
-        descending: bool,
+        self, group: Iterable[tuple[int, DataFrame]], order: _ArchiveOrder
     ) -> DataFrame:
+        # A later chunk in this hour may be the first to establish direction.
+        parts = [frame for _, frame in group]
         frame = (
             parts[0]
             if len(parts) == 1
             else pd.concat(parts, ignore_index=True, copy=False)
         )
-        if descending and len(frame) > 1:
+        if order.descending and len(frame) > 1:
             timestamps = self.get_archive_timestamp_nanoseconds(frame)
-            order = np.argsort(
+            indices = np.argsort(
                 timestamps.to_numpy(dtype="int64", copy=False),
                 kind="stable",
             )
-            frame = frame.iloc[order].reset_index(drop=True)
+            frame = frame.iloc[indices].reset_index(drop=True)
         return frame
-
-    def iter_archive_hours(
-        self,
-        data_frames: Iterable[DataFrame],
-    ) -> Iterator[tuple[datetime.datetime, DataFrame]]:
-        current_hour = None
-        current_parts = []
-        previous_timestamp = None
-        direction = 0
-        nanoseconds_per_hour = 3_600_000_000_000
-
-        for data_frame in data_frames:
-            data_frame = self.prepare_archive_chunk(data_frame)
-            if not len(data_frame):
-                continue
-            timestamps = self.get_archive_timestamp_nanoseconds(data_frame)
-            values = timestamps.to_numpy(dtype="int64", copy=False)
-            increases = False
-            decreases = False
-            if previous_timestamp is not None:
-                increases = values[0] > previous_timestamp
-                decreases = values[0] < previous_timestamp
-            if len(values) > 1:
-                increases = increases or bool(np.any(values[1:] > values[:-1]))
-                decreases = decreases or bool(np.any(values[1:] < values[:-1]))
-            if increases and decreases:
-                raise ValueError("archive timestamps are not monotonic")
-            if decreases and not self.allow_descending_archive:
-                raise ValueError("archive timestamps are not monotonic")
-            chunk_direction = 1 if increases else -1 if decreases else 0
-            if direction and chunk_direction and direction != chunk_direction:
-                raise ValueError("archive timestamps are not monotonic")
-            direction = direction or chunk_direction
-            previous_timestamp = int(values[-1])
-
-            hours = values // nanoseconds_per_hour
-            boundaries = np.flatnonzero(hours[1:] != hours[:-1]) + 1
-            starts = np.concatenate(([0], boundaries))
-            stops = np.concatenate((boundaries, [len(data_frame)]))
-            for start, stop in zip(starts, stops, strict=True):
-                hour = int(hours[start])
-                if current_hour is not None and hour != current_hour:
-                    timestamp = pd.Timestamp(
-                        current_hour * nanoseconds_per_hour,
-                        unit="ns",
-                        tz="UTC",
-                    ).to_pydatetime()
-                    frame = self._combine_archive_hour(
-                        current_parts,
-                        descending=direction < 0,
-                    )
-                    current_parts = []
-                    yield timestamp, frame
-                    del frame
-                current_hour = hour
-                current_parts.append(data_frame.iloc[start:stop])
-
-        if current_hour is not None:
-            timestamp = pd.Timestamp(
-                current_hour * nanoseconds_per_hour,
-                unit="ns",
-                tz="UTC",
-            ).to_pydatetime()
-            frame = self._combine_archive_hour(
-                current_parts,
-                descending=direction < 0,
-            )
-            current_parts = []
-            yield timestamp, frame
 
     def main(self) -> None:
         """Fetch daily archives and persist bounded hourly frames."""
