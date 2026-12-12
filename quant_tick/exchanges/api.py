@@ -2,7 +2,6 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from django.db import transaction
-from django.db.models import Q
 from pandas import DataFrame
 
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
@@ -13,7 +12,7 @@ from quant_tick.lib import (
     parse_fixed_resolution_minutes,
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
-from quant_tick.services.hyperliquid_candles import native_close_after
+from quant_tick.services.exchange_candles import ExchangeCandlePlanner
 
 from .binance import binance_candles, binance_trades
 from .binance_futures import (
@@ -549,136 +548,4 @@ def _exchange_candle_fetch_windows(
         end = get_complete_interval_end(end, frequency)
     if start >= end:
         return []
-    return _missing_candle_windows(symbol, start, end, frequency)
-
-
-def _missing_candle_windows(symbol, start, end, frequency):
-    interval = timedelta(minutes=frequency)
-    nearby = Q(timestamp__gte=start - interval)
-    if symbol.exchange == Exchange.HYPERLIQUID:
-        nearby |= native_close_after(start)
-    existing = list(
-        ExchangeCandleData.objects.filter(
-            nearby, symbol=symbol, frequency=frequency, timestamp__lt=end
-        ).values_list(
-            "timestamp",
-            "json_data___fetched_from",
-            "json_data___fetched_until",
-            "json_data___native_pending_until",
-            "json_data___native_close",
-        )
-    )
-    # Markers describe inspected opening times, up to the last possible completed open.
-    inspected = [
-        (parse_datetime(lower), parse_datetime(upper) - interval)
-        for _, lower, upper, _, _ in existing
-        if lower and upper
-    ]
-    latest_opening = end - interval
-    covered_until = context_from = start
-    last_opening = next_opening = None
-    gaps = []
-    native_openings = {}
-    for timestamp, _, _, pending_native, native_close in sorted(existing):
-        closing = parse_datetime(native_close) if native_close else timestamp + interval
-        # Plan at minute precision and keep the actual native open for the fetch.
-        opening = (timestamp + timedelta(seconds=30)).replace(second=0, microsecond=0)
-        native_openings.setdefault(opening, timestamp)
-        if timestamp.replace(second=0, microsecond=0) <= covered_until < opening:
-            covered_until = opening
-        if (
-            opening > covered_until
-            and get_complete_interval_end(covered_until, frequency) <= latest_opening
-        ):
-            # An inspected prefix can be skipped. Inside the series, a missing open is a gap.
-            inspected_prefix = last_opening is None and any(
-                lower <= covered_until and upper >= min(opening, latest_opening)
-                for lower, upper in inspected
-            )
-            if not inspected_prefix:
-                gaps.append(
-                    (min(covered_until, latest_opening), min(opening + interval, end))
-                )
-        if closing > end:
-            if next_opening is None:
-                next_opening = opening
-            continue
-        if pending_native and parse_datetime(pending_native) <= end:
-            gaps.append((timestamp, parse_datetime(pending_native)))
-            context_from = min(context_from, timestamp)
-        last_opening = opening
-        # An early native close still accounts for this interval's opening.
-        covered_until = max(covered_until, opening + interval)
-        if native_close:
-            covered_until = max(
-                covered_until,
-                (closing + timedelta(seconds=30)).replace(second=0, microsecond=0),
-            )
-
-    tail_inspected = _tail_was_inspected(start, latest_opening, last_opening, inspected)
-    if not tail_inspected:
-        if start <= latest_opening and _may_have_later_open(
-            last_opening, next_opening, latest_opening, frequency, interval
-        ):
-            gaps.append((min(covered_until, latest_opening), end))
-        elif (
-            start > latest_opening
-            and symbol.exchange == Exchange.HYPERLIQUID
-            and covered_until < end
-            and not any(
-                lower <= start and upper + interval >= end for lower, upper in inspected
-            )
-        ):
-            # A reported native close can complete a bar even in a sub-interval request.
-            gaps.append((start, end))
-    return _windows_with_candle_context(
-        gaps, context_from, end, interval, native_openings
-    )
-
-
-def _tail_was_inspected(start, latest_opening, last_opening, inspected):
-    if last_opening is not None and last_opening >= latest_opening:
-        return True
-    # Only a continuous chain of markers from the last stored open can cover the end.
-    inspected_until = max(start, last_opening or start)
-    for lower, upper in sorted(inspected):
-        if lower > inspected_until:
-            break
-        if upper >= inspected_until:
-            inspected_until = upper
-            if inspected_until >= latest_opening:
-                return True
-    return False
-
-
-def _may_have_later_open(
-    last_opening, next_opening, latest_opening, frequency, interval
-):
-    """A shifted completed candle can open inside the last stored interval."""
-    if last_opening is None:
-        return True
-    if next_opening == last_opening + interval:
-        return False
-    return (
-        last_opening < get_complete_interval_end(latest_opening, frequency)
-        # The midpoint is a heuristic for shifted opens. After an aligned 10:00
-        # hourly open, probe from 11:30, when a 10:30 candle could have closed.
-        or latest_opening - last_opening >= interval / 2
-        or last_opening < latest_opening
-        and last_opening != get_complete_interval_end(last_opening, frequency)
-    )
-
-
-def _windows_with_candle_context(gaps, start, end, interval, native_openings):
-    """Include adjacent observations for shifted opens, then fetch merged gaps newest first."""
-    windows = []
-    for lower, upper in sorted(gaps):
-        lower = max(start, lower - interval)
-        lower = max(start, min(lower, native_openings.get(lower, lower)))
-        upper = min(end, upper + interval)
-        if windows and lower <= windows[-1][1]:
-            windows[-1] = (windows[-1][0], max(windows[-1][1], upper))
-        else:
-            windows.append((lower, upper))
-    windows.reverse()
-    return windows
+    return ExchangeCandlePlanner(symbol, frequency).missing_windows(start, end)
