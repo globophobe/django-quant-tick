@@ -147,22 +147,19 @@ class TimeBasedCandle(Candle):
 
     def get_resume_boundary(self, start, max_gap, anchor=None):
         following = (
-            CandleCache.objects.filter(
-                candle=self, timestamp__gt=start, frequency__gt=0
-            )
+            # Later restarts also take precedence over partial checkpoints on resume.
+            CandleCache.objects.filter(candle=self, timestamp__gt=start)
             .order_by("timestamp")
             .values_list("timestamp", flat=True)
             .first()
         )
         if following is None:
             return None
-        connected = TradeData.objects.connected_start(
+        reachable = TradeData.objects.connected_end(
             self.symbol, start, following, max_gap=max_gap
         )
-        if connected > start + max_gap:
-            return None
-        # The first trade after a gap may be inside a saved window.
-        boundary = self.get_window_start(following, anchor)
+        # Stop at the gap or the opening of the next independent window.
+        boundary = min(reachable, self.get_window_start(following, anchor))
         return boundary if boundary > start else None
 
     def check_retry_range(self, timestamp_from, timestamp_to, start, end, anchor):

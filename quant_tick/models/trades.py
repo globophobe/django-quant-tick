@@ -99,6 +99,24 @@ class TradeDataQuerySet(QuerySet):
             covered_from = min(covered_from, lower)
         return max(timestamp_from, covered_from)
 
+    def connected_end(self, symbol, timestamp_from, timestamp_to, *, max_gap):
+        """Find how far a repair can advance before the first excessive gap."""
+        rows = self.overlapping(
+            symbol,
+            timestamp_from,
+            timestamp_to,
+            (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+        ).order_by("timestamp")
+        covered_until = timestamp_from
+        for lower, frequency in rows.values_list("timestamp", "frequency").iterator():
+            if lower > covered_until + max_gap:
+                break
+            upper = lower + datetime.timedelta(minutes=frequency)
+            covered_until = max(covered_until, upper)
+        if covered_until + max_gap >= timestamp_to:
+            return timestamp_to
+        return covered_until
+
     def get_last_uid(self, symbol: Symbol, timestamp: datetime.datetime) -> str:
         """Find the first nonempty trade ID at or after the pagination boundary."""
         queryset = self.filter(symbol=symbol, timestamp__gte=timestamp)

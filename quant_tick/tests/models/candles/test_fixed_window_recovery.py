@@ -522,6 +522,31 @@ class FixedWindowRecoveryTest(CandleCheckpointTestCase):
             saved,
         )
 
+    def test_partial_repair_finishes_before_the_next_restart(self):
+        for later in (DAY + 2 * MINUTE, DAY + 3 * HOUR):
+            with self.subTest(later=later):
+                symbol = self.get_symbol(api_symbol=f"repair-{later.hour}")
+                candle = TimeBasedCandle.objects.create(
+                    symbol=symbol,
+                    json_data={"source_data": FileData.RAW, "window": "2min"},
+                )
+                for start in (DAY, later):
+                    for i in range(2):
+                        at = start + i * MINUTE
+                        seed_trades(symbol, at, MINUTE, ticks([100 + i], start=at))
+                end = later + 2 * MINUTE
+                collect_derived(candle, DAY, DAY + 2 * MINUTE)
+                collect_derived(candle, later, end, retry=True)
+
+                for start, price in ((DAY, 200), (later, 202)):
+                    write(symbol, start, MINUTE, ticks([price], start=start))
+                collect_derived(candle, DAY, DAY + MINUTE)
+                self.callback(symbol, end)
+                self.assertEqual(
+                    [(row["timestamp"], row["open"]) for row in self.state(candle)],
+                    [(DAY, 200), (later, 202)],
+                )
+
     def test_interrupted_repair_preserves_the_next_completed_window(self):
         symbol, candle = self.model(TimeBasedCandle, window="2min")
         for i in range(6):
