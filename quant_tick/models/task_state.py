@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import close_old_connections, models
+from django.db import close_old_connections, connection, models
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -62,6 +62,12 @@ def get_task_lock_lease() -> timedelta:
         getattr(settings, "QUANT_TICK_TASK_LOCK_LEASE_SECONDS", None),
         QUANT_TICK_TASK_LOCK_LEASE,
     )
+
+
+def close_old_task_connections() -> None:
+    # A caller's open transaction must keep its connection and row locks.
+    if not connection.in_atomic_block:
+        close_old_connections()
 
 
 class TaskState(models.Model):
@@ -135,7 +141,7 @@ class TaskState(models.Model):
         if self.lock_token is None:
             return
         lock_token = self.lock_token
-        close_old_connections()
+        close_old_task_connections()
         updated = TaskState.objects.filter(
             pk=self.pk,
             lock_token=lock_token,
@@ -164,10 +170,7 @@ class TaskState(models.Model):
         else:
             self.recent_error_count += 1
             self.next_fetch_at = None
-        close_old_connections()
-        self.save(
-            update_fields=["recent_error_at", "recent_error_count", "next_fetch_at"]
-        )
+        self._save_error_state()
 
     def clear_recent_error(self) -> None:
         """Clear the task backoff state after a successful run."""
@@ -180,7 +183,10 @@ class TaskState(models.Model):
         self.recent_error_at = None
         self.recent_error_count = 0
         self.next_fetch_at = None
-        close_old_connections()
+        self._save_error_state()
+
+    def _save_error_state(self) -> None:
+        close_old_task_connections()
         self.save(
             update_fields=["recent_error_at", "recent_error_count", "next_fetch_at"]
         )

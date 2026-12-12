@@ -5,7 +5,12 @@ from django.test import TestCase, override_settings
 
 from quant_tick.constants import TaskType
 from quant_tick.models import TaskState
-from quant_tick.services.task_lease import TaskLeaseLost, renew_task_lease
+from quant_tick.services.task_lease import (
+    TaskLeaseLost,
+    clear_task_recent_error,
+    mark_task_recent_error,
+    renew_task_lease,
+)
 
 
 @override_settings(
@@ -156,9 +161,12 @@ class TaskStateTest(TestCase):
 
         with self.assertRaisesRegex(TaskLeaseLost, "ownership lost"):
             renew_task_lease(state=first_owner)
+        with self.assertRaisesRegex(TaskLeaseLost, "ownership lost"):
+            mark_task_recent_error(state=first_owner)
         first_owner.release()
 
         second_owner.refresh_from_db()
+        self.assertEqual(second_owner.recent_error_count, 0)
         self.assertEqual(second_owner.lock_token, second_token)
         self.assertEqual(second_owner.locked_until, second_locked_until)
 
@@ -166,6 +174,30 @@ class TaskStateTest(TestCase):
         second_owner.refresh_from_db()
         self.assertIsNone(second_owner.lock_token)
         self.assertIsNone(second_owner.locked_until)
+
+    def test_lease_uses_current_backoff_and_updates_the_callers_copy(self):
+        now = datetime(2024, 1, 1, 12, 10, tzinfo=UTC)
+        state = TaskState.objects.create(
+            task_type=TaskType.AGGREGATE_TRADES,
+            exchange="coinbase",
+            api_symbol="BTC-USD",
+        )
+        self.assertTrue(state.acquire(now=now))
+        TaskState.objects.filter(pk=state.pk).update(
+            recent_error_count=1, next_fetch_at=now
+        )
+
+        mark_task_recent_error(state=state, now=now)
+        self.assertEqual(state.recent_error_count, 2)
+        self.assertEqual(state.next_fetch_at, datetime(2024, 1, 1, 12, 30, tzinfo=UTC))
+        self.assertEqual(
+            TaskState.objects.get(pk=state.pk).next_fetch_at, state.next_fetch_at
+        )
+
+        clear_task_recent_error(state=state)
+        self.assertEqual(state.recent_error_count, 0)
+        self.assertIsNone(state.next_fetch_at)
+        self.assertIsNone(TaskState.objects.get(pk=state.pk).next_fetch_at)
 
     def test_clear_recent_error_resets_backoff_state(self):
         task_state = TaskState.objects.create(

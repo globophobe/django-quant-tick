@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import datetime
 from threading import Event, Thread
 
@@ -5,7 +6,7 @@ from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from quant_tick.models import TaskState
-from quant_tick.models.task_state import get_task_backoff, get_task_lock_lease
+from quant_tick.models.task_state import close_old_task_connections, get_task_lock_lease
 
 
 class TaskLeaseLost(RuntimeError):
@@ -41,6 +42,18 @@ def renew_task_lease(*, state: TaskState) -> None:
         )
 
 
+@contextmanager
+def _locked_error_state(state: TaskState):
+    """Apply backoff to the current owner's row, then update the caller's copy."""
+    close_old_task_connections()
+    with transaction.atomic():
+        current = _owned_state_for_update(state=state)
+        yield current
+    state.recent_error_at = current.recent_error_at
+    state.recent_error_count = current.recent_error_count
+    state.next_fetch_at = current.next_fetch_at
+
+
 def mark_task_recent_error(
     *,
     state: TaskState,
@@ -48,54 +61,13 @@ def mark_task_recent_error(
     backoff: bool = True,
 ) -> None:
     current_time = now or timezone.now()
-    close_old_connections()
-    with transaction.atomic():
-        current = _owned_state_for_update(state=state)
-        current.recent_error_at = current_time
-        if backoff:
-            current.recent_error_count = (
-                current.recent_error_count + 1 if current.next_fetch_at else 1
-            )
-            current.next_fetch_at = current_time + get_task_backoff(
-                current.recent_error_count
-            )
-        else:
-            current.recent_error_count += 1
-            current.next_fetch_at = None
-        current.save(
-            update_fields=[
-                "recent_error_at",
-                "recent_error_count",
-                "next_fetch_at",
-            ]
-        )
-    state.recent_error_at = current.recent_error_at
-    state.recent_error_count = current.recent_error_count
-    state.next_fetch_at = current.next_fetch_at
+    with _locked_error_state(state) as current:
+        current.mark_recent_error(now=current_time, backoff=backoff)
 
 
 def clear_task_recent_error(*, state: TaskState) -> None:
-    close_old_connections()
-    with transaction.atomic():
-        current = _owned_state_for_update(state=state)
-        if (
-            current.recent_error_at is not None
-            or current.recent_error_count != 0
-            or current.next_fetch_at is not None
-        ):
-            current.recent_error_at = None
-            current.recent_error_count = 0
-            current.next_fetch_at = None
-            current.save(
-                update_fields=[
-                    "recent_error_at",
-                    "recent_error_count",
-                    "next_fetch_at",
-                ]
-            )
-    state.recent_error_at = current.recent_error_at
-    state.recent_error_count = current.recent_error_count
-    state.next_fetch_at = current.next_fetch_at
+    with _locked_error_state(state) as current:
+        current.clear_recent_error()
 
 
 class TaskLeaseHeartbeat:
