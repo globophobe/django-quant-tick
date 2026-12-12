@@ -194,6 +194,9 @@ class CandleAggregator:
             for partition in partitions:
                 pickle.dump(partition, staged)
                 count += 1
+            if not count:
+                # A skipped warmup prepared no checkpoint to replace the saved history.
+                return
             staged.seek(0)
             with TradeData.storage_transaction(
                 self.candle.symbol, self.assert_lease_owned

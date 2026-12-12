@@ -419,5 +419,11 @@ class AdaptiveRecoveryTest(CandleCheckpointTestCase):
         collect_derived(c, DAY, DAY + day * 2, retry=True)
         actual = self.state(c)
         self.assertEqual(len(actual), 1)
+        checkpoint = CandleCache.objects.get(candle=c)
+
+        # The first day has no warmup. Retrying just that day must leave day two intact.
+        collect_derived(c, DAY, DAY + day, retry=True)
+        self.assertEqual(self.state(c), actual)
+        self.assertEqual(CandleCache.objects.get(candle=c), checkpoint)
         collect_derived(c, DAY, DAY + day * 2)
         self.assertEqual(actual, self.state(c))
