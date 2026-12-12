@@ -388,156 +388,138 @@ class FileCoverageTest(TradeStorageTransactionTestCase):
                     covering.get_data_frame(field).price.tolist(), [90, 110, 100]
                 )
 
+    def create_overlapping_files(self, symbol, end, frequency, condition):
+        start = self.timestamp_from
+        step = pd.Timedelta(minutes=frequency)
+        count = (end - start) // step
+        # Use the same three intervals for sparse coverage and its damaged variants.
+        offsets = (
+            range(count) if condition == "complete" else (0, count // 2, count - 1)
+        )
+        raw = pd.DataFrame(
+            [
+                self.get_random_trade(
+                    timestamp=start + index * step,
+                    price=Decimal(100 + index),
+                    notional=Decimal(1),
+                    tick_rule=1,
+                )
+                for index in offsets
+            ]
+        )
+        candles = raw[["timestamp", "notional"]].set_index("timestamp")
+        if condition == "aggregate_only":
+            frames = {"aggregated_trades": aggregate_trades(raw)}
+        else:
+            frames = {"raw_trades": raw.iloc[:1] if condition == "invalid" else raw}
+        (larger,) = TradeData.write(symbol, start, end, candles, **frames)
+        self.assertEqual(larger.ok, condition != "invalid")
+        if condition == "unknown":
+            larger.ok = None
+            larger.save(update_fields=["ok"])
+        if condition == "aggregate_only":
+            self.assertFalse(larger.raw_data.name)
+
+        finer = []
+        for index, timestamp in enumerate(raw.timestamp):
+            frame = raw.iloc[[index]]
+            finer.append(
+                TradeData.objects.create(
+                    symbol=symbol,
+                    timestamp=timestamp,
+                    frequency=frequency,
+                    ok=True,
+                    json_data={"candle": aggregate_candle(frame)},
+                    raw_data=TradeData.prepare_data(frame),
+                    aggregated_data=TradeData.prepare_data(aggregate_trades(frame)),
+                )
+            )
+        return larger, finer, raw
+
+    def damage_covering_file(self, larger, field, condition, raw):
+        stored = getattr(larger, field)
+        if condition == "missing":
+            stored.storage.delete(stored.name)
+            return
+
+        if condition == "corrupt":
+            content = b"PAR1truncated"
+        else:
+            frame = raw.iloc[:1] if condition == "incomplete" else raw.copy()
+            if condition == "misplaced":
+                frame.loc[1, "timestamp"] = frame.loc[0, "timestamp"]
+            if field == FileData.AGGREGATED:
+                frame = aggregate_trades(frame)
+            content = TradeData.prepare_data(frame).read()
+        with stored.storage.open(stored.name, "wb") as output:
+            output.write(content)
+            output.truncate()
+
+    def assert_cleanup_result(self, symbol, larger, finer, condition, damaged):
+        rows = list(TradeData.objects.filter(symbol=symbol))
+        fields = symbol.trade_data_fields
+        if condition in ("complete", "sparse"):
+            self.assertEqual(rows, [larger])
+            for field in fields:
+                self.assertEqual(len(rows[0].get_data_frame(field)), len(finer))
+                for row in finer:
+                    deleted = getattr(row, field)
+                    self.assertFalse(deleted.storage.exists(deleted.name))
+            return
+
+        expected = finer if condition == "missing" else [larger, *finer]
+        self.assertCountEqual(rows, expected)
+        for row in rows:
+            if row != larger:
+                self.assertTrue(row.ok)
+                for field in fields:
+                    self.assertFalse(row.get_data_frame(field).empty)
+                continue
+            for field in fields:
+                if condition == "corrupt" and field == damaged:
+                    with self.assertRaises((OSError, ValueError)):
+                        row.get_data_frame(field)
+                elif condition == "aggregate_only" and field == FileData.RAW:
+                    self.assertFalse(row.raw_data.name)
+                else:
+                    self.assertFalse(row.get_data_frame(field).empty)
+
     def test_overlap_cleanup_requires_validated_coverage_for_each_file_type(self):
-        for covering, frequency, count in (
-            (Frequency.HOUR, Frequency.MINUTE, 60),
-            (Frequency.DAY, Frequency.HOUR, 24),
-        ):
-            for condition in (
-                "complete",
-                "missing_raw",
-                "missing_aggregate",
-                "corrupt_raw",
-                "corrupt_aggregate",
-                "incomplete_raw",
-                "incomplete_aggregate",
-                "misplaced_raw",
-                "misplaced_aggregate",
-                "invalid",
-                "unknown",
-                "aggregate_only",
-            ):
-                with self.subTest(covering=covering, condition=condition):
-                    symbol = self.get_symbol(save_raw=True, save_aggregated=True)
-                    start = self.timestamp_from
-                    end = start + pd.Timedelta(minutes=covering)
-                    step = pd.Timedelta(minutes=frequency)
-                    raw = pd.DataFrame(
-                        [
-                            self.get_random_trade(
-                                timestamp=start + index * step, notional=Decimal(1)
-                            )
-                            for index in range(count)
-                        ]
-                    )
-                    candles = raw[["timestamp", "notional"]].set_index("timestamp")
-                    if condition == "aggregate_only":
-                        symbol.save_raw = False
-                    larger = TradeData.write(
-                        symbol,
-                        start,
-                        end,
-                        candles,
-                        raw_trades=raw.iloc[:1] if condition == "invalid" else raw,
-                    )[0]
-                    self.assertEqual(larger.ok, condition != "invalid")
-                    if condition == "unknown":
-                        larger.ok = None
-                        larger.save(update_fields=["ok"])
-                    if condition == "aggregate_only":
-                        self.assertFalse(larger.raw_data.name)
-                        symbol.save_raw = True
-                    finer = []
-                    for index in range(count):
-                        frame = raw.iloc[[index]]
-                        finer.append(
-                            TradeData.objects.create(
-                                symbol=symbol,
-                                timestamp=start + index * step,
-                                frequency=frequency,
-                                ok=True,
-                                json_data={"candle": aggregate_candle(frame)},
-                                raw_data=TradeData.prepare_data(frame),
-                                aggregated_data=TradeData.prepare_data(
-                                    aggregate_trades(frame)
-                                ),
-                            )
-                        )
-                    if condition in ("missing_raw", "missing_aggregate"):
-                        field = getattr(
-                            larger,
-                            FileData.RAW
-                            if condition == "missing_raw"
-                            else FileData.AGGREGATED,
-                        )
-                        field.storage.delete(field.name)
-                    if condition.startswith("corrupt_"):
-                        field = getattr(
-                            larger,
-                            FileData.RAW
-                            if condition == "corrupt_raw"
-                            else FileData.AGGREGATED,
-                        )
-                        with field.storage.open(field.name, "wb") as output:
-                            output.write(b"PAR1truncated")
-                            output.truncate()
-                    if condition.startswith(("incomplete_", "misplaced_")):
-                        field = getattr(
-                            larger,
-                            FileData.RAW
-                            if condition.endswith("raw")
-                            else FileData.AGGREGATED,
-                        )
-                        frame = (
-                            raw.copy()
-                            if condition.startswith("misplaced_")
-                            else raw.iloc[:1]
-                        )
-                        if condition.startswith("misplaced_"):
-                            frame.loc[count // 2, "timestamp"] = frame.loc[
-                                count // 2 - 1, "timestamp"
-                            ]
-                        if condition.endswith("aggregate"):
-                            frame = aggregate_trades(frame)
-                        with field.storage.open(field.name, "wb") as output:
-                            output.write(TradeData.prepare_data(frame).read())
-                            output.truncate()
-                    call_command(
-                        "clean_trade_data",
-                        "--code-name",
-                        symbol.code_name,
-                        "--date-from",
-                        start.strftime("%Y-%m-%d"),
-                        "--time-from",
-                        start.strftime("%H:%M"),
-                        "--date-to",
-                        end.strftime("%Y-%m-%d"),
-                        "--time-to",
-                        end.strftime("%H:%M"),
-                    )
-                    expected = (
-                        [larger]
-                        if condition == "complete"
-                        else finer
-                        if condition.startswith("missing_")
-                        else [larger, *finer]
-                    )
-                    rows = list(TradeData.objects.filter(symbol=symbol))
-                    self.assertCountEqual(
-                        [row.pk for row in rows], [row.pk for row in expected]
-                    )
-                    for row in rows:
-                        if row.pk != larger.pk:
-                            self.assertTrue(row.ok)
-                        for field in symbol.trade_data_fields:
-                            if getattr(row, field).name:
-                                if row.pk == larger.pk and condition == (
-                                    "corrupt_raw"
-                                    if field == FileData.RAW
-                                    else "corrupt_aggregate"
-                                ):
-                                    with self.assertRaises((OSError, ValueError)):
-                                        row.get_data_frame(field)
-                                    continue
-                                self.assertFalse(row.get_data_frame(field).empty)
-                    if condition == "complete":
-                        self.assertEqual(
-                            len(rows[0].get_data_frame(FileData.RAW)), count
-                        )
-                        for row in finer:
-                            for field in symbol.trade_data_fields:
-                                deleted = getattr(row, field)
-                                self.assertFalse(deleted.storage.exists(deleted.name))
+        partitions = (
+            (Frequency.HOUR, Frequency.MINUTE),
+            (Frequency.DAY, Frequency.HOUR),
+        )
+        cases = [
+            ("complete", None),
+            ("sparse", None),
+            ("invalid", None),
+            ("unknown", None),
+            ("aggregate_only", None),
+            *product(
+                ("missing", "corrupt", "incomplete", "misplaced"),
+                (FileData.RAW, FileData.AGGREGATED),
+            ),
+        ]
+        start = self.timestamp_from
+        for (covering, frequency), (condition, damaged) in product(partitions, cases):
+            with self.subTest(covering=covering, condition=condition, field=damaged):
+                symbol = self.get_symbol(save_raw=True, save_aggregated=True)
+                end = start + pd.Timedelta(minutes=covering)
+                larger, finer, raw = self.create_overlapping_files(
+                    symbol, end, frequency, condition
+                )
+                if damaged:
+                    self.damage_covering_file(larger, damaged, condition, raw)
+
+                call_command(
+                    "clean_trade_data",
+                    code_name=[symbol.code_name],
+                    date_from=start.strftime("%Y-%m-%d"),
+                    time_from=start.strftime("%H:%M"),
+                    date_to=end.strftime("%Y-%m-%d"),
+                    time_to=end.strftime("%H:%M"),
+                )
+                self.assert_cleanup_result(symbol, larger, finer, condition, damaged)
 
     def test_signed_partial_coverage_uses_exact_raw_intervals(self):
         symbol = self.get_symbol(save_raw=True)

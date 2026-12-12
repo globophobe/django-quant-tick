@@ -1,4 +1,3 @@
-import os
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -617,39 +616,40 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                 self.assertEqual(rows, [existing])
                 self.assertTrue(rows[0].ok)
 
-    def test_retry_raw_trade(self):
-        symbol = self.get_symbol(save_raw=True)
-        raw = self.get_raw(self.timestamp_from)
-        for i in range(2):
-            with self.captureOnCommitCallbacks(execute=True):
-                TradeData.write(
-                    symbol,
-                    self.timestamp_from,
-                    self.timestamp_to,
-                    pd.DataFrame([]),
-                    raw_trades=raw,
+    def test_retry_keeps_only_the_replacement_trade_file(self):
+        for field, folder, get_frame in (
+            (FileData.RAW, "raw", self.get_raw),
+            (FileData.AGGREGATED, "aggregated", self.get_aggregated),
+        ):
+            with self.subTest(field=field):
+                symbol = self.get_symbol(
+                    api_symbol=folder,
+                    save_raw=field == FileData.RAW,
+                    save_aggregated=field == FileData.AGGREGATED,
                 )
-        trade_data = TradeData.objects.all()
-        self.assertEqual(trade_data.count(), 1)
-        t = trade_data[0]
-        filename = Path(t.raw_data.name).name
-        self.assertRegex(
-            filename,
-            rf"^{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m-[0-9a-f]{{32}}\.parquet$",
-        )
+                frame = get_frame(self.timestamp_from)
+                for _ in range(2):
+                    with self.captureOnCommitCallbacks(execute=True):
+                        TradeData.write(
+                            symbol,
+                            self.timestamp_from,
+                            self.timestamp_to,
+                            pd.DataFrame(),
+                            **{f"{folder}_trades": frame},
+                        )
 
-        storage = t.raw_data.storage
-        path = Path("test-trades") / Path("/".join(t.symbol.upload_path)) / "raw"
-        p = str(path.resolve())
-
-        directories, _ = storage.listdir(p)
-        self.assertEqual(len(directories), 1)
-        directory = directories[0]
-        d = path / directory
-        _, files = storage.listdir(d)
-        self.assertEqual(len(files), 1)
-        fname = files[0]
-        self.assertEqual(filename, fname)
+                row = TradeData.objects.get(symbol=symbol)
+                stored = getattr(row, field)
+                filename = Path(stored.name).name
+                self.assertRegex(
+                    filename,
+                    rf"^{self.timestamp_from:%H%M}-1m-[0-9a-f]{{32}}\.parquet$",
+                )
+                path = Path("test-trades", *symbol.upload_path, folder)
+                directories, _ = stored.storage.listdir(str(path))
+                self.assertEqual(directories, [self.timestamp_from.date().isoformat()])
+                _, files = stored.storage.listdir(str(path / directories[0]))
+                self.assertEqual(files, [filename])
 
     def test_failed_replacement_preserves_validated_files_until_commit(self):
         original_save = TradeData.save
@@ -816,40 +816,6 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                         self.assertIn(replacement.file_token, current.name)
                         self.assertFalse(storage.exists(old.name))
                         self.assertFalse(replacement.get_data_frame(field).empty)
-
-    def test_retry_aggregated_trade(self):
-        symbol = self.get_symbol(save_aggregated=True)
-        aggregated = self.get_aggregated(self.timestamp_from)
-        for i in range(2):
-            with self.captureOnCommitCallbacks(execute=True):
-                TradeData.write(
-                    symbol,
-                    self.timestamp_from,
-                    self.timestamp_to,
-                    pd.DataFrame([]),
-                    aggregated_trades=aggregated,
-                )
-        trade_data = TradeData.objects.all()
-        self.assertEqual(trade_data.count(), 1)
-        t = trade_data[0]
-        _, filename = os.path.split(t.aggregated_data.name)
-        self.assertRegex(
-            filename,
-            rf"^{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m-[0-9a-f]{{32}}\.parquet$",
-        )
-
-        storage = t.aggregated_data.storage
-        path = Path("test-trades") / Path("/".join(t.symbol.upload_path)) / "aggregated"
-        p = str(path.resolve())
-
-        directories, _ = storage.listdir(p)
-        self.assertEqual(len(directories), 1)
-        directory = directories[0]
-        d = path / directory
-        _, files = storage.listdir(d)
-        self.assertEqual(len(files), 1)
-        fname = files[0]
-        self.assertEqual(filename, fname)
 
     def test_write_day_deletes_overlapping_hourly_and_minute_rows(self):
         symbol = self.get_symbol()
