@@ -267,6 +267,35 @@ class CleanupTransactionTest(TradeStorageTransactionTestCase):
                         storage.exists(getattr(replacement, field).name), not rollback
                     )
 
+    def test_unlinked_cleanup_preserves_replacement_during_storage_listing(self):
+        symbol = self.get_symbol(save_raw=True, save_aggregated=True)
+        start = self.timestamp_from
+        end = start + pd.Timedelta("1h")
+        raw = self.get_raw(start, price=Decimal(100), notional=Decimal(1), tick_rule=1)
+        candles = raw[["timestamp", "notional"]].set_index("timestamp")
+        original = TradeData.write(symbol, start, end, candles, raw_trades=raw)[0]
+        storage = original.raw_data.storage
+        listdir = storage.listdir
+        replacements = []
+
+        def replace_then_list(directory):
+            if not replacements:
+                replacements.extend(
+                    TradeData.write(symbol, start, end, candles, raw_trades=raw)
+                )
+            return listdir(directory)
+
+        with patch.object(storage, "listdir", side_effect=replace_then_list):
+            clean_unlinked_trade_data_files(symbol, start, end)
+
+        replacement = TradeData.objects.get(symbol=symbol)
+        self.assertEqual(replacements, [replacement])
+        self.assertTrue(replacement.ok)
+        for field in symbol.trade_data_fields:
+            stored = getattr(replacement, field)
+            self.assertTrue(stored.storage.exists(stored.name))
+            self.assertFalse(replacement.get_data_frame(field).empty)
+
     def test_cleanup_coordinates_with_uncommitted_uploads(self):
         for rollback in (False, True):
             with self.subTest(rollback=rollback):

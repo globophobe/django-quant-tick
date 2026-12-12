@@ -1,4 +1,3 @@
-from contextlib import ExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -6,7 +5,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from django.core.files.storage import InMemoryStorage
+from django.core.files.storage import default_storage
 from django.db import transaction
 from django.test import TestCase
 from storages.backends.gcloud import GoogleCloudStorage
@@ -15,7 +14,6 @@ from quant_tick.constants import Exchange, FileData, Frequency, SymbolType
 from quant_tick.controllers.iterators import TradeDataIterator
 from quant_tick.lib import get_min_time
 from quant_tick.models import TradeData
-from quant_tick.storage import clean_unlinked_trade_data_files
 
 from ..base import BaseWriteTradeDataTest
 
@@ -760,10 +758,8 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                     )
                     raise RuntimeError("outer rollback")
                 self.assertTrue(TradeData.objects.filter(pk=replacement.pk).exists())
-                self.assertFalse(replacement.get_data_frame(FileData.RAW).empty)
-                clean_unlinked_trade_data_files(
-                    symbol, self.timestamp_from, self.timestamp_to
-                )
+                for field in originals:
+                    self.assertFalse(replacement.get_data_frame(field).empty)
 
     def test_long_storage_paths_preserve_unique_replacement_files(self):
         naming = GoogleCloudStorage(file_overwrite=True)
@@ -778,21 +774,9 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                 )
                 symbol.code_name = "x" * length
                 symbol.save(update_fields=["code_name"])
-                storage = InMemoryStorage()
-                with ExitStack() as patches:
-                    patches.enter_context(
-                        patch.object(
-                            storage,
-                            "get_available_name",
-                            side_effect=naming.get_available_name,
-                        )
-                    )
-                    for field in symbol.trade_data_fields:
-                        patches.enter_context(
-                            patch.object(
-                                TradeData._meta.get_field(field), "storage", storage
-                            )
-                        )
+                with patch.object(
+                    default_storage, "get_available_name", naming.get_available_name
+                ):
                     original = TradeData.write(
                         symbol,
                         self.timestamp_from,
@@ -814,7 +798,7 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                         current = getattr(replacement, field)
                         self.assertNotEqual(current.name, old.name)
                         self.assertIn(replacement.file_token, current.name)
-                        self.assertFalse(storage.exists(old.name))
+                        self.assertFalse(default_storage.exists(old.name))
                         self.assertFalse(replacement.get_data_frame(field).empty)
 
     def test_write_day_deletes_overlapping_hourly_and_minute_rows(self):

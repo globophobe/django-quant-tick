@@ -1,4 +1,3 @@
-import shutil
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -198,7 +197,6 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
                     )
                 self.assertEqual(clean_trade_data_overlaps(symbol, start, end), 60)
                 self.assertEqual(TradeData.objects.get(symbol=symbol).pk, compacted.pk)
-                clean_unlinked_trade_data_files(symbol, start, end)
 
     def test_fileless_compaction_keeps_verified_minutes_until_repair_succeeds(self):
         for exchange in (Exchange.COINBASE, Exchange.BITFINEX):
@@ -411,44 +409,41 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
                 raise RuntimeError("boom")
             return original_delete(instance, *args, **kwargs)
 
-        try:
-            with (
-                patch.object(TradeData, "delete", new=fail_second_delete),
-                self.assertRaises(RuntimeError),
-            ):
-                convert_trade_data(
-                    symbol,
-                    queryset,
-                    timestamp_from,
-                    get_next_time(timestamp_from, value="1h"),
-                )
+        with (
+            patch.object(TradeData, "delete", new=fail_second_delete),
+            self.assertRaises(RuntimeError),
+        ):
+            convert_trade_data(
+                symbol,
+                queryset,
+                timestamp_from,
+                get_next_time(timestamp_from, value="1h"),
+            )
 
-            self.assertEqual(delete_calls, 2)
-            self.assertEqual(
-                TradeData.objects.filter(
-                    symbol=symbol,
-                    frequency=Frequency.MINUTE,
-                ).count(),
-                60,
-            )
-            self.assertFalse(
-                TradeData.objects.filter(
-                    symbol=symbol,
-                    frequency=Frequency.HOUR,
-                ).exists()
-            )
-            for storage, name in source_files:
-                self.assertTrue(storage.exists(name))
-            storage, source_name = source_files[0]
-            _, names = storage.listdir(str(Path(source_name).parent))
-            unlinked = set(names) - {Path(name).name for _, name in source_files}
-            self.assertEqual(len(unlinked), 1)
-            self.assertRegex(
-                unlinked.pop(),
-                rf"^{timestamp_from:%H%M}-{int(Frequency.HOUR)}m-[0-9a-f]{{32}}\.parquet$",
-            )
-        finally:
-            shutil.rmtree(Path("test-trades"), ignore_errors=True)
+        self.assertEqual(delete_calls, 2)
+        self.assertEqual(
+            TradeData.objects.filter(
+                symbol=symbol,
+                frequency=Frequency.MINUTE,
+            ).count(),
+            60,
+        )
+        self.assertFalse(
+            TradeData.objects.filter(
+                symbol=symbol,
+                frequency=Frequency.HOUR,
+            ).exists()
+        )
+        for storage, name in source_files:
+            self.assertTrue(storage.exists(name))
+        storage, source_name = source_files[0]
+        _, names = storage.listdir(str(Path(source_name).parent))
+        unlinked = set(names) - {Path(name).name for _, name in source_files}
+        self.assertEqual(len(unlinked), 1)
+        self.assertRegex(
+            unlinked.pop(),
+            rf"^{timestamp_from:%H%M}-{int(Frequency.HOUR)}m-[0-9a-f]{{32}}\.parquet$",
+        )
 
     def test_convert_trade_data_reserves_existing_target_before_upload(self):
         symbol = self.get_symbol()

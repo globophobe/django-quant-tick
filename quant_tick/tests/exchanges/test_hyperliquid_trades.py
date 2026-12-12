@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import httpx2
 import pandas as pd
 import time_machine
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
@@ -166,9 +166,6 @@ class HyperliquidWebSocketValidationTest(BaseWriteTradeDataTest, TestCase):
             self.assertTrue(row.has_data_frame(FileData.FILTERED))
 
 
-@override_settings(
-    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
-)
 @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test-key"})
 class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
     def setUp(self):

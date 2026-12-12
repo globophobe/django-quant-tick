@@ -1,5 +1,3 @@
-from unittest.mock import patch
-
 import pandas as pd
 from django.core.files.base import ContentFile
 from django.test import TestCase
@@ -146,40 +144,3 @@ class TradeCleanupTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(
             current.aggregated_data.storage.exists(current.aggregated_data.name)
         )
-
-    def test_unlinked_cleanup_preserves_replacement_during_storage_listing(self):
-        symbol = self.get_symbol(save_raw=True, save_aggregated=True)
-        start = get_min_time(self.timestamp_from, "1h")
-        end = start + pd.Timedelta("1h")
-        raw = self.get_raw(start)
-        candles = pd.DataFrame(
-            [{"timestamp": start, "notional": raw.notional.sum()}]
-        ).set_index("timestamp")
-        original = TradeData.write(symbol, start, end, candles, raw_trades=raw)[0]
-        storage = original.raw_data.storage
-        listdir = storage.listdir
-        replacements = []
-
-        def replace_then_list(directory):
-            if not replacements:
-                with self.captureOnCommitCallbacks(execute=True):
-                    replacements.extend(
-                        TradeData.write(symbol, start, end, candles, raw_trades=raw)
-                    )
-            return listdir(directory)
-
-        with (
-            patch.object(storage, "listdir", side_effect=replace_then_list),
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            clean_unlinked_trade_data_files(symbol, start, end)
-
-        replacement = TradeData.objects.get(symbol=symbol)
-        self.assertTrue(replacement.ok)
-        for field in symbol.trade_data_fields:
-            self.assertTrue(
-                getattr(replacement, field).storage.exists(
-                    getattr(replacement, field).name
-                )
-            )
-            self.assertFalse(replacement.get_data_frame(field).empty)

@@ -1,11 +1,9 @@
 import random
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
-from django.core.files.storage import default_storage
 from pandas import DataFrame
 
 from quant_tick.constants import Exchange, SymbolType
@@ -15,7 +13,7 @@ from quant_tick.lib import (
     get_min_time,
     volume_filter_with_time_window,
 )
-from quant_tick.models import Symbol, TradeData
+from quant_tick.models import Symbol
 
 
 class BaseRandomTradeTest:
@@ -131,8 +129,8 @@ class BaseSymbolTest:
 class BaseWriteTradeDataTest(BaseRandomTradeTest, BaseSymbolTest):
     def setUp(self):
         super().setUp()
-        self.file_cleanup = self.captureOnCommitCallbacks(execute=True)
-        self.file_cleanup.__enter__()
+        storage = {"BACKEND": "django.core.files.storage.InMemoryStorage"}
+        self.enterContext(self.settings(STORAGES={"default": storage}))
 
     def get_raw(
         self,
@@ -179,36 +177,3 @@ class BaseWriteTradeDataTest(BaseRandomTradeTest, BaseSymbolTest):
         return volume_filter_with_time_window(
             data_frame, min_volume=min_volume, window="1min"
         )
-
-    def tearDown(self):
-        self.file_cleanup.__exit__(None, None, None)
-        # Files
-        with self.captureOnCommitCallbacks(execute=True):
-            for obj in TradeData.objects.all():
-                obj.delete()
-        # Directories
-        test_path = Path("test-trades")
-        for obj in Symbol.objects.all():
-            upload_path = Path("/".join(obj.upload_path))
-            for file_data in ("raw", "aggregated", "filtered"):
-                file_path = Path(file_data)
-                p = test_path / upload_path / file_path
-                if p.exists():
-                    directories, _ = default_storage.listdir(str(p.resolve()))
-                    for directory in directories:
-                        default_storage.delete(p / directory)
-                    default_storage.delete(p)
-
-        for obj in Symbol.objects.all():
-            for index in reversed(range(2)):
-                idx = index + 2
-                p = test_path / Path("/".join(obj.upload_path[:idx]))
-                if p.exists():
-                    default_storage.delete(p)
-
-        for obj in Symbol.objects.all():
-            p = test_path / obj.exchange
-            if p.exists():
-                default_storage.delete(p)
-
-        default_storage.delete(test_path)

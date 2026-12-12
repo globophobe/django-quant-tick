@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 import time_machine
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import Exchange, FileData, Frequency, SymbolType
 from quant_tick.exchanges.api import api
@@ -485,9 +485,6 @@ class BybitTradesTest(SimpleTestCase):
         self.assertEqual(parsed.iloc[0]["notional"], Decimal("0.01"))
 
 
-@override_settings(
-    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
-)
 class BybitArchiveRecoveryTest(BaseWriteTradeDataTest, TestCase):
     def test_incomplete_archive_recovers_retained_websocket_when_candles_catch_up(self):
         start = datetime(2026, 7, 31, 1, tzinfo=UTC)
