@@ -19,7 +19,7 @@ class BaseDateCommand(BaseCommand):
 
 
 class BaseDateTimeCommand(BaseCommand):
-    """Base command with date and time range arguments."""
+    retry_help = None
 
     def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument("--date-to", type=str, default=None)
@@ -91,11 +91,9 @@ class BaseTradeDataCommand(BaseDateTimeCommand):
 
 
 class BaseTradeDataWithRetryCommand(BaseTradeDataCommand):
-    """Base trade-data command with a retry flag."""
-
     def add_arguments(self, parser: CommandParser) -> None:
         super().add_arguments(parser)
-        parser.add_argument("--retry", action="store_true")
+        parser.add_argument("--retry", action="store_true", help=self.retry_help)
 
     def handle(self, *args, **options) -> dict | None:
         kwargs = super().handle(*args, **options)
@@ -124,7 +122,7 @@ class BaseCandleCommand(BaseDateTimeCommand):
         parser.add_argument(
             "--symbol-type", type=SymbolType, choices=SymbolType.values, nargs="+"
         )
-        parser.add_argument("--retry", action="store_true")
+        parser.add_argument("--retry", action="store_true", help=self.retry_help)
 
     def handle(self, *args, **options) -> None:
         exchanges = options.get("exchange")

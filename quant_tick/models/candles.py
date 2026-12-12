@@ -3,14 +3,19 @@ import re
 from collections.abc import Callable, Generator, Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 
 import pandas as pd
 from django.db import models, transaction
+from django.db.models import F, OuterRef, Subquery
+from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 from polymorphic.models import PolymorphicModel
 
-from quant_tick.constants import FileData
+from quant_tick.constants import FileData, PartitionAction
+from quant_tick.controllers.candle_invalidation import CandleInvalidator
+from quant_tick.controllers.candles import CandleAggregator
 from quant_tick.lib import (
     aggregate_candle,
     filter_by_timestamp,
@@ -19,8 +24,8 @@ from quant_tick.lib import (
     get_next_cache,
     merge_cache,
     parse_datetime,
+    to_utc_datetime,
 )
-from quant_tick.lib.volume_brackets import parse_volume_brackets
 
 from .base import AbstractCodeName, BigDecimalField, JSONField
 from .trades import TradeData
@@ -29,12 +34,16 @@ logger = logging.getLogger(__name__)
 
 
 def camel_to_snake(value: str) -> str:
-    """Convert camelCase to snake_case."""
     return re.sub(r"(?<!^)(?=[A-Z])", "_", value).lower()
 
 
 class Candle(AbstractCodeName, PolymorphicModel):
-    """Base candle model with optional json_data.volume_brackets quote cutoffs."""
+    """A series built from one symbol's stored trades.
+
+    CandleAggregator coordinates each run. Subclasses choose the window or
+    threshold and which later candles depend on a corrected trade.
+    Optional volume_brackets in json_data are quote-value cutoffs.
+    """
 
     symbol = models.ForeignKey(
         "quant_tick.Symbol",
@@ -46,65 +55,81 @@ class Candle(AbstractCodeName, PolymorphicModel):
     json_data = JSONField(_("json data"), default=dict)
     is_active = models.BooleanField(_("active"), default=True)
 
-    def initialize(
-        self, timestamp_from: datetime, timestamp_to: datetime, retry: bool = False
-    ) -> tuple[datetime, datetime, dict]:
-        """Clamp the requested range to available trade and cache data."""
-        timestamp_range = self.symbol.clamp_timestamp_range(
-            timestamp_from, timestamp_to
-        )
-        if timestamp_range is None:
-            return timestamp_to, timestamp_to, {}
-        timestamp_from, timestamp_to = timestamp_range
-        # Is there a specific date from?
+    def clamp_timestamp_range(self, start, end):
+        bounds = self.symbol.clamp_timestamp_range(start, end)
+        if bounds is None:
+            return None
+        start, end = bounds
         if self.date_from:
-            min_timestamp_from = parse_datetime(self.date_from)
-            ts_from = max(timestamp_from, min_timestamp_from)
-        else:
-            ts_from = timestamp_from
-        # Is there a specific date to?
+            start = max(start, parse_datetime(self.date_from))
         if self.date_to:
-            max_timestamp_to = parse_datetime(self.date_to)
-            ts_to = min(timestamp_to, max_timestamp_to)
-        else:
-            ts_to = timestamp_to
-        # Does it have trade data?
-        first_trade = (
-            TradeData.objects.filter(symbol=self.symbol).only("timestamp").first()
-        )
-        if first_trade and ts_from < first_trade.timestamp:
-            ts_from = first_trade.timestamp
-        last_trade = (
+            end = min(end, parse_datetime(self.date_to))
+        return start, end
+
+    def initialize(
+        self,
+        timestamp_from: datetime,
+        timestamp_to: datetime,
+        retry: bool = False,
+        *,
+        max_gap: timedelta = timedelta(0),
+        run: CandleAggregator | None = None,
+    ) -> tuple[datetime, datetime, dict]:
+        """Resume from a checkpoint within the available trade history."""
+        bounds = self.clamp_timestamp_range(timestamp_from, timestamp_to)
+        if bounds is None:
+            return timestamp_to, timestamp_to, {}
+        start, end = bounds
+        first = run.history_anchor if run else self.get_history_anchor()
+        if first:
+            start = max(start, first[1])
+        last = (
             TradeData.objects.filter(symbol=self.symbol)
             .only("timestamp", "frequency")
             .last()
         )
-        if last_trade:
-            max_ts_to = min(
-                last_trade.timestamp + pd.Timedelta(f"{last_trade.frequency}min"),
-                ts_to,
-            )
-        else:
-            max_ts_to = ts_to
-        ts_to = min(max_ts_to, ts_to)
-        # Does it have a cache?
-        candle_cache = self.get_candle_cache(ts_from, ts_to, retry)
-        if candle_cache:
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
-            )
+        if last:
+            end = min(end, last.timestamp + timedelta(minutes=last.frequency))
+
+        cache = (
+            self.get_retry_cache(start, end)
+            if retry
+            else self.get_candle_cache(start, end)
+        )
+        if cache is None:
             if retry:
-                ts_from = self.get_retry_timestamp_from(ts_from, cache_end)
-            else:
-                # Gap: requested start is after cache end
-                if ts_from > cache_end:
-                    ts_from = ts_to  # Force no processing
-                else:
-                    ts_from = cache_end
-            data = candle_cache.json_data
-        else:
-            data = self.get_initial_cache(ts_from)
-        return ts_from, ts_to, data
+                start = self._uncached_retry_start(start, max_gap)
+            anchor = run.window_anchor if run else None
+            return start, end, self.get_initial_cache(start, anchor=anchor)
+
+        if run is not None and cache.frequency == 0:
+            run.restart = cache
+        cache_end = cache.timestamp + timedelta(minutes=cache.frequency)
+        data = cache.json_data
+        if not retry:
+            return cache_end, end, data
+
+        # A zero-length restart already fixes the invalidated boundary.
+        if cache.frequency:
+            cache_end, data = self.get_rollback_state(start, cache_end, data)
+        start = self.get_retry_timestamp_from(start, cache_end, max_gap=max_gap)
+        if data.get("next") or cache.frequency == 0:
+            start = min(start, cache_end)
+        return start, end, data
+
+    def _uncached_retry_start(self, start, max_gap):
+        first = (
+            CandleCache.objects.filter(candle=self)
+            .order_by("timestamp")
+            .values_list("timestamp", flat=True)
+            .first()
+        )
+        if first is None:
+            return start
+        # A compacted checkpoint only describes its terminal state.
+        return self.get_retry_timestamp_from(
+            start, min(start, first), max_gap=max_gap, cached=False
+        )
 
     def get_candle_cache(
         self,
@@ -112,43 +137,126 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
         retry: bool = False,
     ):
-        """Get candle cache."""
-        queryset = CandleCache.objects.filter(candle=self).only(
+        """Resume unfinished rollback state before later independent checkpoints."""
+        queryset = self.get_cache_queryset().only(
             "timestamp",
             "frequency",
             "json_data",
         )
+        restart = (
+            queryset.filter(
+                frequency=0,
+                timestamp__lte=timestamp_from if retry else timestamp_to,
+            )
+            .order_by("timestamp")
+            .first()
+        )
+        if restart is not None:
+            return restart
         if not retry:
             return (
                 queryset.filter(timestamp__lte=timestamp_to)
                 .order_by("-timestamp")
                 .first()
             )
-        for candle_cache in (
-            queryset.filter(timestamp__lte=timestamp_from)
-            .order_by("-timestamp")
-            .iterator()
-        ):
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
+        return (
+            queryset.filter(
+                timestamp__lte=timestamp_from, covered_until__lte=timestamp_from
             )
-            if cache_end <= timestamp_from:
-                return candle_cache
-        return None
+            .order_by("-timestamp")
+            .first()
+        )
 
-    def get_initial_cache(self, timestamp: datetime) -> dict:
-        """Hook for the initial cache state."""
+    def get_cache_queryset(self):
+        return CandleCache.objects.filter(candle=self).alias(
+            covered_until=CandleCache.end_expression()
+        )
+
+    def get_retry_cache(self, timestamp_from, timestamp_to):
+        """Select state that can resume before replacing dependent candle rows."""
+        return self.get_candle_cache(timestamp_from, timestamp_to, retry=True)
+
+    def get_initial_cache(self, timestamp: datetime, *, anchor=None) -> dict:
         return {}
 
     def get_retry_timestamp_from(
-        self, timestamp_from: datetime, cache_end: datetime
+        self,
+        timestamp_from: datetime,
+        cache_end: datetime,
+        *,
+        max_gap: timedelta = timedelta(0),
+        cached: bool = True,
     ) -> datetime:
-        """Return timestamp for retry."""
+        """Resume from the checkpoint end, even if it precedes the retry range."""
         return cache_end
 
-    def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
-        """Hook for per-slice cache updates."""
+    def get_cache_data(self, timestamp: datetime, data: dict, *, run=None) -> dict:
         return data
+
+    def get_rollback_state(self, timestamp, restart, data):
+        """Keep running state unless a configured reset already ended its period."""
+        return restart, data
+
+    def get_repair_state(self, timestamp, restart, data):
+        return self.get_rollback_state(timestamp, restart, data)
+
+    def get_source_timestamp_from(self, timestamp: datetime, data: dict) -> datetime:
+        pending = (data or {}).get("next", {})
+        return min(timestamp, parse_datetime(pending.get("timestamp", timestamp)))
+
+    def get_collection_range(self, timestamp_from, timestamp_to, retry, *, run=None):
+        return timestamp_from, timestamp_to
+
+    @staticmethod
+    def checkpoint_history_from(saved, first_timestamp, config):
+        """An adaptive series may skip warmup days before its first checkpoint."""
+        if saved is not None:
+            return parse_datetime(saved)
+        if config.get("moving_average_number_of_days"):
+            raise ValueError(
+                "Adaptive candle checkpoint is missing history_from. "
+                "Backfill its original requested start before collection."
+            )
+        return first_timestamp
+
+    def get_first_checkpoint(self):
+        """Return the first processed timestamp and original request start."""
+        first = (
+            CandleCache.objects.filter(candle=self)
+            .order_by("timestamp")
+            .values_list("timestamp", "json_data__history_from")
+            .first()
+        )
+        if first is None:
+            return None
+        timestamp, saved = first
+        return timestamp, self.checkpoint_history_from(saved, timestamp, self.json_data)
+
+    def get_history_from(self, timestamp_from, retry):
+        """Keep the original requested start, extending it on an earlier retry."""
+        first = self.get_first_checkpoint()
+        if first is not None:
+            _, saved = first
+            timestamp_from = min(timestamp_from, saved) if retry else saved
+        return self.clamp_history_from(timestamp_from)
+
+    def clamp_history_from(self, timestamp_from):
+        return max(
+            [timestamp_from]
+            + [
+                parse_datetime(date)
+                for date in (self.date_from, self.symbol.date_from)
+                if date is not None
+            ]
+        )
+
+    def get_history_anchor(self):
+        return (
+            TradeData.objects.filter(symbol=self.symbol)
+            .order_by("timestamp")
+            .values_list("pk", "timestamp")
+            .first()
+        )
 
     def get_incomplete_candle(
         self, timestamp: datetime, data: list, cache_data: dict
@@ -165,55 +273,79 @@ class Candle(AbstractCodeName, PolymorphicModel):
         *,
         max_gap: timedelta = timedelta(0),
     ) -> None:
-        """Aggregate observed trades, stopping at missing partitions by default.
-
-        Callbacks allow gaps up to max_gap; larger gaps stop iteration. Error
-        logs report both cases to Sentry. Cache endpoints record processed
-        partitions, not continuous coverage. Management commands remain strict.
-        """
-        parse_volume_brackets(self.json_data.get("volume_brackets"))
-        min_ts_from, max_ts_to, cache_data = self.initialize(
-            timestamp_from, timestamp_to, retry
+        """Resume from the last usable checkpoint using whole-minute bounds."""
+        CandleAggregator(self).run(
+            timestamp_from,
+            timestamp_to,
+            retry=retry,
+            assert_lease_owned=assert_lease_owned,
+            max_gap=max_gap,
         )
-        if retry:
-            timestamp_delete_from = self.get_retry_timestamp_delete_from(
-                min_ts_from, cache_data
+
+    @classmethod
+    def invalidate_from(cls, symbol, timestamp, timestamp_to):
+        """Roll back series affected by a historical trade write under the symbol lock."""
+        CandleInvalidator(cls, symbol).run(timestamp, timestamp_to)
+
+    @classmethod
+    def get_repair_candidates(cls, symbol, changed_from):
+        """Read only the history bounds of series processed past the change."""
+        latest = (
+            CandleCache.objects.filter(candle_id=OuterRef("pk"))
+            .order_by("-timestamp")
+            .annotate(covered_until=CandleCache.end_expression())
+            .values("covered_until")[:1]
+        )
+        first = CandleCache.objects.filter(candle_id=OuterRef("pk")).order_by(
+            "timestamp"
+        )
+        return (
+            cls.objects.non_polymorphic()
+            .alias(processed_until=Subquery(latest))
+            .filter(symbol=symbol, processed_until__gt=changed_from)
+            .annotate(
+                history_from=Subquery(first.values("json_data__history_from")[:1]),
+                first_timestamp=Subquery(first.values("timestamp")[:1]),
             )
-            with transaction.atomic():
-                if assert_lease_owned is not None:
-                    assert_lease_owned()
-                self.on_retry(
-                    min_ts_from,
-                    max_ts_to,
-                    timestamp_delete_from=timestamp_delete_from,
-                )
-        for ts_from, ts_to, trade_data in self.iter_all(
-            min_ts_from, max_ts_to, max_gap=max_gap
-        ):
-            trade_candle = self.get_trade_candle(ts_from, ts_to, trade_data)
-            df = (
-                pd.DataFrame([])
-                if trade_candle is not None
-                else self.get_data_frame(ts_from, ts_to, trade_data)
+            .values_list(
+                "pk",
+                "date_from",
+                "json_data",
+                "history_from",
+                "first_timestamp",
+                named=True,
             )
-            boundary_data, cache_data = self.get_incomplete_candle(
-                ts_from, [], cache_data
+        )
+
+    def delete_dependent_data(self, restart, timestamp_to, data):
+        """Stateful candles depend on every subsequent source partition."""
+        delete_from = self.get_retry_timestamp_delete_from(restart, data)
+        self.delete_cache_from_boundary(restart)
+        CandleData.objects.filter(candle=self, timestamp__gte=delete_from).delete()
+
+    def cache_revision(self):
+        return (
+            CandleCache.objects.filter(candle=self)
+            .order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+        )
+
+    def lock_for_update(self):
+        """Lock the base row shared by collection, invalidation and compaction."""
+        Candle.objects.non_polymorphic().select_for_update().only("pk").get(pk=self.pk)
+
+    def lock_for_write(self, revision):
+        self.lock_for_update()
+        if self.cache_revision() != revision:
+            raise RuntimeError(
+                "Candle state changed during aggregation; retry collection"
             )
-            cache_data = self.get_cache_data(ts_from, cache_data)
-            data, cache_data = self.aggregate(
-                ts_from,
-                ts_to,
-                df,
-                cache_data,
-                trade_candle=trade_candle,
-            )
-            with transaction.atomic():
-                if assert_lease_owned is not None:
-                    assert_lease_owned()
-                self.write_cache(ts_from, ts_to, cache_data)
-                self.write_data(ts_from, ts_to, boundary_data + data)
-            ts = ts_to.replace(tzinfo=None)
-            logger.info(f"Candle {self}: {ts}")
+
+    def prepare_retry_deletion(self, start, end, data, *, anchor=None):
+        """Capture the pending opening before aggregation advances the checkpoint."""
+        delete_from = self.get_retry_timestamp_delete_from(start, data)
+        return partial(self.on_retry, start, end, timestamp_delete_from=delete_from)
 
     def get_retry_timestamp_delete_from(
         self, timestamp_from: datetime, cache_data: dict | None
@@ -239,7 +371,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
         timestamp_delete_from: datetime | None = None,
     ) -> None:
-        """Delete cached and persisted candle rows before retrying."""
+        """Delete prior rows inside the prepared retry's replacement transaction."""
         timestamp_delete_from = timestamp_delete_from or timestamp_from
         with transaction.atomic():
             self.delete_overlapping_cache(timestamp_from, timestamp_to)
@@ -253,33 +385,29 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_to: datetime,
     ) -> list[int]:
         """Return cache ids overlapping the retry window."""
-        cache_ids = []
-        for candle_cache in (
-            CandleCache.objects.filter(candle=self, timestamp__lt=timestamp_to)
-            .only("id", "timestamp", "frequency")
-            .iterator()
-        ):
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
-            )
-            if cache_end > timestamp_from:
-                cache_ids.append(candle_cache.id)
-        return cache_ids
+        return list(
+            self.get_cache_queryset()
+            .filter(timestamp__lt=timestamp_to, covered_until__gt=timestamp_from)
+            .values_list("pk", flat=True)
+        )
 
     def get_cache_ids_from_boundary(self, timestamp_from: datetime) -> list[int]:
         """Return cache ids whose cached interval extends past timestamp_from."""
-        cache_ids = []
-        for candle_cache in (
-            CandleCache.objects.filter(candle=self)
-            .only("id", "timestamp", "frequency")
-            .iterator()
-        ):
-            cache_end = candle_cache.timestamp + pd.Timedelta(
-                f"{candle_cache.frequency}min"
-            )
-            if cache_end > timestamp_from:
-                cache_ids.append(candle_cache.id)
-        return cache_ids
+        caches = CandleCache.objects.filter(candle=self)
+        ids = list(
+            caches.filter(timestamp__gte=timestamp_from).values_list("pk", flat=True)
+        )
+        # Cache intervals do not overlap. Only the preceding positive-length
+        # interval can cross this boundary; use the series/timestamp index.
+        previous = (
+            caches.filter(timestamp__lt=timestamp_from, frequency__gt=0)
+            .order_by("-timestamp")
+            .values_list("pk", "timestamp", "frequency")
+            .first()
+        )
+        if previous and previous[1] + timedelta(minutes=previous[2]) > timestamp_from:
+            ids.append(previous[0])
+        return ids
 
     def delete_cache_from_boundary(self, timestamp_from: datetime) -> int:
         """Delete cache whose cached interval extends past timestamp_from."""
@@ -306,67 +434,78 @@ class Candle(AbstractCodeName, PolymorphicModel):
         deleted, _ = CandleCache.objects.filter(id__in=cache_ids).delete()
         return deleted
 
+    def has_saved_output(self, start, end):
+        return (
+            CandleData.objects.filter(
+                candle=self, timestamp__gte=start, timestamp__lt=end
+            ).exists()
+            or self.get_cache_queryset()
+            .filter(timestamp__lt=end, covered_until__gt=start)
+            .exists()
+        )
+
     def iter_all(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
         *,
         max_gap: timedelta = timedelta(0),
+        include_skipped: bool = False,
     ) -> Generator[tuple[datetime, datetime, TradeData], None, None]:
-        """Yield slices until a gap exceeds max_gap; zero preserves strict reads."""
-        max_ts_to = get_min_time(get_current_time(), value="1min")
-        ts_to = min(timestamp_to, max_ts_to)
-        if timestamp_from < ts_to:
-            queryset = (
-                TradeData.objects.overlapping(
-                    self.symbol,
-                    timestamp_from,
-                    ts_to,
-                    (1, 60, 1440),
-                )
-                .order_by("timestamp")
-                .only("timestamp", "frequency", *list(FileData))
+        """Clip trades to the requested range, stopping at the first excessive gap.
+
+        Collection needs even ineligible slices to check warmups and retry coverage.
+        Trade validation status never gates aggregation.
+        """
+        end = min(timestamp_to, get_min_time(get_current_time(), value="1min"))
+        if timestamp_from >= end:
+            return
+        queryset = (
+            TradeData.objects.overlapping(
+                self.symbol, timestamp_from, end, (1, 60, 1440)
             )
-            expected_from = timestamp_from
-            for obj in queryset.iterator(chunk_size=100):
-                obj_from = obj.timestamp
-                obj_to = obj.timestamp + pd.Timedelta(f"{obj.frequency}min")
-                if obj_to <= expected_from:
-                    continue
-                if obj_from > expected_from:
-                    if max_gap <= timedelta(0):
-                        logger.warning(
-                            "Candle %s stopped on TradeData gap: expected next timestamp %s but found %s",
-                            self,
-                            expected_from,
-                            obj_from,
-                        )
-                        break
-                    gap = obj_from - expected_from
-                    missing_minutes = gap.total_seconds() / 60
-                    oversized = gap > max_gap
-                    action = "stopped on oversized" if oversized else "skipping"
-                    logger.error(
-                        "Candle %s (%s %s) %s TradeData gap: %s to %s (%s missing minutes; limit %s)",
-                        self,
-                        self.symbol.exchange,
-                        self.symbol.api_symbol,
-                        action,
-                        expected_from,
-                        obj_from,
-                        missing_minutes,
-                        max_gap,
-                    )
-                    if oversized:
-                        break
-                # Clamp to requested range
-                td_from = max(obj_from, expected_from)
-                td_to = min(obj_to, ts_to, max_ts_to)
-                if td_from < td_to and self.can_aggregate(
-                    td_from, td_to, max_gap=max_gap
-                ):
-                    yield td_from, td_to, obj
-                expected_from = obj_to
+            .order_by("timestamp")
+            .only("timestamp", "frequency", *list(FileData))
+        )
+        expected = timestamp_from
+        for obj in queryset.iterator(chunk_size=100):
+            upper = min(obj.timestamp + timedelta(minutes=obj.frequency), end)
+            if upper <= expected:
+                continue
+            if obj.timestamp > expected and not self._allow_gap(
+                expected, obj.timestamp, max_gap
+            ):
+                break
+            lower = max(obj.timestamp, expected)
+            if lower < upper and (
+                include_skipped or self.can_aggregate(lower, upper, max_gap=max_gap)
+            ):
+                yield lower, upper, obj
+            expected = upper
+
+    def _allow_gap(self, start, end, max_gap):
+        if max_gap <= timedelta(0):
+            logger.warning(
+                "Candle %s stopped on TradeData gap: expected next timestamp %s but found %s",
+                self,
+                start,
+                end,
+            )
+            return False
+        gap = end - start
+        allowed = gap <= max_gap
+        logger.error(
+            "Candle %s (%s %s) %s TradeData gap: %s to %s (%s missing minutes; limit %s)",
+            self,
+            self.symbol.exchange,
+            self.symbol.api_symbol,
+            "skipping" if allowed else "stopped on oversized",
+            start,
+            end,
+            gap.total_seconds() / 60,
+            max_gap,
+        )
+        return allowed
 
     def get_data_frame(
         self,
@@ -387,19 +526,29 @@ class Candle(AbstractCodeName, PolymorphicModel):
         timestamp_from: datetime,
         timestamp_to: datetime,
         trade_data: TradeData,
+        *,
+        anchor=None,
     ) -> dict | None:
-        """Return a trade candle when this slice can use one."""
+        """Return a reusable partition summary or None to load the trade file."""
         return None
 
-    def can_aggregate(
+    def get_partition_action(
         self,
         timestamp_from: datetime,
         timestamp_to: datetime,
         *,
         max_gap: timedelta = timedelta(0),
-    ) -> bool:
-        """Whether this trade-data slice should be processed."""
-        return True
+        run: CandleAggregator | None = None,
+    ) -> PartitionAction:
+        return PartitionAction.AGGREGATE
+
+    def can_aggregate(
+        self, timestamp_from, timestamp_to, *, max_gap=timedelta(0), run=None
+    ):
+        action = self.get_partition_action(
+            timestamp_from, timestamp_to, max_gap=max_gap, run=run
+        )
+        return action is PartitionAction.AGGREGATE
 
     def aggregate(
         self,
@@ -413,13 +562,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         raise NotImplementedError
 
     def _preprocess_data(self, data_frame: DataFrame, cache_data: dict) -> DataFrame:
-        """Preprocess data before iteration. Override in mixins."""
         return data_frame
 
     def _aggregate_candle(
         self, df: DataFrame, timestamp: datetime | None = None
     ) -> dict:
-        """Aggregate one candle payload from a trade slice."""
         return aggregate_candle(
             df,
             timestamp=timestamp,
@@ -429,7 +576,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
 
     def _merge_cache(self, prev: dict, curr: dict) -> dict:
-        """Hook for merging cached candle state into a finished candle."""
         return merge_cache(prev, curr)
 
     def _get_next_cache(
@@ -438,7 +584,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         cache_data: dict,
         timestamp: datetime | None = None,
     ) -> dict:
-        """Hook for building the next incomplete-cache payload."""
         return get_next_cache(
             df,
             cache_data,
@@ -448,6 +593,15 @@ class Candle(AbstractCodeName, PolymorphicModel):
             volume_brackets=self.json_data.get("volume_brackets"),
         )
 
+    def write_restart(self, timestamp, data):
+        """Mark a resumption point without claiming any processed minutes."""
+        CandleCache.objects.filter(
+            candle=self, timestamp=timestamp, frequency=0
+        ).delete()
+        return CandleCache.objects.create(
+            candle=self, timestamp=timestamp, frequency=0, json_data=data
+        )
+
     def write_cache(
         self,
         timestamp_from: datetime,
@@ -455,18 +609,22 @@ class Candle(AbstractCodeName, PolymorphicModel):
         data: dict | None = None,
         data_frame: DataFrame | None = None,
     ) -> None:
-        """Replace cache rows in the requested window."""
+        """Record whole minutes of progress. Zero is reserved for restart markers."""
+        span_minutes, remainder = divmod(
+            timestamp_to - timestamp_from, timedelta(minutes=1)
+        )
+        if span_minutes < 1 or remainder:
+            raise ValueError("Candle checkpoints must span one or more whole minutes.")
         with transaction.atomic():
             queryset = CandleCache.objects.filter(
                 candle=self, timestamp__gte=timestamp_from, timestamp__lt=timestamp_to
             )
             queryset.delete()
-            span_minutes = int((timestamp_to - timestamp_from).total_seconds() / 60)
             CandleCache.objects.create(
                 candle=self,
                 timestamp=timestamp_from,
                 frequency=span_minutes,
-                json_data=data,
+                json_data=data or {},
             )
 
     def write_data(
@@ -527,7 +685,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
 
 class CandleCache(models.Model):
-    """Cached incomplete candle state keyed by covered minutes."""
+    """State at the end of a processed interval.
+
+    A zero-minute row marks where to restart after a repair. It contributes
+    no coverage and takes precedence over later independent checkpoints.
+    """
 
     candle = models.ForeignKey(
         "quant_tick.Candle", related_name="data", on_delete=models.CASCADE
@@ -536,21 +698,32 @@ class CandleCache(models.Model):
     frequency = models.PositiveIntegerField(_("frequency"), db_index=True)
     json_data = JSONField(_("json data"), default=dict)
 
+    @staticmethod
+    def end_expression():
+        """Compute the exclusive end from the start and duration in minutes."""
+        return F("timestamp") + models.ExpressionWrapper(
+            Cast("frequency", models.IntegerField()) * timedelta(minutes=1),
+            output_field=models.DurationField(),
+        )
+
     class Meta:
         db_table = "quant_tick_candle_cache"
         ordering = ("timestamp",)
+        indexes = (
+            models.Index(
+                fields=["candle", "timestamp"], name="candle_cache_series_time"
+            ),
+        )
         verbose_name = verbose_name_plural = _("candle cache")
 
 
 class CandleDataManager(models.Manager):
-    """Manager for constructing candle rows from aggregated data."""
-
     def from_data(self, candle: Candle, data: dict) -> "CandleData":
         """Build one CandleData row from aggregated candle output."""
         remaining = dict(data)
         kwargs = {
             "candle": candle,
-            "timestamp": remaining.pop("timestamp"),
+            "timestamp": to_utc_datetime(remaining.pop("timestamp")),
             "extra_data": {},
         }
         for key in list(remaining):
@@ -563,7 +736,7 @@ class CandleDataManager(models.Manager):
 
 
 class CandleData(models.Model):
-    """Stored aggregated candle row."""
+    """One aggregated candle, including any configured metrics in extra_data."""
 
     DATA_FIELDS = (
         "open",
@@ -576,7 +749,6 @@ class CandleData(models.Model):
         "buy_notional",
         "ticks",
         "buy_ticks",
-        "realized_variance",
         "incomplete",
     )
 
@@ -594,9 +766,6 @@ class CandleData(models.Model):
     buy_notional = BigDecimalField(_("buy notional"))
     ticks = models.PositiveIntegerField(_("ticks"))
     buy_ticks = models.PositiveIntegerField(_("buy ticks"))
-    realized_variance = BigDecimalField(
-        _("realized variance"),
-    )
     incomplete = models.BooleanField(_("incomplete"), default=False)
     extra_data = JSONField(_("extra data"), default=dict)
     objects = CandleDataManager()

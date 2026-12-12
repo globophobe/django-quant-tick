@@ -5,7 +5,7 @@ import pandas as pd
 from pandas import DataFrame
 
 from quant_tick.exchanges.binance.api import get_binance_api_response
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
 
 from .constants import API_URL
 
@@ -56,12 +56,25 @@ def get_binance_futures_funding_interval(api_symbol: str) -> timedelta:
     """Get Binance Futures funding interval."""
     symbol = str(api_symbol).strip().upper()
     rows = get_binance_funding_response(f"{API_URL}/fundingInfo")
+    if not isinstance(rows, list):
+        raise TypeError("Binance funding metadata must be a list")
+    if any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("symbol"), str)
+        or not item["symbol"].strip()
+        for item in rows
+    ):
+        raise ValueError("Binance funding override lacks its market symbol")
     matching = [item for item in rows if item.get("symbol") == symbol]
     if not matching:
         return BINANCE_DEFAULT_FUNDING_INTERVAL
+    if len(matching) != 1:
+        raise ValueError(f"Binance funding interval is ambiguous for {symbol}.")
 
     try:
-        hours = int(matching[0]["fundingIntervalHours"])
+        hours = funding_integer(
+            matching[0]["fundingIntervalHours"], field="Funding interval"
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Binance funding interval is invalid for {symbol}.") from exc
     if hours <= 0:
@@ -81,21 +94,31 @@ def binance_futures_funding(
     if timestamp_to <= timestamp_from:
         return BinanceFuturesFunding.empty_frame(columns)
 
-    cursor = timestamp_from
+    cursor, fetch_to = BinanceFuturesFunding.fetch_window(
+        timestamp_from, timestamp_to, interval=funding_interval
+    )
     rows = []
-    while cursor < timestamp_to:
+    while cursor < fetch_to:
         url = (
             f"{API_URL}/fundingRate"
             f"?symbol={str(api_symbol).strip()}"
             f"&startTime={format_binance_funding_timestamp(cursor)}"
-            f"&endTime={format_binance_funding_timestamp(timestamp_to)}"
+            f"&endTime={format_binance_funding_timestamp(fetch_to) - 1}"
             f"&limit={BINANCE_FUNDING_MAX_RESULTS}"
         )
         data = get_binance_funding_response(url)
+        if not isinstance(data, list):
+            raise TypeError("Binance funding must be a list")
+        for item in data:
+            if (
+                item.get("symbol", str(api_symbol).strip().upper())
+                != str(api_symbol).strip().upper()
+            ):
+                raise ValueError("Binance funding returned an unexpected market")
         if not data:
             break
         rows.extend(data)
-        last_time = max(int(item["fundingTime"]) for item in data)
+        last_time = max(funding_integer(item["fundingTime"]) for item in data)
         next_cursor = pd.to_datetime(last_time + 1, unit="ms", utc=True).to_pydatetime()
         if next_cursor <= cursor:
             break
@@ -109,7 +132,7 @@ def binance_futures_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["fundingTime"]) for item in rows],
+                [funding_integer(item["fundingTime"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

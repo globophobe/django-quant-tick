@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from itertools import pairwise
 
 from pandas import DataFrame
 
@@ -36,6 +37,7 @@ def get_bybit_fetch_resolution(
         minutes
         for minutes in CANDLE_RESOLUTIONS_BY_MINUTES
         if target_minutes % minutes == 0
+        and (minutes != 10080 or target_minutes == minutes)
     ]
     if not candidates:
         raise ValueError(f"Unsupported Bybit candle resolution: {resolution}")
@@ -111,11 +113,24 @@ def fetch_bybit_candles(
             interval,
             category,
         )
-        page = result.get("list", [])
+        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+            raise TypeError("Bybit candles must contain a list")
+        if (
+            result.get("symbol", str(api_symbol).strip().upper())
+            != str(api_symbol).strip().upper()
+        ):
+            raise ValueError("Bybit candles returned an unexpected market")
+        if result.get("category", category) != category:
+            raise ValueError("Bybit candles returned an unexpected category")
+        page = result["list"]
         if not page:
             break
 
+        page_times = []
         for candle in page:
+            if isinstance(candle[0], bool):
+                raise TypeError("Bybit candle timestamp must be numeric, not Boolean")
+            page_times.append(int(candle[0]))
             if category == "inverse":
                 quote_volume = candle[5]
                 base_volume = candle[6]
@@ -137,7 +152,11 @@ def fetch_bybit_candles(
                 }
             )
 
-        oldest_ms = int(page[-1][0])
+        if any(not start_ms <= value <= cursor_end_ms for value in page_times):
+            raise ValueError("Bybit candle pagination returned rows outside its window")
+        if any(later > earlier for earlier, later in pairwise(page_times)):
+            raise ValueError("Bybit candle pagination is not ordered newest first")
+        oldest_ms = page_times[-1]
         if oldest_ms <= start_ms:
             break
         next_end_ms = oldest_ms - 1
@@ -147,7 +166,13 @@ def fetch_bybit_candles(
 
     if not rows:
         return _empty_candles()
-    return candles_to_data_frame(timestamp_from, timestamp_to, rows)
+    venue = Exchange.BYBIT if category == "spot" else f"bybit-{category}"
+    return candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        rows,
+        source=(venue, api_symbol, f"{source_minutes}m"),
+    )
 
 
 def bybit_candles(

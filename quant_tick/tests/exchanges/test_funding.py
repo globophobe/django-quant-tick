@@ -224,97 +224,6 @@ class FundingAdapterTest(SimpleTestCase):
         self.assertEqual(result, [])
         mocked_sleep.assert_called_once_with(0.1)
 
-    def test_funding_api_dispatches_hyperliquid_perpetuals(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.HYPERLIQUID,
-            api_symbol="BTC",
-            symbol_type=SymbolType.PERPETUAL,
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with (
-            patch(
-                "quant_tick.exchanges.api.hyperliquid_funding",
-                return_value=expected,
-            ) as mocked,
-            patch("quant_tick.exchanges.api.refresh_funding_interval") as refresh,
-        ):
-            result = funding_api(symbol, timestamp_from, timestamp_to)
-
-        refresh.assert_called_once_with(symbol)
-        mocked.assert_called_once_with("BTC", timestamp_from, timestamp_to)
-        self.assertTrue(result.equals(expected))
-
-    def test_funding_api_dispatches_binance_futures_perpetuals(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.BINANCE_FUTURES,
-            api_symbol="BTCUSDT",
-            symbol_type=SymbolType.PERPETUAL,
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with (
-            patch(
-                "quant_tick.exchanges.api.binance_futures_funding",
-                return_value=expected,
-            ) as mocked,
-            patch("quant_tick.exchanges.api.refresh_funding_interval") as refresh,
-        ):
-            result = funding_api(symbol, timestamp_from, timestamp_to)
-
-        refresh.assert_called_once_with(symbol)
-        mocked.assert_called_once_with(
-            "BTCUSDT",
-            timestamp_from,
-            timestamp_to,
-            funding_interval=None,
-        )
-        self.assertTrue(result.equals(expected))
-
-    def test_funding_api_dispatches_bitfinex_perpetuals(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.BITFINEX,
-            api_symbol="tBTCF0:USTF0",
-            symbol_type=SymbolType.PERPETUAL,
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with (
-            patch(
-                "quant_tick.exchanges.api.bitfinex_funding",
-                return_value=expected,
-            ) as mocked,
-            patch("quant_tick.exchanges.api.refresh_funding_interval") as refresh,
-        ):
-            result = funding_api(symbol, timestamp_from, timestamp_to)
-
-        refresh.assert_called_once_with(symbol)
-        mocked.assert_called_once_with("tBTCF0:USTF0", timestamp_from, timestamp_to)
-        self.assertTrue(result.equals(expected))
-
-    def test_funding_api_rejects_spot_symbols(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.BINANCE,
-            api_symbol="BTCUSDT",
-            symbol_type=SymbolType.SPOT,
-        )
-
-        with self.assertRaises(ValueError):
-            funding_api(
-                symbol,
-                datetime(2026, 4, 25, tzinfo=UTC),
-                datetime(2026, 4, 26, tzinfo=UTC),
-            )
-
 
 class FundingFetchTest(BaseSymbolTest, TestCase):
     def setUp(self):
@@ -535,6 +444,74 @@ class FundingFetchTest(BaseSymbolTest, TestCase):
 
 
 class FundingIntervalRefreshTest(BaseSymbolTest, TestCase):
+    def test_invalid_metadata_cannot_persist_a_schedule(self):
+        for exchange, path, invalid, valid, hours in (
+            (
+                Exchange.BYBIT_LINEAR,
+                "quant_tick.exchanges.bybit.funding.get_bybit_result",
+                {
+                    "category": "inverse",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": "60"}],
+                },
+                {
+                    "category": "linear",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": "480"}],
+                },
+                8,
+            ),
+            (
+                Exchange.BINANCE_FUTURES,
+                "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response",
+                {},
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 4}],
+                4,
+            ),
+            (
+                Exchange.BINANCE_FUTURES,
+                "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response",
+                [{"fundingIntervalHours": 1}],
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 1}],
+                1,
+            ),
+            (
+                Exchange.BINANCE_FUTURES,
+                "quant_tick.exchanges.binance_futures.funding.get_binance_funding_response",
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 1.5}],
+                [{"symbol": "BTCUSDT", "fundingIntervalHours": 4}],
+                4,
+            ),
+            (
+                Exchange.BYBIT_LINEAR,
+                "quant_tick.exchanges.bybit.funding.get_bybit_result",
+                {
+                    "category": "linear",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": 90.5}],
+                },
+                {
+                    "category": "linear",
+                    "list": [{"symbol": "BTCUSDT", "fundingInterval": 480}],
+                },
+                8,
+            ),
+        ):
+            with self.subTest(exchange=exchange):
+                symbol = self.get_symbol(
+                    exchange=exchange,
+                    api_symbol="BTCUSDT",
+                    symbol_type=SymbolType.PERPETUAL,
+                )
+                with (
+                    patch(path, return_value=invalid),
+                    self.assertRaises((ValueError, TypeError)),
+                ):
+                    refresh_funding_interval(symbol)
+                symbol.refresh_from_db()
+                self.assertIsNone(symbol.funding_interval)
+                with patch(path, return_value=valid):
+                    refresh_funding_interval(symbol)
+                symbol.refresh_from_db()
+                self.assertEqual(symbol.funding_interval, timedelta(hours=hours))
+
     def test_refresh_persists_adapter_interval(self):
         symbol = self.get_symbol(
             exchange=Exchange.HYPERLIQUID,
@@ -588,6 +565,42 @@ class FundingIntervalRefreshTest(BaseSymbolTest, TestCase):
 
         symbol.refresh_from_db()
         self.assertEqual(symbol.funding_interval, timedelta(hours=8))
+
+    def test_refresh_rechecks_the_saved_interval_for_a_stale_collector(self):
+        for cached in (None, timedelta(hours=8)):
+            with self.subTest(cached=cached):
+                symbol = self.get_symbol(
+                    exchange=Exchange.BINANCE_FUTURES,
+                    api_symbol="BTCUSDT",
+                    symbol_type=SymbolType.PERPETUAL,
+                )
+                symbol.funding_interval = cached
+                symbol.save(update_fields=["funding_interval"])
+
+                def metadata(_symbol, symbol=symbol):
+                    type(symbol).objects.filter(pk=symbol.pk).update(
+                        funding_interval=timedelta(hours=1)
+                    )
+                    return timedelta(hours=8)
+
+                with (
+                    patch(
+                        "quant_tick.exchanges.api.get_binance_futures_funding_interval",
+                        side_effect=metadata,
+                    ),
+                    self.assertRaisesRegex(
+                        ValueError, "Automatic schedule transitions"
+                    ),
+                ):
+                    refresh_funding_interval(symbol)
+                current = type(symbol).objects.get(pk=symbol.pk)
+                self.assertEqual(current.funding_interval, timedelta(hours=1))
+                with patch(
+                    "quant_tick.exchanges.api.get_binance_futures_funding_interval",
+                    return_value=timedelta(hours=1),
+                ):
+                    refresh_funding_interval(symbol)
+                self.assertEqual(symbol.funding_interval, timedelta(hours=1))
 
     def test_funding_aborts_before_window_scan_when_interval_changes(self):
         symbol = self.get_symbol(

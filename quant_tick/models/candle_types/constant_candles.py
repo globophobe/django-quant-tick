@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 from django.db import transaction
@@ -6,22 +6,22 @@ from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
 from quant_tick.constants import Frequency
+from quant_tick.lib import parse_datetime
 
-from ..candles import Candle, CandleData
+from ..candles import Candle, CandleCache, CandleData
+from ..trades import TradeData
 
 
 class ConstantCandle(Candle):
-    """Constant-threshold candles.
+    """Close a candle when its running total reaches target_value.
 
-    These candles close when cumulative ticks, volume, or notional reaches
-    `target_value`. Example: a volume candle with `target_value=10_000`
-    closes each time 10,000 units trade.
-
-    Optional `cache_reset` settings restart the running total on calendar
-    day, week, month, quarter, or year boundaries.
+    The total measures ticks, quote volume or physical quantity. The trade
+    that crosses the threshold belongs entirely to the closing candle.
+    A calendar reset emits any unfinished candle before starting a new
+    total for the day, week, month, quarter or year.
     """
 
-    def get_initial_cache(self, timestamp: datetime) -> dict:
+    def get_initial_cache(self, timestamp: datetime, *, anchor=None) -> dict:
         cache = {}
         if "cache_reset" in self.json_data:
             cache["date"] = timestamp.date()
@@ -30,25 +30,23 @@ class ConstantCandle(Candle):
 
     @classmethod
     def get_cache_reset_period(cls, timestamp: date, cache_reset: object) -> object:
+        """Return the first date in the configured reset period."""
         if cache_reset in (Frequency.DAY, Frequency.DAY.value):
             return timestamp
         if cache_reset in (Frequency.WEEK, Frequency.WEEK.value):
-            iso = timestamp.isocalendar()
-            return iso.year, iso.week
+            return timestamp - timedelta(days=timestamp.weekday())
 
         token = str(cache_reset).strip().lower().replace("_", "-")
         if token in ("day", "daily", "1d"):
             return timestamp
         if token in ("week", "weekly", "1w"):
-            iso = timestamp.isocalendar()
-            return iso.year, iso.week
+            return timestamp - timedelta(days=timestamp.weekday())
         if token in ("month", "monthly", "1mo"):
-            return timestamp.year, timestamp.month
+            return timestamp.replace(day=1)
         if token in ("quarter", "quarterly", "1q"):
-            quarter = ((timestamp.month - 1) // 3) + 1
-            return timestamp.year, quarter
+            return timestamp.replace(month=((timestamp.month - 1) // 3) * 3 + 1, day=1)
         if token in ("year", "yearly", "annual", "annually", "1y"):
-            return timestamp.year
+            return timestamp.replace(month=1, day=1)
         return None
 
     @staticmethod
@@ -59,11 +57,78 @@ class ConstantCandle(Candle):
             return value
         return None
 
-    def get_cache_data(self, timestamp: datetime, data: dict) -> dict:
+    def get_cache_data(self, timestamp: datetime, data: dict, *, run=None) -> dict:
         """Reset cache at configured calendar boundaries."""
         if self.should_reset_cache(timestamp, data):
             data = self.get_initial_cache(timestamp)
         return data
+
+    def get_rollback_state(self, timestamp, restart, data):
+        """Consume remaining prior-period trades before resetting running totals."""
+        if self.should_reset_cache(timestamp, data):
+            boundary = parse_datetime(
+                self.get_cache_reset_period(
+                    timestamp.date(), self.json_data["cache_reset"]
+                )
+            )
+            if TradeData.objects.overlapping(
+                self.symbol, restart, boundary, (1, 60, 1440)
+            ).exists():
+                return restart, data
+            pending = data.get("next")
+            if (
+                pending
+                and not CandleData.objects.filter(
+                    candle=self, timestamp=pending["timestamp"], incomplete=True
+                ).exists()
+            ):
+                # Let the normal boundary flush emit the still-open prior period.
+                return boundary, data
+            restart = boundary
+            data = self.get_initial_cache(restart)
+        return restart, data
+
+    def get_retry_timestamp_delete_from(self, timestamp_from, cache_data):
+        if self.should_reset_cache(timestamp_from, cache_data or {}):
+            return timestamp_from
+        return super().get_retry_timestamp_delete_from(timestamp_from, cache_data)
+
+    def get_retry_cache(self, timestamp_from, timestamp_to):
+        cache = super().get_retry_cache(timestamp_from, timestamp_to)
+        latest_pending = None
+        while cache is not None:
+            restart = cache.timestamp + timedelta(minutes=cache.frequency)
+            restart, data = self.get_rollback_state(
+                timestamp_from, restart, cache.json_data
+            )
+            pending = data.get("next")
+            if not pending or self.should_reset_cache(restart, data):
+                break
+            opening = parse_datetime(pending["timestamp"])
+            matches = list(
+                CandleData.objects.filter(candle=self, timestamp=opening).values_list(
+                    "pk", flat=True
+                )[:2]
+            )
+            if not matches:
+                break
+            if len(matches) == 1:
+                if latest_pending is None:
+                    latest_pending = (
+                        CandleCache.objects.filter(candle=self)
+                        .order_by("-timestamp")
+                        .values_list("json_data__next", flat=True)
+                        .first()
+                    ) or {}
+                if (
+                    not latest_pending.get("timestamp")
+                    or parse_datetime(latest_pending["timestamp"]) != opening
+                ):
+                    # The one saved bar is this pending candle's later completion.
+                    break
+            # A separate completed bar shares this opening, so rebuild it too.
+            cache = super().get_retry_cache(opening, timestamp_to)
+        return cache
 
     def should_reset_cache(self, timestamp: datetime, data: dict) -> bool:
         """Whether cache_reset requires a new running total."""
@@ -105,7 +170,6 @@ class ConstantCandle(Candle):
                     cache_data["sample_value"] = 0
                     start = index + 1
 
-        # Cache incomplete candle
         is_last_row = start == len(data_frame)
         if not is_last_row:
             df = data_frame.iloc[start:]

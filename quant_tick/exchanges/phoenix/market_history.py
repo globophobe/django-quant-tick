@@ -40,10 +40,11 @@ def phoenix_market_history(
 ) -> DataFrame:
     """Fetch completed hourly open-interest buckets, retaining gaps.
 
-    Phoenix reports base-asset quantity; quote value is quantity times the
-    accompanying mark price. Its bucket-start timestamp can precede the sampled
-    state, so an observation is available only after that hour closes. Preserve
-    the venue's slot and prices alongside the interval-start convention. An
+    Preserve venue prices and quantities; quote value is quantity times the
+    accompanying mark price. Basis is unavailable when spot is zero. Its
+    bucket-start timestamp can precede the sampled state, so an observation is
+    available only after that hour closes. Preserve the venue's slot and prices
+    alongside the interval-start convention. An
     optional Solana endpoint enriches each hour with validated trade flows;
     incomplete RPC evidence raises and leaves existing observations untouched.
     The collector supplies position_history to reconstruct hour-end cohorts and
@@ -92,12 +93,7 @@ def phoenix_market_history(
                 field: Decimal(str(point[field]))
                 for field in ("open_interest", "mark_price", "spot_price")
             }
-            if (
-                not all(value.is_finite() for value in quantities.values())
-                or quantities["open_interest"] < 0
-                or quantities["mark_price"] <= 0
-                or quantities["spot_price"] <= 0
-            ):
+            if not all(value.is_finite() for value in quantities.values()):
                 raise ValueError(
                     "Phoenix market stats have invalid quantities or prices"
                 )
@@ -110,9 +106,10 @@ def phoenix_market_history(
                 "single_open_interest": quantities["open_interest"],
                 "open_interest_basis": "one_sided_positions",
                 "mark_spot_basis_bps": (
-                    quantities["mark_price"] / quantities["spot_price"] - 1
-                )
-                * 10000,
+                    (quantities["mark_price"] / quantities["spot_price"] - 1) * 10000
+                    if quantities["spot_price"] != 0
+                    else None
+                ),
                 "slot": point["slot"],
                 "market_history_interval": MARKET_HISTORY_INTERVAL,
                 "market_history_source": "rest",

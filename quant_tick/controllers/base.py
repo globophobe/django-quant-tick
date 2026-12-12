@@ -8,7 +8,7 @@ from quant_tick.constants import TradeDataRetry
 
 
 class BaseController:
-    """Base controller for exchange trade and candle ingestion."""
+    """Collect one symbol over a requested range, one slice at a time."""
 
     def __init__(
         self,
@@ -19,7 +19,6 @@ class BaseController:
         retry: TradeDataRetry = False,
         verbose: bool = True,
     ) -> None:
-        """Store the controller inputs for one symbol and time range."""
         self.symbol = symbol
         self.timestamp_from = timestamp_from
         self.timestamp_to = timestamp_to
@@ -29,7 +28,6 @@ class BaseController:
 
     @property
     def log_format(self) -> str:
-        """Log format string for progress messages."""
         symbol = str(self.symbol)
         return f"{symbol}: {{timestamp}}"
 

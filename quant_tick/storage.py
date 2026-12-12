@@ -1,25 +1,23 @@
 import datetime
 import logging
-import warnings
 from collections.abc import Callable
+from functools import partial
+from itertools import groupby
 from pathlib import Path
 
 import pandas as pd
-from django.db import close_old_connections, transaction
+from django.db import transaction
 from django.db.models import Count, Q, QuerySet
-from django.db.models.functions import TruncDate, TruncHour
+from django.db.models.functions import TruncHour
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import FileData, Frequency
 from quant_tick.lib import (
-    aggregate_candle,
     get_existing,
     get_min_time,
-    get_next_time,
     has_timestamps,
-    is_decimal_close,
     iter_timeframe,
-    merge_cache,
+    parse_datetime,
 )
 from quant_tick.models import Candle, CandleCache, Symbol, TradeData
 from quant_tick.models.trades import (
@@ -27,9 +25,12 @@ from quant_tick.models.trades import (
     upload_filtered_data_to,
     upload_raw_data_to,
 )
+from quant_tick.services.trade_compaction import TradeCompactor
+from quant_tick.services.trade_coverage import has_matching_trade_coverage
 
 logger = logging.getLogger(__name__)
 
+# Keep compacted partitions outside the one-hour automatic retry window.
 COMPACT_RECENT_DELAY = pd.Timedelta("2h")
 
 
@@ -43,68 +44,57 @@ def convert_candle_cache_to_daily(
 ) -> None:
     """Convert candle cache, by minute or hour, to daily.
 
-    * Convert, from past to present, in order.
+    Visit only days containing subdaily rows, including old rebuilt days.
+    Recheck full-day coverage under the same candle lock as collection before
+    replacing the current cache rows. Preserve the earliest history start even
+    when a clipped retry extended it without rewriting the terminal checkpoint.
     """
-    candle_cache = CandleCache.objects.filter(candle=candle)
-    last_daily_cache = (
-        candle_cache.filter(frequency=Frequency.DAY)
-        .only("timestamp")
-        .order_by("-timestamp")
-        .first()
+    candidates = (
+        CandleCache.objects.filter(candle=candle, frequency__lt=Frequency.DAY)
+        .order_by("timestamp")
+        .values("timestamp", "frequency")
     )
-    if last_daily_cache:
-        hourly_or_minute_cache = candle_cache.filter(
-            timestamp__lt=last_daily_cache.timestamp, frequency__lt=Frequency.DAY
-        )
-        unique_dates = (
-            hourly_or_minute_cache.annotate(date=TruncDate("timestamp"))
-            .values("date")
-            .annotate(unique=Count("date"))
-        )
-        if unique_dates.count() <= 1:
-            timestamp_from = last_daily_cache.timestamp
-        else:
-            timestamp_from = hourly_or_minute_cache.only("timestamp").first().timestamp
-    else:
-        any_cache = candle_cache.only("timestamp").first()
-        if any_cache:
-            timestamp_from = any_cache.timestamp
-        else:
-            timestamp_from = None
-    if timestamp_from:
-        timestamp_to = candle_cache.only("timestamp").last().timestamp
-        for daily_ts_from, daily_ts_to in iter_timeframe(
-            get_min_time(timestamp_from, value="1d"),
-            get_next_time(timestamp_to, value="1d"),
-            value="1d",
-        ):
-            delta = daily_ts_to - daily_ts_from
-            total_minutes = delta.total_seconds() / Frequency.HOUR
-            if total_minutes == Frequency.DAY:
-                target_cache = CandleCache.objects.filter(
-                    candle=candle,
-                    timestamp__gte=daily_ts_from,
-                    timestamp__lt=daily_ts_to,
-                    frequency__lt=Frequency.DAY,
-                )
-                existing = get_existing(target_cache.values("timestamp", "frequency"))
-                if has_timestamps(daily_ts_from, daily_ts_to, existing):
-                    with transaction.atomic():
-                        if assert_lease_owned is not None:
-                            assert_lease_owned()
-                        daily_cache, _created = CandleCache.objects.get_or_create(
-                            candle=candle,
-                            timestamp=daily_ts_from,
-                            frequency=Frequency.DAY,
-                        )
-                        daily_cache.json_data = (
-                            target_cache.order_by("-timestamp").first().json_data
-                        )
-                        daily_cache.save()
-                        target_cache.delete()
-                    logger.info(
-                        _("Converted {date} to daily").format(date=daily_ts_from.date())
-                    )
+    for daily_ts_from, rows in groupby(
+        candidates.iterator(), key=lambda row: get_min_time(row["timestamp"], "1d")
+    ):
+        daily_ts_to = daily_ts_from + pd.Timedelta("1d")
+        if not has_timestamps(daily_ts_from, daily_ts_to, get_existing(rows)):
+            continue
+        with transaction.atomic():
+            if assert_lease_owned is not None:
+                assert_lease_owned()
+            candle.lock_for_update()
+            target_cache = CandleCache.objects.filter(
+                candle=candle,
+                timestamp__gte=daily_ts_from,
+                timestamp__lt=daily_ts_to,
+                frequency__lt=Frequency.DAY,
+            )
+            current = list(target_cache.order_by("timestamp"))
+            existing = get_existing(
+                {"timestamp": row.timestamp, "frequency": row.frequency}
+                for row in current
+            )
+            if not has_timestamps(daily_ts_from, daily_ts_to, existing):
+                continue
+            daily_cache, _created = CandleCache.objects.get_or_create(
+                candle=candle,
+                timestamp=daily_ts_from,
+                frequency=Frequency.DAY,
+            )
+            daily_cache.json_data = dict(current[-1].json_data)
+            starts = [
+                row.json_data["history_from"]
+                for row in current
+                if row.json_data.get("history_from") is not None
+            ]
+            if starts:
+                daily_cache.json_data["history_from"] = min(map(parse_datetime, starts))
+            else:
+                daily_cache.json_data.pop("history_from", None)
+            daily_cache.save()
+            target_cache.delete()
+        logger.info(_("Converted {date} to daily").format(date=daily_ts_from.date()))
 
 
 def convert_trade_data_to_daily(
@@ -113,9 +103,9 @@ def convert_trade_data_to_daily(
     timestamp_to: datetime.datetime,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Convert trade data by minute, or hourly, to daily.
+    """Compact complete hours before checking each day for full coverage.
 
-    * Convert any order.
+    A day can combine newly compacted hours with previously stored ones.
     """
     queryset = TradeData.objects.filter(
         symbol=symbol, frequency__in=(Frequency.MINUTE, Frequency.HOUR)
@@ -133,7 +123,6 @@ def convert_trade_data_to_daily(
         for daily_ts_from, daily_ts_to in iter_timeframe(
             timestamp_from, timestamp_to, value="1d", reverse=True
         ):
-            # First, convert any complete hours of minute data to hourly.
             minute_trade_data = queryset.filter(
                 timestamp__gte=daily_ts_from,
                 timestamp__lt=daily_ts_to,
@@ -162,7 +151,6 @@ def convert_trade_data_to_daily(
                         assert_lease_owned=assert_lease_owned,
                     )
 
-            # Then, convert hourly to daily if complete.
             hourly_trade_data = queryset.filter(
                 timestamp__gte=daily_ts_from,
                 timestamp__lt=daily_ts_to,
@@ -195,165 +183,15 @@ def convert_trade_data(
     timestamp_to: datetime.datetime,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Convert trade data."""
-    objs = list(trade_data)
-    delta = timestamp_to - timestamp_from
-    frequency = int(delta.total_seconds() / 60)
-    assert frequency in (Frequency.HOUR, Frequency.DAY)
-    first = objs[0]
-
-    prepared_files = {}
-    candle_df = None
-    trade_candles = [
-        dict(obj.json_data["candle"])
-        for obj in objs
-        if obj.json_data is not None and "candle" in obj.json_data
-    ]
-    for file_data in symbol.trade_data_fields:
-        data_frames = {
-            obj: obj.get_data_frame(file_data)
-            for obj in objs
-            if getattr(obj, file_data).name
-        }
-
-        if len(data_frames):
-            # Ignore: The behavior of DataFrame concatenation with empty or
-            # all-NA entries is deprecated.
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=FutureWarning)
-                df = pd.concat(data_frames.values())
-
-            key = (
-                "notional"
-                if file_data in (FileData.RAW, FileData.AGGREGATED)
-                else "totalNotional"
-            )
-            expected = sum(getattr(frame, key).sum() for frame in data_frames.values())
-            actual = df[key].sum()
-            assert is_decimal_close(expected, actual)
-
-            df.reset_index(inplace=True)
-            if len(df):
-                prepared_files[file_data] = TradeData.prepare_data(df)
-                if file_data in (
-                    FileData.RAW,
-                    FileData.AGGREGATED,
-                    FileData.FILTERED,
-                ):
-                    candle_df = df
-
-    json_data = None
-    if len(trade_candles) == len(objs) and trade_candles:
-        candle = trade_candles[0]
-        for payload in trade_candles[1:]:
-            candle = merge_cache(candle, dict(payload))
-        json_data = {"candle": candle}
-    elif candle_df is not None:
-        candle = aggregate_candle(
-            candle_df,
-            min_volume_exponent=1,
-            min_notional_exponent=1,
-        )
-        json_data = {"candle": candle}
-
-    validation_states = {obj.ok for obj in objs}
-    if False in validation_states:
-        validation_state = False
-    elif None in validation_states:
-        validation_state = None
-    else:
-        validation_state = True
-
-    target = TradeData(
-        symbol=symbol,
-        timestamp=first.timestamp,
-        uid=first.uid,
-        frequency=frequency,
-        ok=validation_state,
-        json_data=json_data,
-    )
-    source_state = {
-        obj.pk: (
-            obj.timestamp,
-            obj.frequency,
-            obj.uid,
-            obj.raw_data.name,
-            obj.aggregated_data.name,
-            obj.filtered_data.name,
-            obj.json_data,
-            obj.ok,
-        )
-        for obj in objs
-    }
-    target_names = {
-        target._meta.get_field(str(file_data)).generate_filename(
-            target,
-            prepared.name,
-        )
-        for file_data, prepared in prepared_files.items()
-    }
-    source_names = {
-        getattr(obj, file_data).name
-        for obj in objs
-        for file_data in FileData
-        if getattr(obj, file_data).name
-    }
-    if target_names & source_names:
-        raise RuntimeError("Compacted target file conflicts with a source file.")
-
-    # Reading source files can leave the connection idle long enough to be dropped.
-    close_old_connections()
-    if assert_lease_owned is not None:
-        assert_lease_owned()
-    with transaction.atomic():
-        locked_objs = list(
-            TradeData.objects.select_for_update().filter(pk__in=source_state)
-        )
-        locked_state = {
-            obj.pk: (
-                obj.timestamp,
-                obj.frequency,
-                obj.uid,
-                obj.raw_data.name,
-                obj.aggregated_data.name,
-                obj.filtered_data.name,
-                obj.json_data,
-                obj.ok,
-            )
-            for obj in locked_objs
-        }
-        if locked_state != source_state:
-            raise RuntimeError("TradeData changed during compaction.")
-        if assert_lease_owned is not None:
-            assert_lease_owned()
-
-        target.save(force_insert=True)
-        update_fields = []
-        for file_data, prepared in prepared_files.items():
-            getattr(target, file_data).save(prepared.name, prepared, save=False)
-            update_fields.append(str(file_data))
-        if assert_lease_owned is not None:
-            assert_lease_owned()
-        if update_fields:
-            target.save(update_fields=update_fields)
-
-        for obj in locked_objs:
-            obj._skip_signal = True
-            obj.delete()
-
-    logger.info(
-        _("Converted {timestamp_from} {timestamp_to} to {frequency}").format(
-            timestamp_from=timestamp_from,
-            timestamp_to=timestamp_to,
-            frequency="daily" if frequency == Frequency.DAY else "hourly",
-        )
-    )
+    """Compact one complete hour or day from the supplied trade partitions."""
+    compactor = TradeCompactor(symbol, trade_data, assert_lease_owned)
+    compactor.run(timestamp_from, timestamp_to)
 
 
 def clean_trade_data_with_non_existing_files(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> None:
-    """Clean trade data with non-existing files."""
+    """Clean missing-file rows in the same half-open range as the other passes."""
     logger.info(_("Checking objects with non existent files"))
 
     fields = symbol.trade_data_fields
@@ -369,7 +207,7 @@ def clean_trade_data_with_non_existing_files(
         .exclude(exclude)
         .filter(
             timestamp__gte=timestamp_from,
-            timestamp__lte=timestamp_to,
+            timestamp__lt=timestamp_to,
         )
         .only("timestamp", *fields)
     )
@@ -400,83 +238,72 @@ def clean_trade_data_with_non_existing_files(
 def clean_unlinked_trade_data_files(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> None:
-    """Clean unlinked trade data files."""
+    """Remove orphan files after the enclosing database transaction commits.
+
+    A rollback can restore references hidden by an uncommitted replacement, so
+    defer both reference discovery and deletion until those references are final.
+    """
+    transaction.on_commit(
+        partial(_clean_unlinked_trade_data_files, symbol, timestamp_from, timestamp_to)
+    )
+
+
+def _clean_unlinked_trade_data_files(
+    symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
+) -> None:
+    """Scan stored day directories even after their last database row was deleted.
+
+    List files before taking the writers' symbol lock, then recheck references
+    for the whole day. Current symbol settings do not retire historical files.
+    """
     logger.info(_("Checking unlinked trade data files"))
-
-    fields = symbol.trade_data_fields
-    if not fields:
+    if timestamp_from >= timestamp_to:
         return
-
-    trade_data = TradeData.objects.filter(symbol=symbol).only(
-        *fields,
-        "timestamp",
-        "frequency",
-    )
-    t = trade_data.filter(
-        timestamp__gte=timestamp_from,
-        timestamp__lte=timestamp_to,
-    )
-
+    trade_data = TradeData.objects.filter(symbol=symbol).only(*FileData, "timestamp")
     deleted = 0
-    checked_days = 0
-    scanned_files = 0
-    mapping = {
-        k: v
-        for k, v in {
-            FileData.RAW: upload_raw_data_to,
-            FileData.AGGREGATED: upload_aggregated_data_to,
-            FileData.FILTERED: upload_filtered_data_to,
-        }.items()
-        if k in fields
-    }
-    if t.exists():
-        min_timestamp_from = t.first().timestamp
-        timestamp_from = max(timestamp_from, min_timestamp_from)
-        last = t.last()
-        max_timestamp_to = last.timestamp + pd.Timedelta(minutes=last.frequency)
-        timestamp_to = min(timestamp_to, max_timestamp_to)
-        next_progress_year = timestamp_from.year + 1
-        for daily_timestamp_from, daily_timestamp_to in iter_timeframe(
-            timestamp_from, timestamp_to, value="1d"
-        ):
-            checked_days += 1
-            directory_timestamp_from = get_min_time(
-                daily_timestamp_from,
-                "1d",
+    for file_data, upload_to in (
+        (FileData.RAW, upload_raw_data_to),
+        (FileData.AGGREGATED, upload_aggregated_data_to),
+        (FileData.FILTERED, upload_filtered_data_to),
+    ):
+        dummy = TradeData(
+            symbol=symbol, timestamp=timestamp_from, frequency=Frequency.MINUTE
+        )
+        storage = getattr(dummy, file_data).storage
+        parent = Path(upload_to(dummy, "dummy.parquet")).parent.parent
+        try:
+            directories, _files = storage.listdir(parent)
+        except FileNotFoundError:
+            continue
+        for name in sorted(directories):
+            try:
+                date = datetime.date.fromisoformat(name)
+            except ValueError:
+                continue
+            start = datetime.datetime.combine(
+                date, datetime.time.min, tzinfo=datetime.UTC
             )
-            directory_timestamp_to = directory_timestamp_from + pd.Timedelta("1d")
-            for file_data, upload_to in mapping.items():
+            end = start + datetime.timedelta(days=1)
+            if start >= timestamp_to or end <= timestamp_from:
+                continue
+            directory = parent / name
+            try:
+                _directories, filenames = storage.listdir(directory)
+            except FileNotFoundError:
+                continue
+            with TradeData.storage_transaction(symbol):
                 expected_files = {
                     Path(getattr(obj, file_data).name).name
                     for obj in trade_data.exclude(**{file_data: ""}).filter(
-                        timestamp__gte=directory_timestamp_from,
-                        timestamp__lt=directory_timestamp_to,
+                        timestamp__gte=start,
+                        timestamp__lt=end,
                     )
                 }
-
-                dummy = TradeData(
-                    symbol=symbol,
-                    timestamp=directory_timestamp_from,
-                    frequency=Frequency.MINUTE,
-                )
-                storage = getattr(dummy, file_data).storage
-                directory = Path(upload_to(dummy, "dummy.parquet")).parent
-                __, filenames = storage.listdir(directory)
-                scanned_files += len(filenames)
-
-                should_delete = [
-                    filename for filename in filenames if filename not in expected_files
-                ]
-                for filename in should_delete:
-                    storage.delete(Path(directory) / filename)
-                    deleted += 1
-
-            if daily_timestamp_to.year >= next_progress_year:
-                logger.info(
-                    f"{symbol!s}: checked {next_progress_year - 1}, {checked_days} items, "
-                    f"deleted {deleted} items"
-                )
-                next_progress_year = daily_timestamp_to.year + 1
+                for filename in filenames:
+                    if filename not in expected_files:
+                        storage.delete(directory / filename)
+                        deleted += 1
+    logger.info(f"{symbol!s}: deleted {deleted} unlinked trade files")
 
 
 def _clean_overlapping_trade_data_rows(
@@ -501,12 +328,67 @@ def _clean_overlapping_trade_data_rows(
             )
             next_progress_year += 1
 
-        deleted += TradeData.objects.cleanup(
-            symbol,
-            row.timestamp,
-            row.timestamp + coverage_delta,
-            cleanup_frequency,
-        )
+        with TradeData.storage_transaction(symbol):
+            covering = (
+                TradeData.objects.select_for_update()
+                .filter(
+                    pk=row.pk,
+                    symbol=symbol,
+                    timestamp=row.timestamp,
+                    frequency=row.frequency,
+                )
+                .first()
+            )
+            if covering is None or covering.ok is not True:
+                continue
+            finer = list(
+                TradeData.objects.overlapping(
+                    symbol,
+                    row.timestamp,
+                    row.timestamp + coverage_delta,
+                    cleanup_frequency,
+                )
+            )
+            if not finer:
+                continue
+            files = (getattr(covering, field) for field in FileData)
+            if any(
+                field.name and not field.storage.exists(field.name) for field in files
+            ):
+                continue
+            if any(
+                not getattr(covering, field).name
+                and any(getattr(item, field).name for item in finer)
+                for field in FileData
+            ):
+                continue
+            try:
+                if not has_matching_trade_coverage(covering, finer):
+                    logger.warning(
+                        "Incomplete covering TradeData %s; preserving finer partitions",
+                        covering.pk,
+                    )
+                    continue
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                ArithmeticError,
+            ):
+                logger.warning(
+                    "Cannot verify covering TradeData %s; preserving finer partitions",
+                    covering.pk,
+                    exc_info=True,
+                )
+                continue
+            deleted += TradeData.objects.cleanup(
+                symbol,
+                row.timestamp,
+                row.timestamp + coverage_delta,
+                cleanup_frequency,
+            )
 
     return deleted
 
@@ -514,18 +396,25 @@ def _clean_overlapping_trade_data_rows(
 def clean_trade_data_overlaps(
     symbol: Symbol, timestamp_from: datetime.datetime, timestamp_to: datetime.datetime
 ) -> int:
-    """Delete lower-frequency rows already covered by higher-frequency TradeData."""
+    """Delete finer rows only under validated coverage for every stored file type.
+
+    Recheck the covering row under lock. Covering files must preserve each finer
+    file's ordered observations regardless of validation status, as well as its
+    verified summary. Fileless coverage must also preserve recorded prices.
+    Disjoint hourly and minute summaries combine as one coverage; overlapping
+    summaries must agree before deleting either observation.
+    """
     logger.info(_("Checking overlapping trade data rows"))
 
     daily_rows = list(
         TradeData.objects.overlapping(
             symbol, timestamp_from, timestamp_to, Frequency.DAY
-        ).only("timestamp")
+        ).only("timestamp", "frequency")
     )
     hourly_rows = list(
         TradeData.objects.overlapping(
             symbol, timestamp_from, timestamp_to, Frequency.HOUR
-        ).only("timestamp")
+        ).only("timestamp", "frequency")
     )
 
     deleted = _clean_overlapping_trade_data_rows(

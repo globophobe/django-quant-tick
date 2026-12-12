@@ -4,10 +4,12 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
     iter_chunks,
     parse_fixed_resolution_minutes,
+    parse_trade_count,
     resample_candles,
 )
 
@@ -31,6 +33,7 @@ def phoenix_candles(
         minutes for minutes in CANDLE_RESOLUTIONS_BY_MINUTES if target % minutes == 0
     )
     interval = pd.Timedelta(minutes=source)
+    timeframe = CANDLE_RESOLUTIONS_BY_MINUTES[source]
     fields = {
         "open": "open",
         "high": "high",
@@ -50,14 +53,20 @@ def phoenix_candles(
         data = get_phoenix_response(
             f"/v1/candles/{api_symbol.strip().upper()}",
             {
-                "timeframe": CANDLE_RESOLUTIONS_BY_MINUTES[source],
+                "timeframe": timeframe,
                 "startTime": to_millis(start),
                 "endTime": to_millis(end) - 1,
                 "enableExternalSource": "false",
             },
         )
+        if not isinstance(data, list):
+            raise TypeError("Phoenix candles must be a list")
         for candle in data:
+            if isinstance(candle["time"], bool):
+                raise TypeError("Phoenix candle timestamp must be numeric, not Boolean")
             timestamp = datetime.fromtimestamp(candle["time"] / 1000, tz=UTC)
+            if timestamp >= end or timestamp + interval <= start:
+                raise ValueError("Phoenix candle response exceeds its requested window")
             if not start <= timestamp < end or timestamp + interval > timestamp_to:
                 continue
             if candle.get("externalSource"):
@@ -71,14 +80,24 @@ def phoenix_candles(
                         else None
                         for name, key in fields.items()
                     },
-                    "trades": candle.get("tradeCount"),
+                    "trades": parse_trade_count(
+                        candle.get("tradeCount"), venue="Phoenix"
+                    ),
                 }
             )
     if not rows:
         return DataFrame(columns=["timestamp", *fields, "trades"]).set_index(
             "timestamp"
         )
-    frame = candles_to_data_frame(timestamp_from, timestamp_to, rows, reverse=False)
+    frame = DataFrame(rows)
+    frame["trades"] = pd.Series([row["trades"] for row in rows], dtype=object)
+    frame = candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        frame,
+        reverse=False,
+        source=(Exchange.PHOENIX, api_symbol, timeframe),
+    )
     if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
         raise ValueError("Phoenix candle timestamps are not strictly increasing")
     if source == target:

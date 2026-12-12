@@ -1,6 +1,5 @@
 from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import patch
 
 import pandas as pd
 import time_machine
@@ -9,92 +8,64 @@ from django.test import TestCase
 from quant_tick.constants import Frequency
 from quant_tick.models import CandleCache, CandleData, TradeData
 
-from ..base import BaseHourIteratorTest, BaseMinuteIteratorTest
 from .base import BaseTimeBasedCandleTest
 
 
-@time_machine.travel(datetime(2009, 1, 4, tzinfo=UTC), tick=False)
-@patch(
-    "quant_tick.models.candles.get_current_time",
-    return_value=datetime(2009, 1, 4, 0, 3, tzinfo=UTC),
-)
-class TimeBasedMinuteFrequencyCandleTest(
-    BaseMinuteIteratorTest,
-    BaseTimeBasedCandleTest,
-    TestCase,
-):
-    window = "1min"
+class AggregationWindowCases(BaseTimeBasedCandleTest):
+    def setUp(self):
+        super().setUp()
+        self.step = pd.Timedelta(self.window)
 
-    def test_one_candle_from_trade_in_the_first_minute(self, mock_get_current_time):
-        filtered = self.get_filtered(self.timestamp_from)
-        self.write_trade_data(self.timestamp_from, self.one_minute_from_now, filtered)
-        self.candle.candles(self.timestamp_from, self.one_minute_from_now)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 1)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
+    def test_retry_preserves_the_single_candle_and_checkpoint(self):
+        start = self.timestamp_from
+        end = start + self.step
+        self.write_trade_data(start, end, self.get_filtered(start))
+        self.candle.candles(start, end)
+        original = list(self.candle.get_candle_data())
+        self.assertEqual([bar["timestamp"] for bar in original], [start])
 
-    def test_one_candle_from_trade_in_the_first_minute_with_retry(
-        self, mock_get_current_time
-    ):
-        filtered = self.get_filtered(self.timestamp_from)
-        self.write_trade_data(self.timestamp_from, self.one_minute_from_now, filtered)
-        for i in range(2):
-            self.candle.candles(
-                self.timestamp_from,
-                self.one_minute_from_now,
-                retry=bool(i),
-            )
+        self.candle.candles(start, end, retry=True)
+        self.assertEqual(list(self.candle.get_candle_data()), original)
         self.assertEqual(CandleCache.objects.count(), 1)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 1)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
 
-    def test_two_candles_from_trades_in_the_first_and_second_minute(
-        self, mock_get_current_time
-    ):
-        filtered_1 = self.get_filtered(
-            self.timestamp_from,
-            price=Decimal(5),
-            notional=Decimal(1),
-            tick_rule=1,
-        )
-        self.write_trade_data(self.timestamp_from, self.one_minute_from_now, filtered_1)
-        filtered_2 = self.get_filtered(
-            self.one_minute_from_now,
-            price=Decimal(6),
-            notional=Decimal(2),
-            tick_rule=-1,
-        )
-        self.write_trade_data(
-            self.one_minute_from_now, self.two_minutes_from_now, filtered_2
-        )
-        self.candle.candles(self.timestamp_from, self.two_minutes_from_now)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 2)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
-        self.assertEqual(candle_data[1].timestamp, self.one_minute_from_now)
+    def test_adjacent_partitions_produce_separate_candles(self):
+        first = self.timestamp_from
+        second = first + self.step
+        for start, price, size, side in ((first, 5, 1, 1), (second, 6, 2, -1)):
+            frame = self.get_filtered(
+                start, price=Decimal(price), notional=Decimal(size), tick_rule=side
+            )
+            self.write_trade_data(start, start + self.step, frame)
 
-    def test_two_candles_from_trades_in_first_and_third_minute(
-        self, mock_get_current_time
-    ):
-        filtered_1 = self.get_filtered(self.timestamp_from)
-        self.write_trade_data(self.timestamp_from, self.one_minute_from_now, filtered_1)
+        self.candle.candles(first, second + self.step)
+        self.assertEqual(
+            [(bar["timestamp"], bar["close"]) for bar in self.candle.get_candle_data()],
+            [(first, 5), (second, 6)],
+        )
+
+    def test_empty_partition_keeps_the_next_candle_on_schedule(self):
+        start = self.timestamp_from
+        third = start + 2 * self.step
+        self.write_trade_data(start, start + self.step, self.get_filtered(start))
         TradeData.objects.create(
             symbol=self.symbol,
-            timestamp=self.timestamp_from + pd.Timedelta("1min"),
-            frequency=Frequency.MINUTE,
+            timestamp=start + self.step,
+            frequency=self.step // pd.Timedelta("1min"),
         )
-        filtered_2 = self.get_filtered(self.two_minutes_from_now)
-        self.write_trade_data(
-            self.two_minutes_from_now, self.three_minutes_from_now, filtered_2
-        )
-        self.candle.candles(self.timestamp_from, self.three_minutes_from_now)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 2)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
-        self.assertEqual(candle_data[1].timestamp, self.two_minutes_from_now)
+        self.write_trade_data(third, third + self.step, self.get_filtered(third))
 
-    def test_iter_all_resumes_inside_compacted_trade_data(self, mock_get_current_time):
+        self.candle.candles(start, third + self.step)
+        self.assertEqual(
+            list(CandleData.objects.values_list("timestamp", flat=True)),
+            [start, third],
+        )
+
+
+@time_machine.travel(datetime(2009, 1, 4, 0, 3, tzinfo=UTC), tick=False)
+class TimeBasedMinuteFrequencyCandleTest(AggregationWindowCases, TestCase):
+    window = "1min"
+
+    def test_iter_all_resumes_inside_compacted_trade_data(self):
         TradeData.objects.create(
             symbol=self.symbol,
             timestamp=self.timestamp_from,
@@ -114,83 +85,6 @@ class TimeBasedMinuteFrequencyCandleTest(
         self.assertEqual(values[0][1], timestamp_to)
 
 
-@time_machine.travel(datetime(2009, 1, 4, tzinfo=UTC), tick=False)
-@patch(
-    "quant_tick.models.candles.get_current_time",
-    return_value=datetime(2009, 1, 4, 3, tzinfo=UTC),
-)
-class TimeBasedHourFrequencyCandleTest(
-    BaseHourIteratorTest,
-    BaseTimeBasedCandleTest,
-    TestCase,
-):
+@time_machine.travel(datetime(2009, 1, 4, 3, tzinfo=UTC), tick=False)
+class TimeBasedHourFrequencyCandleTest(AggregationWindowCases, TestCase):
     window = "1h"
-
-    def test_one_candle_from_trade_in_the_first_hour(self, mock_get_current_time):
-        filtered = self.get_filtered(self.timestamp_from)
-        self.write_trade_data(self.timestamp_from, self.one_hour_from_now, filtered)
-        self.candle.candles(self.timestamp_from, self.one_hour_from_now)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 1)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
-
-    def test_one_candle_from_trade_in_the_first_hour_with_retry(
-        self, mock_get_current_time
-    ):
-        filtered = self.get_filtered(self.timestamp_from)
-        self.write_trade_data(self.timestamp_from, self.one_hour_from_now, filtered)
-        for i in range(2):
-            self.candle.candles(
-                self.timestamp_from,
-                self.one_hour_from_now,
-                retry=bool(i),
-            )
-        self.assertEqual(CandleCache.objects.count(), 1)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 1)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
-
-    def test_two_candles_from_trades_in_the_first_and_second_hour(
-        self, mock_get_current_time
-    ):
-        filtered_1 = self.get_filtered(
-            self.timestamp_from,
-            price=Decimal(5),
-            notional=Decimal(1),
-            tick_rule=1,
-        )
-        self.write_trade_data(self.timestamp_from, self.one_hour_from_now, filtered_1)
-        filtered_2 = self.get_filtered(
-            self.one_hour_from_now,
-            price=Decimal(6),
-            notional=Decimal(2),
-            tick_rule=-1,
-        )
-        self.write_trade_data(
-            self.one_hour_from_now, self.two_hours_from_now, filtered_2
-        )
-        self.candle.candles(self.timestamp_from, self.two_hours_from_now)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 2)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
-        self.assertEqual(candle_data[1].timestamp, self.one_hour_from_now)
-
-    def test_two_candles_from_trades_in_first_and_third_hour(
-        self, mock_get_current_time
-    ):
-        filtered_1 = self.get_filtered(self.timestamp_from)
-        self.write_trade_data(self.timestamp_from, self.one_hour_from_now, filtered_1)
-        TradeData.objects.create(
-            symbol=self.symbol,
-            timestamp=self.one_hour_from_now,
-            frequency=Frequency.HOUR,
-        )
-        filtered_2 = self.get_filtered(self.two_hours_from_now)
-        self.write_trade_data(
-            self.two_hours_from_now, self.three_hours_from_now, filtered_2
-        )
-        self.candle.candles(self.timestamp_from, self.three_hours_from_now)
-        candle_data = CandleData.objects.all()
-        self.assertEqual(candle_data.count(), 2)
-        self.assertEqual(candle_data[0].timestamp, self.timestamp_from)
-        self.assertEqual(candle_data[1].timestamp, self.two_hours_from_now)

@@ -55,6 +55,111 @@ class CandleDataFrameTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(all(data_frame.columns == df.columns))
         self.assertTrue(all(data_frame == df))
 
+    def test_signed_prices_survive_rebuilds_and_cache_resumes(self):
+        start = self.timestamp_from
+        end = start + pd.Timedelta(days=1)
+        for hour, prices in enumerate(((0, 90), (110,))):
+            frame = pd.DataFrame(
+                [
+                    self.get_random_trade(
+                        timestamp=start + pd.Timedelta(hours=hour, seconds=i),
+                        price=Decimal(100),
+                        notional=Decimal(1),
+                        tick_rule=1,
+                    )
+                    for i in range(len(prices))
+                ]
+            )
+            frame["price"] = frame["volume"] = [Decimal(price) for price in prices]
+            rows = TradeData.write(
+                self.symbol,
+                start + pd.Timedelta(hours=hour),
+                start + pd.Timedelta(hours=hour + 1),
+                pd.DataFrame([]),
+                raw_trades=frame,
+            )
+            row = rows[0]
+            row.json_data = {
+                "candle": aggregate_candle(
+                    frame, min_volume_exponent=1, min_notional_exponent=1
+                )
+            }
+            row.save(update_fields=["json_data"])
+        TradeData.objects.bulk_create(
+            [
+                TradeData(
+                    symbol=self.symbol,
+                    timestamp=start + pd.Timedelta(hours=i),
+                    frequency=60,
+                    ok=True,
+                )
+                for i in range(2, 24)
+            ]
+        )
+        for kind, mode in product(
+            (TimeBasedCandle, ConstantCandle),
+            ("retry", "resume", "failed_retry", "failed_spool"),
+        ):
+            with (
+                self.subTest(kind=kind, mode=mode),
+                time_machine.travel(end + pd.Timedelta(days=1), tick=False),
+            ):
+                candle = kind.objects.create(
+                    symbol=self.symbol,
+                    json_data={
+                        "window": "1d",
+                        "source_data": FileData.RAW,
+                        "min_volume_exponent": 1,
+                        "min_notional_exponent": 1,
+                        "sample_type": "ticks",
+                        "target_value": 3,
+                    },
+                )
+                candle.candles(
+                    start, start + pd.Timedelta(hours=1) if mode == "resume" else end
+                )
+                if mode == "resume":
+
+                    def unconsumed_source(
+                        row, field, read_frame=TradeData.get_data_frame
+                    ):
+                        self.assertNotEqual(row.timestamp, start)
+                        return read_frame(row, field)
+
+                    with patch.object(TradeData, "get_data_frame", unconsumed_source):
+                        candle.candles(start + pd.Timedelta(hours=1), end)
+                elif mode.startswith("failed"):
+                    before = list(CandleData.objects.filter(candle=candle).values())
+                    caches = list(CandleCache.objects.filter(candle=candle).values())
+                    failure = (
+                        patch.object(
+                            kind,
+                            "get_data_frame",
+                            side_effect=ValueError("unreadable raw trades"),
+                        )
+                        if mode == "failed_retry"
+                        else patch(
+                            "quant_tick.controllers.candles.pickle.load",
+                            side_effect=EOFError("truncated prepared candle"),
+                        )
+                    )
+                    with (
+                        failure,
+                        self.assertRaises((ValueError, EOFError)),
+                    ):
+                        candle.candles(start, end, retry=True)
+                    self.assertEqual(
+                        list(CandleData.objects.filter(candle=candle).values()), before
+                    )
+                    self.assertEqual(
+                        list(CandleCache.objects.filter(candle=candle).values()), caches
+                    )
+                else:
+                    candle.candles(start, end, retry=True)
+                result = CandleData.objects.get(candle=candle)
+                self.assertEqual((result.open, result.close), (0, 110))
+                self.assertEqual((result.high, result.low, result.ticks), (110, 0, 3))
+
 
 class CandleVolumeBracketsTest(BaseWriteTradeDataTest, TestCase):
     def test_inverse_contract_brackets_survive_trade_storage(self):
@@ -147,6 +252,7 @@ class CandleVolumeBracketsTest(BaseWriteTradeDataTest, TestCase):
             symbol=symbol,
             timestamp=start - pd.Timedelta(days=1),
             frequency=Frequency.DAY,
+            ok=True,
             json_data={"candle": {"notional": total_notional}},
         )
         for lower, upper, trades in (
@@ -326,6 +432,22 @@ class CandleInitializeTest(BaseSymbolTest, BaseDayIteratorTest, TestCase):
         self.assertEqual(timestamp_from, self.one_day_from_now)
         self.assertEqual(timestamp_to, self.three_days_from_now)
 
+    def test_correction_at_hour_end_keeps_the_checkpoint_for_retry(self):
+        start = self.timestamp_from + pd.Timedelta("10h")
+        end = start + pd.Timedelta("1h")
+        checkpoint = CandleCache.objects.create(
+            candle=self.candle, timestamp=start, frequency=Frequency.HOUR
+        )
+        self.assertIsNone(self.candle.get_retry_cache(end - pd.Timedelta("1min"), end))
+
+        Candle.invalidate_from(self.candle.symbol, end, end + pd.Timedelta("1min"))
+        self.assertEqual(
+            list(CandleCache.objects.filter(candle=self.candle)), [checkpoint]
+        )
+        self.assertEqual(
+            self.candle.get_retry_cache(end, end + pd.Timedelta("1min")), checkpoint
+        )
+
     def test_initial_timestamp_from_with_both_candle_date_from_and_candle_cache(self):
         self.candle.date_from = self.one_day_from_now.date()
         for i in range(2):
@@ -399,12 +521,9 @@ class CandleTransactionTest(BaseHourIteratorTest, BaseTradeDataCandleTest, TestC
             self.two_hours_from_now,
             second,
         )
-        assertion_count = 0
 
         def assert_lease_owned():
-            nonlocal assertion_count
-            assertion_count += 1
-            if assertion_count == 2:
+            if CandleCache.objects.exists():
                 raise TaskLeaseLost("lease ownership lost")
 
         with self.assertRaisesRegex(TaskLeaseLost, "ownership lost"):

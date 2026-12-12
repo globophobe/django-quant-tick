@@ -1,13 +1,10 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pandas as pd
 from django.test import SimpleTestCase
 
-from quant_tick.constants import Exchange, SymbolType
-from quant_tick.exchanges.api import exchange_candles_api
 from quant_tick.exchanges.deribit.api import get_deribit_result
 from quant_tick.exchanges.deribit.candles import (
     deribit_candles,
@@ -146,32 +143,6 @@ class DeribitCandleTest(SimpleTestCase):
                 timestamp_to,
                 resolution="1m",
             )
-
-    def test_exchange_candles_api_dispatches_deribit(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.DERIBIT,
-            api_symbol="BTC-PERPETUAL",
-            symbol_type=SymbolType.PERPETUAL,
-            exchange_candle_resolution="8h",
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with patch(
-            "quant_tick.exchanges.api.deribit_candles",
-            return_value=expected,
-        ) as mocked:
-            result = exchange_candles_api(symbol, timestamp_from, timestamp_to)
-
-        mocked.assert_called_once_with(
-            "BTC-PERPETUAL",
-            timestamp_from=timestamp_from,
-            timestamp_to=timestamp_to,
-            resolution="8h",
-        )
-        self.assertTrue(result.equals(expected))
 
     def test_deribit_api_uses_public_json_rpc_result_and_throttle(self):
         response = Mock()

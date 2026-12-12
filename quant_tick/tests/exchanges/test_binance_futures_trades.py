@@ -359,6 +359,7 @@ class BinanceFuturesTradesTest(SimpleTestCase):
         cutoff = datetime(2026, 7, 21, tzinfo=UTC)
         old_start = datetime(2019, 12, 30, tzinfo=UTC)
         recent_start = timestamp_to - timedelta(days=2)
+        snapshot = {recent_start: object()}
         symbol = self.get_symbol()
         data_frame = pd.DataFrame([{"uid": "1"}])
         candles = pd.DataFrame([])
@@ -390,7 +391,7 @@ class BinanceFuturesTradesTest(SimpleTestCase):
                     calls.append("archive")
                 )
                 rest.return_value.get_websocket_rows.side_effect = (
-                    lambda *args, calls=calls: calls.append("capture") or {}
+                    lambda *args, calls=calls: calls.append("capture") or snapshot
                 )
                 rest.return_value.collect_websocket.side_effect = (
                     lambda calls=calls, **kwargs: calls.append("validate")
@@ -421,8 +422,15 @@ class BinanceFuturesTradesTest(SimpleTestCase):
                         if retry is True
                         else ["capture", "validate", "archive", "rest"],
                     )
+                    if retry is not True:
+                        rest.return_value.get_websocket_rows.assert_called_once_with(
+                            expected_start, end
+                        )
+                        rest.return_value.collect_websocket.assert_called_once_with(
+                            websocket_rows=snapshot
+                        )
                     rest.return_value.main.assert_called_once_with(
-                        websocket_rows=None if retry is True else {}
+                        websocket_rows=None if retry is True else snapshot
                     )
                     kwargs["timestamp_from"] = expected_start
                     rest.assert_called_once_with(symbol, **kwargs)

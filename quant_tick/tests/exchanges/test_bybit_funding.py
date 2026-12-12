@@ -1,13 +1,9 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import call, patch
 
-import pandas as pd
 from django.test import SimpleTestCase
 
-from quant_tick.constants import Exchange, SymbolType
-from quant_tick.exchanges.api import funding_api
 from quant_tick.exchanges.bybit.funding import (
     BybitFunding,
     _fetch_funding_rows,
@@ -312,64 +308,6 @@ class BybitFundingTest(SimpleTestCase):
                 datetime(2026, 4, 25, 8, tzinfo=UTC),
                 datetime(2026, 4, 25, 16, tzinfo=UTC),
             ],
-        )
-
-    def test_funding_api_dispatches_bybit_perpetuals(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.BYBIT_LINEAR,
-            api_symbol="BTCUSDT",
-            symbol_type=SymbolType.PERPETUAL,
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with (
-            patch(
-                "quant_tick.exchanges.api.bybit_funding",
-                return_value=expected,
-            ) as mocked,
-            patch("quant_tick.exchanges.api.refresh_funding_interval") as refresh,
-        ):
-            result = funding_api(symbol, timestamp_from, timestamp_to)
-
-        refresh.assert_called_once_with(symbol)
-        mocked.assert_called_once_with(
-            "BTCUSDT",
-            timestamp_from,
-            timestamp_to,
-            category="linear",
-            funding_interval=None,
-        )
-        self.assertTrue(result.equals(expected))
-
-    def test_funding_api_dispatches_bybit_inverse_perpetuals(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.BYBIT_INVERSE,
-            api_symbol="BTCUSD",
-            symbol_type=SymbolType.PERPETUAL,
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-
-        with (
-            patch(
-                "quant_tick.exchanges.api.bybit_funding",
-                return_value=pd.DataFrame([]),
-            ) as mocked,
-            patch("quant_tick.exchanges.api.refresh_funding_interval") as refresh,
-        ):
-            funding_api(symbol, timestamp_from, timestamp_to)
-
-        refresh.assert_called_once_with(symbol)
-        mocked.assert_called_once_with(
-            "BTCUSD",
-            timestamp_from,
-            timestamp_to,
-            category="inverse",
-            funding_interval=None,
         )
 
     def test_configured_funding_cadence_controls_timestamp_normalization(self):

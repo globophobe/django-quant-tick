@@ -5,19 +5,16 @@ from decimal import Decimal
 import pandas as pd
 from django.test import TestCase
 
+from quant_tick.constants import FileData
 from quant_tick.lib import (
     aggregate_candle,
     aggregate_trades,
     get_min_time,
     get_next_time,
-    merge_cache,
     volume_filter_with_time_window,
 )
 from quant_tick.models import TradeData
-from quant_tick.storage import (
-    clean_unlinked_trade_data_files,
-    convert_trade_data_to_daily,
-)
+from quant_tick.storage import convert_trade_data_to_daily
 
 from ..base import BaseWriteTradeDataTest
 
@@ -146,15 +143,17 @@ class TradeDataCandleSourceTests(BaseWriteTradeDataTest, TestCase):
             )
             TradeData.write(symbol, ts_from, ts_to, pd.DataFrame([]), raw_trades=raw)
 
-        candles = [
-            dict(item["json_data"]["candle"])
-            for item in TradeData.objects.filter(symbol=symbol)
-            .order_by("timestamp")
-            .values("json_data")
+        frames = [
+            row.get_data_frame(FileData.FILTERED)
+            for row in TradeData.objects.filter(symbol=symbol).order_by("timestamp")
         ]
-        expected = candles[0]
-        for candle in candles[1:]:
-            expected = merge_cache(expected, dict(candle))
+        expected = normalize_json_candle(
+            aggregate_candle(
+                pd.concat(frames),
+                min_volume_exponent=1,
+                min_notional_exponent=1,
+            )
+        )
 
         convert_trade_data_to_daily(
             symbol, timestamp_from, get_next_time(timestamp_from, value="1h")
@@ -162,8 +161,5 @@ class TradeDataCandleSourceTests(BaseWriteTradeDataTest, TestCase):
 
         trade_data = TradeData.objects.get(symbol=symbol)
         self.assertEqual(trade_data.json_data["candle"], expected)
-        clean_unlinked_trade_data_files(
-            symbol,
-            timestamp_from,
-            timestamp_from + pd.Timedelta("1h"),
-        )
+        self.assertEqual(trade_data.json_data["candle"]["roundVolume"], Decimal(60000))
+        self.assertEqual(trade_data.json_data["candle"]["roundNotional"], Decimal(60))

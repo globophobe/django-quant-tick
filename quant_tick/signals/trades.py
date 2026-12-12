@@ -1,3 +1,6 @@
+from functools import partial
+
+from django.db import transaction
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 
@@ -21,4 +24,8 @@ def post_delete_file_data(sender: type[TradeData], **kwargs) -> None:
             continue
         field = getattr(instance, field_name)
         if field.name:
-            field.delete(save=False)
+            transaction.on_commit(
+                partial(field.storage.delete, field.name),
+                using=kwargs.get("using"),
+                robust=True,
+            )

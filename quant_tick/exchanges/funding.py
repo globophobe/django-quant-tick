@@ -1,9 +1,23 @@
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 from pandas import DataFrame
 
 from quant_tick.lib import filter_by_timestamp, iter_missing
+
+
+def funding_integer(value: object, *, field: str = "Funding timestamp") -> int:
+    """Decode an integer wire field without Boolean coercion or truncation."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field} must be numeric, not Boolean")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"{field} must be an integer") from exc
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError(f"{field} must be an integer")
+    return int(number)
 
 
 class ExchangeFunding:
@@ -81,6 +95,34 @@ class ExchangeFunding:
     @classmethod
     def empty_frame(cls, columns: list[str] | tuple[str, ...]) -> DataFrame:
         return DataFrame(columns=["timestamp", *columns]).set_index("timestamp")
+
+    @classmethod
+    def fetch_window(
+        cls,
+        timestamp_from: datetime,
+        timestamp_to: datetime,
+        *,
+        interval: str | timedelta | pd.Timedelta | None = None,
+    ) -> tuple[datetime, datetime]:
+        """Raw half-open range mapping into the requested normalized slots.
+
+        Nearest-slot normalization rounds midpoint ties forward. Fetch its full
+        preimage so initial loads, narrow repairs and retries see the same events.
+        """
+        interval = cls.interval if interval is None else pd.Timedelta(interval)
+        if interval is None:
+            return timestamp_from, timestamp_to
+        if interval <= pd.Timedelta(0):
+            raise ValueError("funding interval must be positive")
+        anchor = cls.get_anchor()
+        return tuple(
+            (
+                anchor
+                + (pd.Timestamp(timestamp) - anchor).ceil(interval)
+                - interval / 2
+            ).to_pydatetime()
+            for timestamp in (timestamp_from, timestamp_to)
+        )
 
     @classmethod
     def normalize_frame(

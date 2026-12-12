@@ -9,7 +9,7 @@ from quant_tick.lib import get_min_time
 from quant_tick.models import Candle, Symbol, TaskState
 from quant_tick.models.task_state import TASK_STATE_EXCHANGE_ALL
 from quant_tick.services.task_lease import (
-    TaskLeaseHeartbeat,
+    TaskLease,
     TaskLeaseLost,
     clear_task_recent_error,
     mark_task_recent_error,
@@ -51,52 +51,48 @@ class CompactView(View):
             return JsonResponse({"error": str(exc)}, status=400)
 
         task_state = self.get_task_state()
-        if not task_state.can_run():
-            return JsonResponse({"ok": True, "skipped": "backoff"})
-        if not task_state.acquire():
-            return JsonResponse({"ok": True, "skipped": "locked"})
-
-        failed = 0
-        lease_heartbeat = TaskLeaseHeartbeat(state=task_state)
         try:
-            lease_heartbeat.start()
-            for symbol in self.symbol_queryset.all():
-                try:
-                    convert_trade_data_to_daily(
-                        symbol,
-                        timestamp_from,
-                        timestamp_to,
-                        assert_lease_owned=lease_heartbeat.assert_owned,
-                    )
-                except Exception:
-                    lease_heartbeat.assert_owned()
-                    failed += 1
-                    logger.exception("TradeData compaction failed for %s", symbol)
+            with TaskLease(task_state) as lease:
+                if lease.skipped:
+                    return JsonResponse({"ok": True, "skipped": lease.skipped})
+                lease.start_heartbeat()
+                failed = self.compact(timestamp_from, timestamp_to, lease)
+                if failed:
+                    mark_task_recent_error(state=task_state, backoff=False)
                 else:
-                    lease_heartbeat.assert_owned()
-
-            for candle in self.candle_queryset.all():
-                try:
-                    convert_candle_cache_to_daily(
-                        candle,
-                        assert_lease_owned=lease_heartbeat.assert_owned,
-                    )
-                except Exception:
-                    lease_heartbeat.assert_owned()
-                    failed += 1
-                    logger.exception("CandleCache compaction failed for %s", candle)
-                else:
-                    lease_heartbeat.assert_owned()
-
-            if failed:
-                mark_task_recent_error(state=task_state, backoff=False)
-            else:
-                clear_task_recent_error(state=task_state)
+                    clear_task_recent_error(state=task_state)
         except TaskLeaseLost:
             logger.exception("Compaction task lease ownership lost")
             raise
-        finally:
-            lease_heartbeat.stop()
-            task_state.release()
-
         return JsonResponse({"ok": True})
+
+    def compact(self, timestamp_from, timestamp_to, lease: TaskLease) -> int:
+        failed = 0
+        for symbol in self.symbol_queryset.all():
+            try:
+                convert_trade_data_to_daily(
+                    symbol,
+                    timestamp_from,
+                    timestamp_to,
+                    assert_lease_owned=lease.assert_owned,
+                )
+            except Exception:
+                lease.assert_owned()
+                failed += 1
+                logger.exception("TradeData compaction failed for %s", symbol)
+            else:
+                lease.assert_owned()
+
+        for candle in self.candle_queryset.all():
+            try:
+                convert_candle_cache_to_daily(
+                    candle,
+                    assert_lease_owned=lease.assert_owned,
+                )
+            except Exception:
+                lease.assert_owned()
+                failed += 1
+                logger.exception("CandleCache compaction failed for %s", candle)
+            else:
+                lease.assert_owned()
+        return failed

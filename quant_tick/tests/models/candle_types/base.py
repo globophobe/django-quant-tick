@@ -53,13 +53,22 @@ class BaseTradeDataCandleTest(BaseWriteTradeDataTest, BaseCandleCacheIteratorTes
     def write_trade_data(
         self, timestamp_from: datetime, timestamp_to: datetime, data_frame: DataFrame
     ) -> None:
-        TradeData.write(
+        reference = data_frame.groupby(data_frame.timestamp.dt.floor("min")).agg(
+            notional=(
+                "totalNotional" if "totalNotional" in data_frame else "notional",
+                "sum",
+            ),
+            volume=("totalVolume" if "totalVolume" in data_frame else "volume", "sum"),
+        )
+        rows = TradeData.write(
             self.symbol,
             timestamp_from,
             timestamp_to,
-            pd.DataFrame([]),
+            reference,
             raw_trades=data_frame,
         )
+        for row in rows:
+            self.assertIs(row.ok, True)
 
 
 class BaseThresholdCandleTest(BaseTradeDataCandleTest):

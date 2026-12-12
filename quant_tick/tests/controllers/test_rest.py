@@ -16,6 +16,7 @@ from quant_tick.controllers import (
     throttle_api_requests,
 )
 from quant_tick.controllers.repair import ExchangeRepair
+from quant_tick.lib import aggregate_trades
 from quant_tick.models import TradeData, WebSocketData
 from quant_tick.storage import convert_trade_data_to_daily, get_compact_max_timestamp_to
 
@@ -210,31 +211,23 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
             ],
         )
 
-    def test_main_reuses_next_partition_buffer(self):
-        ts0 = self.timestamp_from
+    def test_main_stops_after_consuming_the_final_page_across_windows(self):
+        start = self.timestamp_from
+        minute = self.one_minute
+        end = start + 10 * minute
         partitions = [
-            (ts0 + (self.one_minute * 5), ts0 + (self.one_minute * 10)),
-            (ts0, ts0 + (self.one_minute * 5)),
+            (start + 5 * minute, end),
+            (start + 2 * minute, start + 5 * minute),
+            (start, start + 2 * minute),
         ]
-        api_results = [
-            (
-                [
-                    self.get_trade(4, 9),
-                    self.get_trade(3, 8),
-                    self.get_trade(2, 4),
-                    self.get_trade(1, 3),
-                ],
-                True,
-                None,
-            )
-        ]
+        page = [self.get_trade(i, i) for i in (9, 8, 4, 3)]
         controller = DummyExchangeREST(
             self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 10),
+            timestamp_from=start,
+            timestamp_to=end,
             retry=False,
             verbose=False,
-            api_results=api_results,
+            api_results=[(page, True, None)],
         )
 
         with patch(
@@ -244,16 +237,13 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
             controller.main()
 
         self.assertEqual(controller.api_calls, 1)
-        self.assertEqual(len(controller.frames), 2)
-        first = controller.frames[0][2]
-        second = controller.frames[1][2]
+        self.assertEqual(controller.candle_calls, partitions[:2])
         self.assertEqual(
-            list(first.timestamp),
-            [ts0 + (self.one_minute * 8), ts0 + (self.one_minute * 9)],
-        )
-        self.assertEqual(
-            list(second.timestamp),
-            [ts0 + (self.one_minute * 3), ts0 + (self.one_minute * 4)],
+            [frame.timestamp.tolist() for _, _, frame, _, _ in controller.frames],
+            [
+                [start + 8 * minute, start + 9 * minute],
+                [start + 3 * minute, start + 4 * minute],
+            ],
         )
 
     def test_main_fetches_candles_for_iterator_window(self):
@@ -276,37 +266,42 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
         self.assertEqual(controller.candle_calls, [(ts0, ts0 + self.one_minute)])
 
     def test_main_splices_valid_websocket_partition_with_rest_backfill(self):
-        ts0 = self.timestamp_from
+        start = self.timestamp_from + self.one_minute
+        end = start + 2 * self.one_minute
+        self.symbol.save_aggregated = True
         self.create_websocket_data(1, 1)
+        candles = self.get_candles({1: Decimal(1), 2: Decimal(1)})
         controller = DummyExchangeREST(
             self.symbol,
-            timestamp_from=ts0 + self.one_minute,
-            timestamp_to=ts0 + (self.one_minute * 3),
-            retry=False,
-            verbose=False,
+            start,
+            end,
             api_results=[([self.get_trade(2, 2)], True, None)],
         )
 
         with (
             patch(
                 "quant_tick.controllers.rest.TradeDataIterator.iter_all",
-                return_value=[(ts0 + self.one_minute, ts0 + (self.one_minute * 3))],
+                return_value=[(start, end)],
             ),
+            patch.object(controller, "get_candles", return_value=candles),
             patch(
-                "quant_tick.controllers.rest.TradeData.validate",
-                return_value=True,
-            ) as mock_validate,
+                "quant_tick.lib.trade_partition.aggregate_trades",
+                wraps=aggregate_trades,
+            ) as aggregate,
         ):
             controller.main()
 
-        self.assertEqual(mock_validate.call_count, 1)
         self.assertEqual(controller.api_calls, 1)
+        self.assertEqual(len(controller.frames), 1)
+        lower, upper, frame, _, kwargs = controller.frames[0]
+        self.assertEqual((lower, upper), (start, end))
+        self.assertEqual(frame.uid.tolist(), ["1", "2"])
+        self.assertEqual(kwargs["raw_trades"].uid.tolist(), ["1", "2"])
+        pd.testing.assert_frame_equal(frame, kwargs["aggregated_trades"])
         self.assertEqual(
-            [(frame[0], frame[1]) for frame in controller.frames],
-            [(ts0 + self.one_minute, ts0 + (self.one_minute * 3))],
+            [call.args[0].uid.tolist() for call in aggregate.call_args_list],
+            [["1"], ["2"]],
         )
-        self.assertEqual(list(controller.frames[0][2].uid), ["1", "2"])
-        self.assertIn("raw_trades", controller.frames[0][4])
 
     def test_main_accepts_missing_websocket_minutes_when_candles_have_no_trades(self):
         ts0 = self.timestamp_from
@@ -321,7 +316,9 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
             verbose=False,
             api_results=[],
         )
-        candles = self.get_candles({2: Decimal(0), 4: Decimal(0)})
+        candles = self.get_candles(
+            {minute: Decimal(0 if minute in (2, 4) else 1) for minute in range(6)}
+        )
 
         with (
             patch(
@@ -329,7 +326,6 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                 return_value=[(ts0, ts0 + (self.one_minute * 6))],
             ),
             patch.object(controller, "get_candles", return_value=candles),
-            patch("quant_tick.controllers.rest.TradeData.validate", return_value=True),
         ):
             controller.main()
 
@@ -365,11 +361,9 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                 return_value=[(ts0, ts0 + (self.one_minute * 3))],
             ),
             patch.object(controller, "get_candles", return_value=candles),
-            patch("quant_tick.controllers.rest.TradeData.validate") as mock_validate,
         ):
             controller.main()
 
-        mock_validate.assert_not_called()
         self.assertEqual(controller.api_calls, 0)
         self.assertEqual(len(controller.frames), 1)
         timestamp_from, timestamp_to, frame, _candles, kwargs = controller.frames[0]
@@ -450,251 +444,62 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
         self.assertEqual(len(frame), 0)
         self.assertEqual(kwargs, {})
 
-    def test_main_backfills_only_invalid_websocket_minutes_in_hour_partition(self):
-        ts0 = self.timestamp_from
-        invalid_minute = 42
-        for minute in range(60):
+    def collect_websocket_with_gaps(self, minutes, invalid_minutes):
+        start = self.timestamp_from
+        end = start + minutes * self.one_minute
+        for minute in range(minutes):
             self.create_websocket_data(1000 + minute, minute)
-
-        controller = DummyExchangeREST(
-            self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + pd.Timedelta("1h"),
-            retry=False,
-            verbose=False,
-            api_results=[
-                ([self.get_trade(9000 + invalid_minute, invalid_minute)], True, None)
-            ],
+        candles = self.get_candles(
+            {
+                minute: Decimal(2 if minute in invalid_minutes else 1)
+                for minute in range(minutes)
+            }
         )
-
-        def validate_partition(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            candles,
-            *,
-            raw_trades=None,
-            aggregated_trades=None,
-            filtered_trades=None,
-        ):
-            return raw_trades.iloc[0].uid != str(1000 + invalid_minute)
+        rest = [self.get_trade(9000 + i, i) for i in reversed(range(minutes))]
+        controller = DummyExchangeREST(
+            self.symbol, start, end, api_results=[(rest, True, None)]
+        )
 
         with (
             patch(
                 "quant_tick.controllers.rest.TradeDataIterator.iter_all",
-                return_value=[(ts0, ts0 + pd.Timedelta("1h"))],
+                return_value=[(start, end)],
             ),
-            patch(
-                "quant_tick.controllers.rest.TradeData.validate",
-                side_effect=validate_partition,
-            ) as mock_validate,
+            patch.object(controller, "get_candles", return_value=candles),
         ):
             controller.main()
 
-        self.assertEqual(mock_validate.call_count, 60)
         self.assertEqual(controller.api_calls, 1)
         self.assertEqual(len(controller.frames), 1)
-        timestamp_from, timestamp_to, frame, _candles, kwargs = controller.frames[0]
-        self.assertEqual(timestamp_from, ts0)
-        self.assertEqual(timestamp_to, ts0 + pd.Timedelta("1h"))
-        self.assertEqual(len(frame), 60)
-        self.assertEqual(frame.iloc[0].uid, "1000")
-        self.assertEqual(frame.iloc[invalid_minute].uid, str(9000 + invalid_minute))
-        self.assertEqual(
-            frame.iloc[invalid_minute - 1].uid,
-            str(1000 + invalid_minute - 1),
-        )
-        self.assertEqual(
-            frame.iloc[invalid_minute + 1].uid,
-            str(1000 + invalid_minute + 1),
-        )
-        self.assertIn("raw_trades", kwargs)
-        self.assertEqual(list(kwargs["raw_trades"].uid), list(frame.uid))
+        lower, upper, frame, _, kwargs = controller.frames[0]
+        self.assertEqual((lower, upper), (start, end))
+        return frame, kwargs
+
+    def test_main_backfills_only_invalid_websocket_minutes_in_hour_partition(self):
+        frame, kwargs = self.collect_websocket_with_gaps(60, {42})
+        expected = [str(1000 + i) for i in range(60)]
+        expected[42] = "9042"
+        self.assertEqual(frame.uid.tolist(), expected)
+        self.assertEqual(kwargs["raw_trades"].uid.tolist(), expected)
 
     def test_main_replaces_span_between_two_invalid_websocket_gaps_with_rest(self):
-        ts0 = self.timestamp_from
-        invalid_minutes = {2, 4}
-        for minute in range(6):
-            self.create_websocket_data(1000 + minute, minute)
-
-        controller = DummyExchangeREST(
-            self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 6),
-            retry=False,
-            verbose=False,
-            api_results=[
-                (
-                    [
-                        self.get_trade(9000 + minute, minute)
-                        for minute in range(5, -1, -1)
-                    ],
-                    True,
-                    None,
-                )
-            ],
-        )
-
-        def validate_partition(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            candles,
-            *,
-            raw_trades=None,
-            aggregated_trades=None,
-            filtered_trades=None,
-        ):
-            uid = int(raw_trades.iloc[0].uid)
-            minute = uid - 1000
-            return minute not in invalid_minutes
-
-        with (
-            patch(
-                "quant_tick.controllers.rest.TradeDataIterator.iter_all",
-                return_value=[(ts0, ts0 + (self.one_minute * 6))],
-            ),
-            patch(
-                "quant_tick.controllers.rest.TradeData.validate",
-                side_effect=validate_partition,
-            ),
-        ):
-            controller.main()
-
-        self.assertEqual(controller.api_calls, 1)
-        self.assertEqual(len(controller.frames), 1)
-        timestamp_from, timestamp_to, frame, _candles, kwargs = controller.frames[0]
-        self.assertEqual(timestamp_from, ts0)
-        self.assertEqual(timestamp_to, ts0 + (self.one_minute * 6))
+        frame, kwargs = self.collect_websocket_with_gaps(6, {2, 4})
         self.assertEqual(
-            list(frame.uid),
-            [
-                str(9000 + minute) if 2 <= minute <= 4 else str(1000 + minute)
-                for minute in range(6)
-            ],
+            frame.uid.tolist(), ["1000", "1001", "9002", "9003", "9004", "1005"]
         )
         self.assertIn("raw_trades", kwargs)
 
     def test_main_replaces_sparse_websocket_gap_span_when_ranges_are_within_limit(self):
-        ts0 = self.timestamp_from
-        invalid_minutes = {2, 20}
-        for minute in range(30):
-            self.create_websocket_data(1000 + minute, minute)
-
-        controller = DummyExchangeREST(
-            self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 30),
-            retry=False,
-            verbose=False,
-            api_results=[
-                (
-                    [
-                        self.get_trade(9000 + minute, minute)
-                        for minute in range(29, -1, -1)
-                    ],
-                    True,
-                    None,
-                )
-            ],
-        )
-
-        def validate_partition(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            candles,
-            *,
-            raw_trades=None,
-            aggregated_trades=None,
-            filtered_trades=None,
-        ):
-            uid = int(raw_trades.iloc[0].uid)
-            minute = uid - 1000
-            return minute not in invalid_minutes
-
-        with (
-            patch(
-                "quant_tick.controllers.rest.TradeDataIterator.iter_all",
-                return_value=[(ts0, ts0 + (self.one_minute * 30))],
-            ),
-            patch(
-                "quant_tick.controllers.rest.TradeData.validate",
-                side_effect=validate_partition,
-            ),
-        ):
-            controller.main()
-
-        self.assertEqual(controller.api_calls, 1)
-        self.assertEqual(len(controller.frames), 1)
-        timestamp_from, timestamp_to, frame, _candles, kwargs = controller.frames[0]
-        self.assertEqual(timestamp_from, ts0)
-        self.assertEqual(timestamp_to, ts0 + (self.one_minute * 30))
+        frame, kwargs = self.collect_websocket_with_gaps(30, {2, 20})
         self.assertEqual(
-            list(frame.uid),
-            [
-                str(9000 + minute) if 2 <= minute <= 20 else str(1000 + minute)
-                for minute in range(30)
-            ],
+            frame.uid.tolist(),
+            [str(9000 + i) if 2 <= i <= 20 else str(1000 + i) for i in range(30)],
         )
         self.assertIn("raw_trades", kwargs)
 
     def test_main_uses_rest_only_when_invalid_websocket_gaps_exceed_max_ranges(self):
-        ts0 = self.timestamp_from
-        invalid_minutes = {1, 3, 5}
-        for minute in range(10):
-            self.create_websocket_data(1000 + minute, minute)
-
-        controller = DummyExchangeREST(
-            self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 10),
-            retry=False,
-            verbose=False,
-            api_results=[
-                (
-                    [
-                        self.get_trade(9000 + minute, minute)
-                        for minute in range(9, -1, -1)
-                    ],
-                    True,
-                    None,
-                )
-            ],
-        )
-
-        def validate_partition(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            candles,
-            *,
-            raw_trades=None,
-            aggregated_trades=None,
-            filtered_trades=None,
-        ):
-            uid = int(raw_trades.iloc[0].uid)
-            minute = uid - 1000
-            return minute not in invalid_minutes
-
-        with (
-            patch(
-                "quant_tick.controllers.rest.TradeDataIterator.iter_all",
-                return_value=[(ts0, ts0 + (self.one_minute * 10))],
-            ),
-            patch(
-                "quant_tick.controllers.rest.TradeData.validate",
-                side_effect=validate_partition,
-            ),
-        ):
-            controller.main()
-
-        self.assertEqual(controller.api_calls, 1)
-        self.assertEqual(len(controller.frames), 1)
-        timestamp_from, timestamp_to, frame, _candles, kwargs = controller.frames[0]
-        self.assertEqual(timestamp_from, ts0)
-        self.assertEqual(timestamp_to, ts0 + (self.one_minute * 10))
-        self.assertEqual(list(frame.uid), [str(9000 + minute) for minute in range(10)])
+        frame, kwargs = self.collect_websocket_with_gaps(10, {1, 3, 5})
+        self.assertEqual(frame.uid.tolist(), [str(9000 + i) for i in range(10)])
         self.assertEqual(kwargs, {})
 
     def test_automatic_repairs_use_websocket_and_forced_retries_keep_source_policy(
@@ -766,9 +571,10 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                 "quant_tick.controllers.rest.TradeDataIterator.iter_all",
                 return_value=[(ts0 + self.one_minute, ts0 + (self.one_minute * 2))],
             ),
-            patch(
-                "quant_tick.controllers.rest.TradeData.validate",
-                return_value=False,
+            patch.object(
+                controller,
+                "get_candles",
+                return_value=self.get_candles({1: Decimal(2)}),
             ),
         ):
             controller.main()
@@ -911,10 +717,10 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                             <= row.get_deferred_fields()
                         )
                         with self.assertNumQueries(0):
-                            raw, aggregated, filtered = row.get_data_frames(self.symbol)
-                        self.assertIsNone(raw)
-                        self.assertIsNone(aggregated)
-                        self.assertEqual(len(filtered), 1)
+                            partition = row.get_data_frames(self.symbol)
+                        self.assertIsNone(partition.raw)
+                        self.assertIsNone(partition.aggregated)
+                        self.assertEqual(len(partition.filtered), 1)
 
     def test_websocket_main_skips_validated_minutes_and_compacted_history(self):
         start = self.timestamp_from
@@ -1089,30 +895,26 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                     )
                     self.assertIs(validation, expected_ok)
 
-    def test_main_resets_pagination_across_partition_gaps(self):
-        ts0 = self.timestamp_from
+    def test_main_reuses_cursor_and_buffer_only_for_adjacent_windows(self):
+        start = self.timestamp_from
+        minute = self.one_minute
+        end = start + 10 * minute
         partitions = [
-            (ts0 + (self.one_minute * 9), ts0 + (self.one_minute * 10)),
-            (ts0, ts0 + self.one_minute),
-        ]
-        api_results = [
-            (
-                [
-                    self.get_trade(9, 9),
-                    self.get_trade(8, 8),
-                ],
-                False,
-                "stale-cursor",
-            ),
-            ([self.get_trade(0, 0)], True, None),
+            (start + 9 * minute, end),
+            (start + 7 * minute, start + 9 * minute),
+            (start, start + minute),
         ]
         controller = DummyExchangeREST(
             self.symbol,
-            timestamp_from=ts0,
-            timestamp_to=ts0 + (self.one_minute * 10),
+            timestamp_from=start,
+            timestamp_to=end,
             retry=False,
             verbose=False,
-            api_results=api_results,
+            api_results=[
+                ([self.get_trade(9, 9), self.get_trade(8, 8)], False, "next"),
+                ([self.get_trade(7, 7), self.get_trade(99, 0)], False, "stale"),
+                ([self.get_trade(0, 0)], True, None),
+            ],
         )
 
         with patch(
@@ -1123,10 +925,9 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
 
         self.assertEqual(
             controller.pagination_ids,
-            [
-                (ts0 + (self.one_minute * 10)).isoformat(),
-                (ts0 + self.one_minute).isoformat(),
-            ],
+            [end.isoformat(), "next", (start + minute).isoformat()],
         )
-        self.assertEqual(controller.api_calls, 2)
-        self.assertEqual(len(controller.frames), 2)
+        self.assertEqual(
+            [frame.uid.tolist() for _, _, frame, _, _ in controller.frames],
+            [["9"], ["7", "8"], ["0"]],
+        )

@@ -7,7 +7,7 @@ name = "django-quant-tick"
 version = "0.2.4"
 description = "Django Quant Tick aggregates candlesticks from high frequency tick data from S3 and REST APIs"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Alex", email = "globophobe@gmail.com" }]
 keywords = [
@@ -28,7 +28,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",

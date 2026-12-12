@@ -8,10 +8,11 @@ from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
     get_complete_interval_end,
     iter_chunks,
-    iter_missing,
+    parse_datetime,
     parse_fixed_resolution_minutes,
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
+from quant_tick.services.exchange_candles import ExchangeCandlePlanner
 
 from .binance import binance_candles, binance_trades
 from .binance_futures import (
@@ -24,12 +25,18 @@ from .binance_futures.funding import (
     get_binance_futures_funding_interval,
 )
 from .bitfinex import bitfinex_candles, bitfinex_funding, bitfinex_trades
+from .bitfinex.candles import BITFINEX_TIME_FRAMES_BY_MINUTES
 from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
+from .bybit.constants import CANDLE_RESOLUTIONS_BY_MINUTES as BYBIT_CANDLE_RESOLUTIONS
 from .bybit.funding import BybitFunding, get_bybit_funding_interval
 from .coinbase import coinbase_candles, coinbase_trades
+from .coinbase.candles import COINBASE_GRANULARITY_BY_MINUTES
 from .deribit import deribit_candles, deribit_funding, deribit_trades
+from .deribit.constants import (
+    CANDLE_RESOLUTIONS_BY_MINUTES as DERIBIT_CANDLE_RESOLUTIONS,
+)
 from .deribit.funding import DeribitFunding
 from .funding import ExchangeFunding
 from .hyperliquid import (
@@ -37,8 +44,12 @@ from .hyperliquid import (
     hyperliquid_funding,
     hyperliquid_trades,
 )
+from .hyperliquid.candles import hyperliquid_candle_end
 from .hyperliquid.funding import HyperliquidFunding
 from .phoenix import phoenix_candles, phoenix_funding, phoenix_trades
+from .phoenix.constants import (
+    CANDLE_RESOLUTIONS_BY_MINUTES as PHOENIX_CANDLE_RESOLUTIONS,
+)
 from .phoenix.funding import PhoenixFunding
 
 BYBIT_EXCHANGES = {
@@ -49,6 +60,13 @@ BYBIT_EXCHANGES = {
 BYBIT_DERIVATIVE_EXCHANGES = {
     Exchange.BYBIT_LINEAR,
     Exchange.BYBIT_INVERSE,
+}
+NATIVE_CANDLE_RESOLUTIONS = {
+    Exchange.BITFINEX: BITFINEX_TIME_FRAMES_BY_MINUTES,
+    Exchange.COINBASE: COINBASE_GRANULARITY_BY_MINUTES,
+    Exchange.DERIBIT: DERIBIT_CANDLE_RESOLUTIONS,
+    Exchange.PHOENIX: PHOENIX_CANDLE_RESOLUTIONS,
+    **{exchange: BYBIT_CANDLE_RESOLUTIONS for exchange in BYBIT_EXCHANGES},
 }
 
 TRADE_SUPPORTED_EXCHANGES = frozenset(
@@ -136,7 +154,7 @@ def api(
     *,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Fetch exchange trades and persist them."""
+    """Collect trades for one symbol and pass each fetched slice to TradeData.write."""
 
     def on_data_frame(
         symbol: Symbol,
@@ -149,7 +167,7 @@ def api(
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
     ) -> DataFrame:
-        """Write one trade slice."""
+        """Treat trades as raw only when the adapter supplies no named frames."""
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raw_trades = trades
         TradeData.write(
@@ -226,14 +244,17 @@ def candles_api(
     timestamp_to: datetime,
     resolution: str | int | None = None,
 ) -> DataFrame:
-    """Dispatch candle fetching to the exchange-specific adapter."""
+    """Dispatch candle fetching with UTC bounds for elapsed-time comparisons."""
     exchange = symbol.exchange
     if exchange not in EXCHANGE_CANDLE_SUPPORTED_EXCHANGES:
         raise NotImplementedError(
             f"Exchange candle collection is not implemented for {exchange}."
         )
     api_symbol = symbol.api_symbol
-    kwargs = {"timestamp_from": timestamp_from, "timestamp_to": timestamp_to}
+    kwargs = {
+        "timestamp_from": parse_datetime(timestamp_from),
+        "timestamp_to": parse_datetime(timestamp_to),
+    }
     if resolution is not None:
         kwargs["resolution"] = resolution
     if exchange == Exchange.BINANCE:
@@ -341,20 +362,26 @@ def refresh_funding_interval(
             raise ValueError(f"Funding interval is unavailable for {symbol}.")
         interval = adapter_interval.to_pytimedelta()
 
-    previous = symbol.funding_interval
-    if previous == interval:
-        return interval
-    if previous is not None:
-        raise ValueError(
-            f"Funding interval changed for {symbol}: "
-            f"stored={previous}, venue={interval}. "
-            "Automatic schedule transitions are not supported."
-        )
     with transaction.atomic():
         if assert_lease_owned is not None:
             assert_lease_owned()
+        # Metadata may arrive after another collector established the schedule.
+        saved = (
+            Symbol.objects.select_for_update()
+            .only("funding_interval")
+            .get(pk=symbol.pk)
+        )
+        previous = saved.funding_interval
+        if previous is not None and previous != interval:
+            raise ValueError(
+                f"Funding interval changed for {symbol}: "
+                f"stored={previous}, venue={interval}. "
+                "Automatic schedule transitions are not supported."
+            )
+        if previous is None:
+            saved.funding_interval = interval
+            saved.save(update_fields=["funding_interval"])
         symbol.funding_interval = interval
-        symbol.save(update_fields=["funding_interval"])
     return interval
 
 
@@ -466,38 +493,14 @@ def exchange_candles(
     *,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Fetch direct exchange candles and persist ExchangeCandleData rows."""
+    """Fetch and write missing candles, or replace completed coverage on a retry."""
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:
         raise ValueError("Exchange candle resolution is required.")
     frequency = parse_fixed_resolution_minutes(resolution)
-    timestamp_range = symbol.clamp_timestamp_range(timestamp_from, timestamp_to)
-    if timestamp_range is None:
-        return
-    timestamp_from, timestamp_to = timestamp_range
-    timestamp_to = get_complete_interval_end(timestamp_to, frequency)
-    if timestamp_to <= timestamp_from:
-        return
-    windows = [(timestamp_from, timestamp_to)]
-    if not retry:
-        existing = list(
-            ExchangeCandleData.objects.in_range(
-                symbol,
-                frequency,
-                timestamp_from,
-                timestamp_to,
-            ).values_list("timestamp", flat=True)
-        )
-        windows = list(
-            iter_missing(
-                timestamp_from,
-                timestamp_to,
-                existing,
-                reverse=True,
-                value=f"{frequency}min",
-            )
-        )
-
+    windows = _exchange_candle_fetch_windows(
+        symbol, timestamp_from, timestamp_to, frequency, retry=retry
+    )
     for ts_from, ts_to in windows:
         data_frame = exchange_candles_api(
             symbol,
@@ -505,11 +508,44 @@ def exchange_candles(
             ts_to,
             resolution=resolution,
         )
+        data_frame.attrs["fetched_from"] = ts_from
+        data_frame.attrs["fetched_until"] = min(
+            ts_to, parse_datetime(data_frame.attrs.get("coverage_end", ts_to))
+        )
         ExchangeCandleData.write(
             symbol,
             frequency,
             ts_from,
             ts_to,
             data_frame,
+            replace_window=retry,
+            offset_minutes=(
+                0
+                if symbol.exchange == Exchange.BITFINEX
+                and frequency not in BITFINEX_TIME_FRAMES_BY_MINUTES
+                else None
+            ),
             assert_lease_owned=assert_lease_owned,
         )
+
+
+def _exchange_candle_fetch_windows(
+    symbol, timestamp_from, timestamp_to, frequency, *, retry
+):
+    requested = symbol.clamp_timestamp_range(timestamp_from, timestamp_to)
+    if requested is None:
+        return []
+    start, end = requested
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        end = hyperliquid_candle_end(end)
+    if retry:
+        return [(start, end)] if start < end else []
+
+    if frequency not in NATIVE_CANDLE_RESOLUTIONS.get(symbol.exchange, (frequency,)):
+        interval = timedelta(minutes=frequency)
+        bucket = get_complete_interval_end(start, frequency)
+        start = bucket + interval if bucket < start else bucket
+        end = get_complete_interval_end(end, frequency)
+    if start >= end:
+        return []
+    return ExchangeCandlePlanner(symbol, frequency).missing_windows(start, end)

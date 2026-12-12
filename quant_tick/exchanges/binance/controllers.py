@@ -3,7 +3,7 @@ from collections.abc import Callable
 
 from quant_tick.constants import TradeDataRetry
 from quant_tick.controllers import ChunkedExchangeS3, ExchangeREST
-from quant_tick.controllers.s3 import get_archive_followup_start
+from quant_tick.controllers.s3 import collect_archive_trades
 from quant_tick.lib import zip_chunk_downloader
 from quant_tick.models import Symbol
 
@@ -19,26 +19,16 @@ def binance_trades(
     verbose: bool = False,
 ) -> None:
     """Get Binance trades."""
-    kwargs = {
-        "timestamp_from": timestamp_from,
-        "timestamp_to": timestamp_to,
-        "on_data_frame": on_data_frame,
-        "retry": retry,
-        "verbose": verbose,
-    }
-    followup_from = get_archive_followup_start(timestamp_from)
-    rest = (
-        BinanceTradesREST(symbol, **{**kwargs, "timestamp_from": followup_from})
-        if followup_from < timestamp_to
-        else None
+    collect_archive_trades(
+        symbol,
+        timestamp_from,
+        timestamp_to,
+        on_data_frame,
+        archive=BinanceTradesS3,
+        followup=BinanceTradesREST,
+        retry=retry,
+        verbose=verbose,
     )
-    websocket_rows = None
-    if rest is not None and retry is not True:
-        websocket_rows = rest.get_websocket_rows(followup_from, timestamp_to)
-        rest.collect_websocket(websocket_rows=websocket_rows)
-    BinanceTradesS3(symbol, **kwargs).main()
-    if rest is not None:
-        rest.main(websocket_rows=websocket_rows)
 
 
 class BinanceTradesREST(BinanceMixin, ExchangeREST):

@@ -1,5 +1,8 @@
-from datetime import datetime
+import logging
+from contextlib import suppress
+from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -8,20 +11,40 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange
 
 from .aggregate import filter_by_timestamp
-from .calendar import iter_window
+from .calendar import get_min_time, iter_window
 from .dataframe import has_column_group, is_decimal_close
 from .volume_brackets import aggregate_volume_brackets, parse_volume_brackets
 
+logger = logging.getLogger(__name__)
 ZERO = Decimal(0)
+
+
+def adaptive_warmup_bounds(reference, config):
+    """The configured days preceding the reference's UTC day, end exclusive."""
+    end = get_min_time(reference, "1d")
+    return end - timedelta(days=config["moving_average_number_of_days"]), end
+
+
+def parse_trade_count(value: object, *, venue: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{venue} trade count must be numeric, not Boolean")
+    number = Decimal(str(value))
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError(f"{venue} trade count must be an integer")
+    return int(number)
 
 
 def candles_to_data_frame(
     timestamp_from: datetime,
     timestamp_to: datetime,
-    candles: list[dict],
+    candles: list[dict] | DataFrame,
     reverse: bool = True,
+    *,
+    source: tuple[str, str, str] | None = None,
 ) -> DataFrame:
-    """Get candle data_frame."""
+    """Select candles in range. Native fetches supply (venue, symbol, timeframe)."""
     data_frame = pd.DataFrame(candles)
     df = filter_by_timestamp(
         data_frame,
@@ -31,8 +54,58 @@ def candles_to_data_frame(
     )
     if len(df):
         df.set_index("timestamp", inplace=True)
-    # REST API, data is reverse order.
+        if source is not None:
+            # A diagnostic must never turn a usable venue response into a failed fetch.
+            with suppress(Exception):
+                _report_inconsistent_ohlc(df, *source)
     return df.iloc[::-1] if reverse else df
+
+
+def _report_inconsistent_ohlc(frame, venue, symbol, timeframe):
+    high, low = frame["high"], frame["low"]
+    inconsistent = (
+        (high < low)
+        | (frame["open"] < low)
+        | (frame["open"] > high)
+        | (frame["close"] < low)
+        | (frame["close"] > high)
+    )
+    count = int(inconsistent.sum())
+    if count:
+        example = frame.iloc[inconsistent.argmax()]
+        logger.error(
+            "Inconsistent OHLC in %s %s candles (%s)",
+            venue,
+            symbol,
+            timeframe,
+            extra={
+                "affected_candles": count,
+                "example_candle": {
+                    "timestamp": example.name.isoformat(),
+                    **{
+                        field: str(example[field])
+                        for field in ("open", "high", "low", "close")
+                    },
+                },
+            },
+        )
+
+
+def validate_candle_timestamps(
+    index: pd.DatetimeIndex, resolution_minutes: int | None, *, offset_minutes: int = 0
+) -> None:
+    """Reject malformed timestamps before interpreting absent candles as gaps."""
+    if not index.is_unique:
+        raise ValueError("Duplicate source candle timestamps.")
+    if index.empty or not resolution_minutes:
+        return
+    shifted = index - pd.Timedelta(minutes=offset_minutes)
+    if not (shifted == shifted.floor(f"{resolution_minutes}min")).all():
+        raise ValueError(
+            f"Source candle timestamps are not aligned to {resolution_minutes} minutes."
+        )
+    if not index.is_monotonic_increasing:
+        raise ValueError("Source candle timestamps are not ordered.")
 
 
 def resample_candles(
@@ -48,7 +121,11 @@ def resample_candles(
 
     Sources that omit zero-trade intervals may set missing_candles_are_zero.
     Their traded windows use observed prices and totals; wholly quiet windows
-    remain absent. Other sources require every constituent candle.
+    remain absent. Other sources require every constituent candle. Observed
+    timestamps must be unique and aligned to the source grid in either mode.
+    Malformed timestamps raise instead of looking like absent provider data.
+    Missing values remain unknown: endpoints use their own rows, and totals or
+    extrema require that field on every observed constituent.
     """
     if data_frame.empty:
         return data_frame
@@ -56,15 +133,15 @@ def resample_candles(
     source_resolution_minutes = source_resolution_minutes or _infer_resolution_minutes(
         frame.index
     )
+    validate_candle_timestamps(frame.index, source_resolution_minutes)
     if not source_resolution_minutes:
         return data_frame.iloc[0:0].copy()
     if resolution_minutes % source_resolution_minutes != 0:
         raise ValueError("resolution_minutes must be a multiple of source resolution")
     expected_rows = resolution_minutes // source_resolution_minutes
-    frame["_source_timestamp"] = frame.index
     frame.index = frame.index.floor(f"{resolution_minutes}min")
     frame.index.name = "timestamp"
-    counts = frame.groupby(level=0)["_source_timestamp"].nunique()
+    counts = frame.groupby(level=0).size()
     complete = (
         counts.index
         if missing_candles_are_zero
@@ -77,15 +154,22 @@ def resample_candles(
     if frame.empty:
         return data_frame.iloc[0:0].copy()
     aggregations = {
-        "open": "first",
+        "open": lambda values: values.iloc[0],
         "high": "max",
         "low": "min",
-        "close": "last",
+        "close": lambda values: values.iloc[-1],
     }
     for column in ("volume", "notional"):
         if column in frame.columns:
             aggregations[column] = "sum"
-    grouped = frame.groupby(level=0, sort=True).agg(aggregations).reset_index()
+    groups = frame.groupby(level=0, sort=True)
+    grouped = groups.agg(aggregations)
+    for column in ("high", "low", "volume", "notional"):
+        if column in grouped:
+            grouped[column] = grouped[column].where(
+                groups[column].count() == groups.size()
+            )
+    grouped = grouped.reset_index()
     return candles_to_data_frame(
         timestamp_from,
         timestamp_to,
@@ -115,7 +199,11 @@ def aggregate_candles(
     min_volume_exponent: int | None = None,
     min_notional_exponent: int | None = None,
 ) -> list[dict]:
-    """Aggregate candles"""
+    """Return one candle per nonempty window, indexed by its opening time.
+
+    Empty windows contribute no rows. Set as_data_frame=False to receive
+    a list of records with the timestamp in each record.
+    """
     data = []
     for ts_from, ts_to in iter_window(timestamp_from, timestamp_to, window):
         df = filter_by_timestamp(data_frame, ts_from, ts_to)
@@ -156,7 +244,7 @@ def aggregate_candle(
     min_notional_exponent: int | None = None,
     volume_brackets: list | None = None,
 ) -> dict:
-    """Aggregate candle."""
+    """Summarize ordered rows, using the first timestamp unless one is supplied."""
     ts = timestamp if timestamp else data_frame.iloc[0].timestamp
     data = {"timestamp": ts}
     data.update(_aggregate_ohlc(data_frame))
@@ -167,7 +255,6 @@ def aggregate_candle(
             min_notional_exponent,
         )
     )
-    data.update(_aggregate_realized_variance(data_frame))
     bounds = parse_volume_brackets(volume_brackets)
     if bounds:
         data["volumeBrackets"] = aggregate_volume_brackets(data_frame, bounds, data)
@@ -175,7 +262,7 @@ def aggregate_candle(
 
 
 def _aggregate_ohlc(df: DataFrame) -> dict:
-    """Aggregate OHLC from trade data."""
+    """Use stored extrema when a row represents more than its closing price."""
     if "price" in df.columns:
         return {
             "open": df.iloc[0].price,
@@ -196,7 +283,7 @@ def _aggregate_totals(
     min_volume_exponent: int | None = None,
     min_notional_exponent: int | None = None,
 ) -> dict:
-    """Aggregate volume, notional, ticks, and round fields."""
+    """Use all six totals together so filtered trades still count toward the candle."""
     data = {}
     has_totals = has_column_group(
         df,
@@ -224,8 +311,9 @@ def _aggregate_totals(
         data["notional"] = df.notional.sum()
         data["buyNotional"] = df.loc[is_buy, "notional"].sum()
         if "ticks" in df.columns:
-            data["ticks"] = int(df.ticks.sum())
-            data["buyTicks"] = int(df.loc[is_buy, "ticks"].sum())
+            ticks = df.ticks.fillna(1)
+            data["ticks"] = int(ticks.sum())
+            data["buyTicks"] = int(ticks.loc[is_buy].sum())
         else:
             data["ticks"] = len(df)
             data["buyTicks"] = int(is_buy.sum())
@@ -278,25 +366,15 @@ def is_round_notional(notional: Decimal, min_notional_exponent: int) -> bool:
     return notional % required_unit == 0
 
 
-def _aggregate_realized_variance(df: DataFrame) -> dict:
-    """Compute realized variance."""
-    if len(df) == 0:
-        return {"realizedVariance": ZERO}
-
-    price_col = "price" if "price" in df.columns else "close"
-    if price_col not in df.columns:
-        return {"realizedVariance": ZERO}
-
-    if len(df) > 1:
-        prices = df[price_col].astype(float)
-        prices = prices[prices > 0]
-        if len(prices) <= 1:
-            return {"realizedVariance": ZERO}
-        log_prices = np.log(prices)
-        log_returns = log_prices.diff().dropna()
-        return {"realizedVariance": Decimal(str((log_returns**2).sum()))}
-
-    return {"realizedVariance": ZERO}
+def _zero_trade_quantities(candles: DataFrame) -> bool | None:
+    columns = [key for key in ("notional", "volume") if key in candles]
+    if not columns or not len(candles):
+        return None
+    quantities = candles[columns]
+    observed = quantities.notna()
+    if (observed & quantities.ne(0)).any().any():
+        return False
+    return True if observed.any(axis=1).all() else None
 
 
 def has_zero_trade_candle(
@@ -305,19 +383,53 @@ def has_zero_trade_candle(
     timestamp_from: datetime,
     timestamp_to: datetime,
 ) -> bool:
+    """Check whether venue data establishes a quiet interval.
+
+    Only Bitfinex treats a missing candle as zero activity. Phoenix requires
+    a trade count because fills can have zero base and quote quantities.
+    """
     missing_candle_is_zero = exchange == Exchange.BITFINEX
     if not len(candles):
         return missing_candle_is_zero
-    if "notional" in candles.columns:
-        key = "notional"
-    elif "volume" in candles.columns:
-        key = "volume"
-    else:
-        return False
     candle = filter_by_timestamp(candles, timestamp_from, timestamp_to)
     if not len(candle):
         return missing_candle_is_zero
-    return candle[key].sum() == 0
+    if exchange == Exchange.PHOENIX and (
+        "trades" not in candle or candle["trades"].isna().any()
+    ):
+        return False
+    if "trades" in candle:
+        counts = candle["trades"]
+        if counts.map(lambda value: isinstance(value, (bool, np.bool_))).any():
+            return False
+        if counts.fillna(0).ne(0).any():
+            return False
+    return _zero_trade_quantities(candle) is True
+
+
+class CandleValidation(NamedTuple):
+    ok: bool | None
+    primary_quantity: str
+    ticks_mismatch: bool = False
+
+
+def observed_quantity_field(primary, candle):
+    """Use quote volume when the venue leaves the preferred quantity blank."""
+    if candle is not None and "volume" in candle and pd.isna(candle[primary]):
+        return "volume"
+    return primary
+
+
+def _reported_counts_match(aggregated, reference):
+    if "trades" not in reference:
+        return True
+    counts = reference.trades.dropna()
+    if counts.map(lambda value: isinstance(value, (bool, np.bool_))).any():
+        return None
+    actual = aggregated.get("ticks", pd.Series(dtype=int)).reindex(
+        counts.index, fill_value=0
+    )
+    return bool(actual.eq(counts).all())
 
 
 def validate_aggregated_candles(
@@ -326,18 +438,43 @@ def validate_aggregated_candles(
     *,
     missing_candles_are_zero: bool = False,
 ) -> bool | None:
-    """Validate data_frame with candles from Exchange API."""
-    if not len(exchange_candles):
-        if missing_candles_are_zero and not len(aggregated_candles):
-            return True
-        return None
+    """Return the collection verdict for the supplied candles."""
+    return compare_aggregated_candles(
+        aggregated_candles,
+        exchange_candles,
+        missing_candles_are_zero=missing_candles_are_zero,
+    ).ok
 
-    if "notional" in exchange_candles.columns:
-        key = "notional"
-    elif "volume" in exchange_candles.columns:
-        key = "volume"
-    else:
+
+def compare_aggregated_candles(
+    aggregated_candles: DataFrame,
+    exchange_candles: DataFrame,
+    *,
+    missing_candles_are_zero: bool = False,
+    volume_only: bool = False,
+) -> CandleValidation:
+    """Compare collected quantities and optional venue-reported trade counts.
+
+    Hyperliquid's ``n`` and Phoenix's ``tradeCount`` are examples mapped to
+    ``trades``. Without that column, only quantities are checked; individual
+    missing counts are ignored. Boolean counts mean verification is unavailable
+    (``None``), since Python would otherwise treat them as zero or one.
+    """
+    primary = (
+        "volume" if volume_only or "notional" not in exchange_candles else "notional"
+    )
+    if not len(exchange_candles):
+        ok = True if missing_candles_are_zero and not len(aggregated_candles) else None
+        return CandleValidation(ok, primary)
+    quantities = exchange_candles[["volume"]] if volume_only else exchange_candles
+    if primary not in quantities:
         raise NotImplementedError
+
+    counts_match = _reported_counts_match(aggregated_candles, exchange_candles)
+    if not volume_only and counts_match is not True:
+        return CandleValidation(
+            counts_match, primary, ticks_mismatch=counts_match is False
+        )
 
     ok = None
     if len(aggregated_candles):
@@ -346,15 +483,18 @@ def validate_aggregated_candles(
         for row in aggregated_candles.itertuples():
             timestamp = row.Index
             try:
-                candle = exchange_candles.loc[timestamp]
-            # Candle may be missing from API result.
+                candle = quantities.loc[timestamp]
             except KeyError:
                 missing_exchange_rows = True
             else:
-                value = getattr(candle, key)
+                quantity = observed_quantity_field(primary, candle)
+                value = candle[quantity]
+                if pd.isna(value):
+                    missing_exchange_rows = True
+                    continue
                 if isinstance(value, int):
                     value = Decimal(value)
-                if not is_decimal_close(getattr(row, key), value):
+                if not is_decimal_close(getattr(row, quantity), value):
                     has_false = True
         if has_false:
             ok = False
@@ -362,14 +502,14 @@ def validate_aggregated_candles(
             ok = None
         else:
             ok = True
-    elif exchange_candles[key].sum() == 0:
-        ok = True
+    else:
+        ok = _zero_trade_quantities(quantities)
 
     if ok in (True, None):
-        # Maybe candle with no volume or notional.
-        missing = exchange_candles.index.difference(aggregated_candles.index)
-        if len(missing) and exchange_candles.loc[missing, key].sum() != 0:
-            # Maybe validates on retry.
-            ok = False
+        missing = quantities.index.difference(aggregated_candles.index)
+        if len(missing):
+            empty = _zero_trade_quantities(quantities.loc[missing])
+            if empty is not True:
+                ok = empty
 
-    return ok
+    return CandleValidation(ok, primary, ticks_mismatch=counts_match is False)

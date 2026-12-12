@@ -4,7 +4,7 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import ExchangeFunding, funding_integer
 from quant_tick.lib import to_decimal_or_none
 
 from .api import get_deribit_result, to_millis
@@ -53,8 +53,9 @@ def deribit_funding(
     timestamp_to: datetime,
 ) -> DataFrame:
     """Fetch Deribit funding."""
-    start_ms = to_millis(timestamp_from)
-    end_ms = to_millis(timestamp_to)
+    fetch_from, fetch_to = DeribitFunding.fetch_window(timestamp_from, timestamp_to)
+    start_ms = to_millis(fetch_from)
+    end_ms = to_millis(fetch_to)
     columns = [
         "funding_rate",
         "interest_8h",
@@ -71,9 +72,10 @@ def deribit_funding(
     while cursor <= inclusive_end_ms:
         chunk_end = min(cursor + window_ms - 1, inclusive_end_ms)
         # Deribit excludes an event exactly equal to start_timestamp.
-        rows.extend(
-            get_deribit_funding_response(api_symbol, max(0, cursor - 1), chunk_end)
-        )
+        page = get_deribit_funding_response(api_symbol, max(0, cursor - 1), chunk_end)
+        if not isinstance(page, list):
+            raise TypeError("Deribit funding must be a list")
+        rows.extend(page)
         cursor = chunk_end + 1
 
     if not rows:
@@ -82,7 +84,7 @@ def deribit_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["timestamp"]) for item in rows],
+                [funding_integer(item["timestamp"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

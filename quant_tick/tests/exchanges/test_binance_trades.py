@@ -148,6 +148,10 @@ class BinanceTradesTest(SimpleTestCase):
         self.assertEqual(first["tickRule"].tolist(), [-1, -1, 1, 1])
         self.assertEqual(second["uid"].tolist(), ["5"])
 
+        descending = [data.iloc[2:3], data.iloc[1:2]]
+        with self.assertRaisesRegex(ValueError, "timestamps are not monotonic"):
+            list(controller.iter_archive_hours(descending))
+
 
 @time_machine.travel(datetime(2026, 7, 28, 12, 34, 56, tzinfo=UTC), tick=False)
 @override_settings(

@@ -71,6 +71,232 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def test_boolean_trade_count_cannot_certify_a_zero_quantity_fill_as_empty(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        candle = {
+            "time": int(start.timestamp() * 1000),
+            **dict.fromkeys(("open", "high", "low", "close"), "1000"),
+            "volume": "0",
+            "volumeQuote": "0",
+            "tradeCount": False,
+        }
+        with (
+            patch(
+                "quant_tick.controllers.rest.get_current_time",
+                return_value=start + timedelta(minutes=20),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+                return_value=[candle],
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={
+                    "data": [fill(start, base="0", quote="0")],
+                    "hasMore": False,
+                },
+            ) as request,
+        ):
+            with self.assertRaisesRegex(TypeError, "trade count"):
+                api(symbol, start, end)
+            self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
+            candle["tradeCount"] = 1
+            api(symbol, start, end, retry=True)
+            request.assert_called_once()
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertTrue(saved.ok)
+            self.assertEqual(saved.json_data["candle"]["ticks"], 1)
+            self.assertEqual(len(saved.get_data_frame("raw_data")), 1)
+
+    def test_missing_zero_quantity_fill_remains_retryable(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        with (
+            patch(
+                "quant_tick.controllers.rest.get_current_time",
+                return_value=start + timedelta(minutes=20),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal("0.1")], "trades": [2]}, index=[start]
+                ),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": [fill(start)], "hasMore": False},
+            ) as request,
+        ):
+            api(symbol, start, end)
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertFalse(saved.ok)
+            self.assertEqual(saved.json_data["candle"]["ticks"], 1)
+            request.return_value = {
+                "data": [
+                    fill(
+                        start + timedelta(seconds=1),
+                        base="0",
+                        quote="0",
+                        signature="zero-fill",
+                    ),
+                    fill(start),
+                ],
+                "hasMore": False,
+            }
+            api(symbol, start, end, retry=True)
+            self.assertEqual(request.call_count, 2)
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertTrue(saved.ok)
+            self.assertEqual(saved.json_data["candle"]["ticks"], 2)
+            self.assertEqual(len(saved.get_data_frame("raw_data")), 2)
+
+    def test_recent_zero_quantity_fill_is_collected_without_explicit_zero_count(self):
+        for count in (1, None):
+            with self.subTest(count=count):
+                start = datetime(2026, 9, 23, tzinfo=UTC)
+                end = start + timedelta(minutes=1)
+                symbol = Symbol.objects.create(
+                    exchange=Exchange.PHOENIX,
+                    api_symbol="BTC",
+                    symbol_type=SymbolType.PERPETUAL,
+                    save_raw=True,
+                )
+                with (
+                    patch(
+                        "quant_tick.controllers.rest.get_current_time",
+                        return_value=start + timedelta(minutes=20),
+                    ),
+                    patch(
+                        "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                        return_value=pd.DataFrame(
+                            {"notional": [Decimal(0)], "trades": [count]}, index=[start]
+                        ),
+                    ),
+                    patch(
+                        "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                        return_value={
+                            "data": [fill(start, base="0", quote="0")],
+                            "hasMore": False,
+                        },
+                    ) as request,
+                ):
+                    api(symbol, start, end)
+                    request.assert_called_once()
+                    for retry in (False, True):
+                        api(symbol, start, end, retry=retry)
+                        saved = TradeData.objects.get(symbol=symbol)
+                        self.assertTrue(saved.ok)
+                        self.assertEqual(saved.json_data["candle"]["ticks"], 1)
+                        self.assertEqual(
+                            saved.get_data_frame("raw_data").price.tolist(),
+                            [Decimal(1000)],
+                        )
+
+    def test_boolean_fill_numbers_cannot_replace_numeric_observations(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        row = fill(start)
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal("0.2")]}, index=[start]
+                ),
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": [row], "hasMore": False},
+            ),
+        ):
+            api(symbol, start, end, retry=True)
+            before = list(TradeData.objects.filter(symbol=symbol).values())
+            for key in ("price", "baseQty", "quoteQty"):
+                for boolean in (False, True):
+                    with self.subTest(key=key, boolean=boolean):
+                        old = row[key]
+                        row[key] = boolean
+                        with self.assertRaisesRegex(ValueError, "Boolean"):
+                            api(symbol, start, end, retry=True)
+                        row[key] = old
+                        self.assertEqual(
+                            list(TradeData.objects.filter(symbol=symbol).values()),
+                            before,
+                        )
+                        self.assertEqual(
+                            TradeData.objects.get(symbol=symbol)
+                            .get_data_frame("raw_data")
+                            .price.tolist(),
+                            [Decimal(1000)],
+                        )
+            row["price"] = 0
+            api(symbol, start, end, retry=True)
+            self.assertEqual(
+                TradeData.objects.get(symbol=symbol)
+                .get_data_frame("raw_data")
+                .price.tolist(),
+                [Decimal(0)],
+            )
+
+    def test_collection_preserves_reported_prices_and_signed_quantities(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=True,
+        )
+        rows = [
+            fill(start + timedelta(seconds=index), base=base, quote=quote)
+            | {"price": price}
+            for index, (base, quote, price) in enumerate(
+                (("-0.1", "-100", "-1"), ("0.1", "100", "0"), ("0", "0", "0"))
+            )
+        ]
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": list(reversed(rows)), "hasMore": False},
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=pd.DataFrame(
+                    {"notional": [Decimal("0.2")]}, index=[start]
+                ),
+            ),
+        ):
+            api(symbol, start, end)
+        saved = TradeData.objects.get(symbol=symbol)
+        self.assertTrue(saved.ok)
+        raw = saved.get_data_frame("raw_data")
+        self.assertEqual(raw.price.tolist(), [Decimal(row["price"]) for row in rows])
+        self.assertEqual(
+            raw.notional.tolist(), [abs(Decimal(row["baseQty"])) for row in rows]
+        )
+        self.assertEqual(
+            raw.volume.tolist(), [abs(Decimal(row["quoteQty"])) for row in rows]
+        )
+        self.assertEqual(raw.tickRule.tolist(), [-1, 1, -1])
+
     def test_backfill_crosses_empty_hours_and_stops_after_older_history_is_empty(self):
         start = datetime(2025, 11, 18, tzinfo=UTC)
         end = start + timedelta(hours=8)

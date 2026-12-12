@@ -3,7 +3,7 @@ from quant_tick.storage import convert_candle_cache_to_daily
 
 
 class Command(BaseCandleCommand):
-    help = "Convert candle cache by minute, or hourly, to daily."
+    help = "Combine candle checkpoints into daily checkpoints for fully covered days."
 
     def handle(self, *args, **options) -> None:
         kwargs = super().handle(*args, **options)

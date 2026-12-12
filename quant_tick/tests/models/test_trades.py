@@ -1,12 +1,17 @@
-import os
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+from django.core.files.storage import default_storage
+from django.db import transaction
 from django.test import TestCase
+from storages.backends.gcloud import GoogleCloudStorage
 
 from quant_tick.constants import Exchange, FileData, Frequency, SymbolType
+from quant_tick.controllers.iterators import TradeDataIterator
 from quant_tick.lib import get_min_time
 from quant_tick.models import TradeData
 
@@ -14,6 +19,122 @@ from ..base import BaseWriteTradeDataTest
 
 
 class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
+    def test_compacted_partition_covers_a_slice_across_the_dst_fold(self):
+        zone = ZoneInfo("America/New_York")
+        start = datetime(2026, 11, 1, 1, 15, fold=0, tzinfo=zone)
+        end = datetime(2026, 11, 1, 1, 15, fold=1, tzinfo=zone)
+        lower, upper = start.astimezone(UTC), end.astimezone(UTC)
+        symbol = self.get_symbol()
+        day = pd.Timestamp(lower).normalize()
+        TradeData.objects.create(symbol=symbol, timestamp=day, frequency=1440, ok=True)
+        for bounds in ((start, end), (lower, upper)):
+            self.assertTrue(TradeData.objects.has_timestamps(symbol, *bounds))
+        self.assertEqual(list(TradeDataIterator(symbol).iter_all(lower, upper)), [])
+        for lower, upper, covered in (
+            (day - pd.Timedelta("1min"), day + pd.Timedelta("1min"), False),
+            (day - pd.Timedelta("30s"), day + pd.Timedelta("30s"), False),
+            (day + pd.Timedelta("1h59s"), day + pd.Timedelta("1h61s"), True),
+        ):
+            with self.subTest(lower=lower, upper=upper):
+                self.assertEqual(
+                    TradeData.objects.has_timestamps(symbol, lower, upper), covered
+                )
+        TradeData.objects.create(
+            symbol=symbol, timestamp=day - pd.Timedelta("1d"), frequency=1440, ok=True
+        )
+        for offset in ("1ns", "1us"):
+            with self.subTest(offset=offset):
+                self.assertTrue(
+                    TradeData.objects.has_timestamps(
+                        symbol, day - pd.Timedelta("30s"), day + pd.Timedelta(offset)
+                    )
+                )
+                self.assertTrue(
+                    TradeData.objects.has_timestamps(
+                        symbol, day - pd.Timedelta(offset), day + pd.Timedelta("30s")
+                    )
+                )
+
+    def test_trade_retry_fetches_the_missing_leading_partial_minute(self):
+        day = pd.Timestamp("2026-01-05T00:00Z")
+        symbol = self.get_symbol()
+        TradeData.objects.create(symbol=symbol, timestamp=day, frequency=1440, ok=True)
+        for seconds in (0, 30):
+            with self.subTest(seconds=seconds):
+                lower = day - pd.Timedelta(seconds=60 - seconds)
+                upper = day + pd.Timedelta("30s")
+                self.assertFalse(TradeData.objects.has_timestamps(symbol, lower, upper))
+                self.assertEqual(
+                    list(TradeDataIterator(symbol).iter_all(lower, upper, retry=True)),
+                    [(day - pd.Timedelta("1min"), day)],
+                )
+
+    def test_direct_iterator_recognizes_hourly_coverage_across_spring_dst(self):
+        start = pd.Timestamp("2026-03-08T07:00Z")
+        symbol = self.get_symbol()
+        TradeData.objects.create(symbol=symbol, timestamp=start, frequency=60, ok=True)
+        lower, upper = start + pd.Timedelta("15min"), start + pd.Timedelta("30min")
+        zone = ZoneInfo("America/New_York")
+        for bounds in (
+            (lower, upper),
+            tuple(at.tz_convert(zone).to_pydatetime() for at in (lower, upper)),
+        ):
+            self.assertEqual(list(TradeDataIterator(symbol).iter_all(*bounds)), [])
+
+    def test_write_partition_duration_uses_utc_across_dst(self):
+        lord_howe = ZoneInfo("Australia/Lord_Howe")
+        new_york = ZoneInfo("America/New_York")
+        for start, end, minutes, partitions in (
+            (
+                datetime(2026, 10, 4, 1, 30, tzinfo=lord_howe),
+                datetime(2026, 10, 4, 2, 30, tzinfo=lord_howe),
+                30,
+                30,
+            ),
+            (
+                datetime(2026, 11, 1, 1, tzinfo=new_york, fold=0),
+                datetime(2026, 11, 1, 1, tzinfo=new_york, fold=1),
+                60,
+                1,
+            ),
+        ):
+            self.timestamp_from = start.astimezone(UTC)
+            for utc in (False, True):
+                with self.subTest(start=start, utc=utc):
+                    symbol = self.get_symbol(
+                        api_symbol=f"dst-{minutes}-{utc}", save_raw=True
+                    )
+                    lower = self.timestamp_from if utc else start
+                    upper = end.astimezone(UTC) if utc else end
+                    self.assertFalse(
+                        TradeData.objects.has_timestamps(symbol, lower, upper)
+                    )
+                    self.assertTrue(
+                        TradeData.validate(
+                            symbol,
+                            lower,
+                            upper,
+                            self.get_exchange_candles("10"),
+                            raw_trades=self.get_raw_validation_data("dst"),
+                        )
+                    )
+                    rows = TradeData.write(
+                        symbol,
+                        lower,
+                        upper,
+                        self.get_exchange_candles("10"),
+                        raw_trades=self.get_raw_validation_data("dst"),
+                    )
+                    self.assertEqual(sum(row.frequency for row in rows), minutes)
+                    self.assertEqual(len(rows), partitions)
+                    self.assertTrue(rows[0].ok)
+                    self.assertTrue(
+                        TradeData.objects.has_timestamps(symbol, lower, upper)
+                    )
+                    self.assertEqual(
+                        rows[0].get_data_frame(FileData.RAW).price.tolist(), [100]
+                    )
+
     def setUp(self):
         super().setUp()
         self.timestamp_to = self.timestamp_from + pd.Timedelta("1min")
@@ -211,6 +332,50 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(ok)
         self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
 
+    def test_missing_minutes_cannot_cancel_each_others_trade_quantities(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                symbol = self.get_symbol(
+                    exchange=Exchange.PHOENIX,
+                    api_symbol=f"cancellation-{partial}",
+                    save_raw=True,
+                )
+                start = self.timestamp_from
+                quantities = [1, 1, -1] if partial else [1, -1]
+                candles = pd.DataFrame(
+                    {
+                        "notional": [Decimal(value) for value in quantities],
+                        "volume": [Decimal(value * 100) for value in quantities],
+                    },
+                    index=[
+                        start + pd.Timedelta(minutes=i) for i in range(len(quantities))
+                    ],
+                )
+                raw = (
+                    pd.DataFrame(
+                        [
+                            self.get_random_trade(
+                                timestamp=start,
+                                price=Decimal(100),
+                                notional=Decimal(1),
+                            )
+                        ]
+                    )
+                    if partial
+                    else pd.DataFrame()
+                )
+                TradeData.write(
+                    symbol,
+                    start,
+                    start + pd.Timedelta(hours=1),
+                    candles,
+                    raw_trades=raw,
+                )
+                self.assertTrue(TradeData.objects.filter(symbol=symbol).exists())
+                self.assertFalse(
+                    TradeData.objects.filter(symbol=symbol, ok=True).exists()
+                )
+
     def test_bybit_inverse_validates_contract_volume_despite_rounded_turnover(self):
         symbol = self.get_symbol(
             exchange=Exchange.BYBIT_INVERSE,
@@ -317,17 +482,17 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(len(rows), 1)
         self.assertTrue(TradeData.objects.get(symbol=symbol).ok)
 
-    def test_validate_trade_data_marks_bitfinex_omitted_candle_no_trade_ok(self):
+    def test_omitted_bitfinex_candle_still_requires_an_explicit_trade_frame(self):
         symbol = self.get_symbol(exchange=Exchange.BITFINEX, api_symbol="tBTCF0:USTF0")
-        empty_raw = self.get_raw_validation_data("raw-1").iloc[0:0]
+        args = symbol, self.timestamp_from, self.timestamp_to, pd.DataFrame()
+        for method in (TradeData.validate, TradeData.write):
+            with (
+                self.subTest(method=method.__name__),
+                self.assertRaisesRegex(ValueError, "is required"),
+            ):
+                method(*args)
 
-        ok = TradeData.validate(
-            symbol,
-            self.timestamp_from,
-            self.timestamp_to,
-            pd.DataFrame([]),
-            raw_trades=empty_raw,
-        )
+        ok = TradeData.validate(*args, raw_trades=pd.DataFrame())
 
         self.assertTrue(ok)
         self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
@@ -341,11 +506,12 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         raw = self.get_raw_validation_data("raw-1")
         aggregated = self.get_aggregated_validation_data("aggregated-1")
         filtered = self.get_aggregated_validation_data("filtered-1")
+        filtered["high"] = Decimal(105)
 
         with (
-            patch("quant_tick.models.trades.aggregate_trades") as aggregate_mock,
+            patch("quant_tick.lib.trade_partition.aggregate_trades") as aggregate_mock,
             patch(
-                "quant_tick.models.trades.volume_filter_with_time_window"
+                "quant_tick.lib.trade_partition.volume_filter_with_time_window"
             ) as filter_mock,
         ):
             rows = TradeData.write(
@@ -364,6 +530,7 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         trade_data = TradeData.objects.get(symbol=symbol)
         self.assertTrue(trade_data.ok)
         self.assertEqual(trade_data.uid, "raw-1")
+        self.assertEqual(trade_data.json_data["candle"]["high"], Decimal(105))
         self.assertTrue(trade_data.has_data_frame(FileData.RAW))
         self.assertTrue(trade_data.has_data_frame(FileData.AGGREGATED))
         self.assertTrue(trade_data.has_data_frame(FileData.FILTERED))
@@ -447,71 +614,192 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                 self.assertEqual(rows, [existing])
                 self.assertTrue(rows[0].ok)
 
-    def test_retry_raw_trade(self):
-        symbol = self.get_symbol(save_raw=True)
-        raw = self.get_raw(self.timestamp_from)
-        for i in range(2):
-            TradeData.write(
-                symbol,
-                self.timestamp_from,
-                self.timestamp_to,
-                pd.DataFrame([]),
-                raw_trades=raw,
-            )
-        trade_data = TradeData.objects.all()
-        self.assertEqual(trade_data.count(), 1)
-        t = trade_data[0]
-        filename = Path(t.raw_data.name).name
-        self.assertEqual(
-            filename,
-            f"{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m.parquet",
-        )
+    def test_retry_keeps_only_the_replacement_trade_file(self):
+        for field, folder, get_frame in (
+            (FileData.RAW, "raw", self.get_raw),
+            (FileData.AGGREGATED, "aggregated", self.get_aggregated),
+        ):
+            with self.subTest(field=field):
+                symbol = self.get_symbol(
+                    api_symbol=folder,
+                    save_raw=field == FileData.RAW,
+                    save_aggregated=field == FileData.AGGREGATED,
+                )
+                frame = get_frame(self.timestamp_from)
+                for _ in range(2):
+                    with self.captureOnCommitCallbacks(execute=True):
+                        TradeData.write(
+                            symbol,
+                            self.timestamp_from,
+                            self.timestamp_to,
+                            pd.DataFrame(),
+                            **{f"{folder}_trades": frame},
+                        )
 
-        storage = t.raw_data.storage
-        path = Path("test-trades") / Path("/".join(t.symbol.upload_path)) / "raw"
-        p = str(path.resolve())
+                row = TradeData.objects.get(symbol=symbol)
+                stored = getattr(row, field)
+                filename = Path(stored.name).name
+                self.assertRegex(
+                    filename,
+                    rf"^{self.timestamp_from:%H%M}-1m-[0-9a-f]{{32}}\.parquet$",
+                )
+                path = Path("test-trades", *symbol.upload_path, folder)
+                directories, _ = stored.storage.listdir(str(path))
+                self.assertEqual(directories, [self.timestamp_from.date().isoformat()])
+                _, files = stored.storage.listdir(str(path / directories[0]))
+                self.assertEqual(files, [filename])
 
-        directories, _ = storage.listdir(p)
-        self.assertEqual(len(directories), 1)
-        directory = directories[0]
-        d = path / directory
-        _, files = storage.listdir(d)
-        self.assertEqual(len(files), 1)
-        fname = files[0]
-        self.assertEqual(filename, fname)
+    def test_failed_replacement_preserves_validated_files_until_commit(self):
+        original_save = TradeData.save
 
-    def test_retry_aggregated_trade(self):
-        symbol = self.get_symbol(save_aggregated=True)
-        aggregated = self.get_aggregated(self.timestamp_from)
-        for i in range(2):
-            TradeData.write(
-                symbol,
-                self.timestamp_from,
-                self.timestamp_to,
-                pd.DataFrame([]),
-                aggregated_trades=aggregated,
-            )
-        trade_data = TradeData.objects.all()
-        self.assertEqual(trade_data.count(), 1)
-        t = trade_data[0]
-        _, filename = os.path.split(t.aggregated_data.name)
-        self.assertEqual(
-            filename,
-            f"{self.timestamp_from:%H%M}-{int(Frequency.MINUTE)}m.parquet",
-        )
+        def fail_after_upload(instance, *args, **kwargs):
+            original_save(instance, *args, **kwargs)
+            raise OSError("replacement failed")
 
-        storage = t.aggregated_data.storage
-        path = Path("test-trades") / Path("/".join(t.symbol.upload_path)) / "aggregated"
-        p = str(path.resolve())
+        for failure in ("upload", "database"):
+            with self.subTest(failure=failure):
+                symbol = self.get_symbol(
+                    api_symbol=failure, save_raw=True, save_aggregated=True
+                )
+                raw = self.get_raw_validation_data("original")
+                candles = self.get_exchange_candles("10")
+                original = TradeData.write(
+                    symbol,
+                    self.timestamp_from,
+                    self.timestamp_to,
+                    candles,
+                    raw_trades=raw,
+                )[0]
+                self.assertTrue(original.ok)
+                originals = {
+                    field: getattr(original, field).name
+                    for field in (FileData.RAW, FileData.AGGREGATED)
+                }
+                storage = original.raw_data.storage
+                contents = {}
+                for name in originals.values():
+                    with storage.open(name, "rb") as stream:
+                        contents[name] = stream.read()
+                save = storage.save
+                calls = []
 
-        directories, _ = storage.listdir(p)
-        self.assertEqual(len(directories), 1)
-        directory = directories[0]
-        d = path / directory
-        _, files = storage.listdir(d)
-        self.assertEqual(len(files), 1)
-        fname = files[0]
-        self.assertEqual(filename, fname)
+                def upload(
+                    name,
+                    content,
+                    *,
+                    calls=calls,
+                    originals=originals,
+                    failure=failure,
+                    save=save,
+                    **kwargs,
+                ):
+                    calls.append(name)
+                    self.assertNotIn(name, originals.values())
+                    if failure == "upload" and len(calls) == 2:
+                        raise OSError("replacement failed")
+                    return save(name, content, **kwargs)
+
+                with (
+                    self.captureOnCommitCallbacks(execute=True),
+                    patch.object(storage, "save", side_effect=upload),
+                    patch.object(
+                        TradeData,
+                        "save",
+                        autospec=True,
+                        side_effect=fail_after_upload
+                        if failure == "database"
+                        else original_save,
+                    ),
+                    self.assertRaisesRegex(OSError, "replacement failed"),
+                ):
+                    TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        candles,
+                        raw_trades=self.get_raw_validation_data("replacement"),
+                    )
+                restored = TradeData.objects.get(pk=original.pk)
+                self.assertTrue(restored.ok)
+                for field, name in originals.items():
+                    self.assertEqual(getattr(restored, field).name, name)
+                    with storage.open(name, "rb") as stream:
+                        self.assertEqual(stream.read(), contents[name])
+                    self.assertFalse(restored.get_data_frame(field).empty)
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    replacement = TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        candles,
+                        raw_trades=self.get_raw_validation_data("success"),
+                    )[0]
+                    for name in originals.values():
+                        self.assertTrue(storage.exists(name))
+                self.assertTrue(replacement.ok)
+                for field, name in originals.items():
+                    self.assertFalse(storage.exists(name))
+                    current = getattr(replacement, field)
+                    self.assertTrue(storage.exists(current.name))
+                    _, files = storage.listdir(str(Path(current.name).parent))
+                    self.assertEqual(files, [Path(current.name).name])
+
+                with (
+                    self.assertRaisesRegex(RuntimeError, "outer rollback"),
+                    transaction.atomic(),
+                ):
+                    TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        candles,
+                        raw_trades=self.get_raw_validation_data("rolled-back"),
+                    )
+                    raise RuntimeError("outer rollback")
+                self.assertTrue(TradeData.objects.filter(pk=replacement.pk).exists())
+                for field in originals:
+                    self.assertFalse(replacement.get_data_frame(field).empty)
+
+    def test_long_storage_paths_preserve_unique_replacement_files(self):
+        naming = GoogleCloudStorage(file_overwrite=True)
+        for length in (201, 255):
+            with self.subTest(code_name_length=length):
+                symbol = self.get_symbol(
+                    exchange=Exchange.HYPERLIQUID,
+                    api_symbol="BTC",
+                    save_raw=True,
+                    save_aggregated=length == 255,
+                    significant_trade_filter=1 if length == 255 else 0,
+                )
+                symbol.code_name = "x" * length
+                symbol.save(update_fields=["code_name"])
+                with patch.object(
+                    default_storage, "get_available_name", naming.get_available_name
+                ):
+                    original = TradeData.write(
+                        symbol,
+                        self.timestamp_from,
+                        self.timestamp_to,
+                        self.get_exchange_candles("10"),
+                        raw_trades=self.get_raw_validation_data("original"),
+                    )[0]
+                    with self.captureOnCommitCallbacks(execute=True):
+                        replacement = TradeData.write(
+                            symbol,
+                            self.timestamp_from,
+                            self.timestamp_to,
+                            self.get_exchange_candles("10"),
+                            raw_trades=self.get_raw_validation_data("replacement"),
+                        )[0]
+                    self.assertTrue(replacement.ok)
+                    for field in symbol.trade_data_fields:
+                        old = getattr(original, field)
+                        current = getattr(replacement, field)
+                        self.assertNotEqual(current.name, old.name)
+                        self.assertIn(replacement.file_token, current.name)
+                        self.assertFalse(default_storage.exists(old.name))
+                        self.assertFalse(replacement.get_data_frame(field).empty)
 
     def test_write_day_deletes_overlapping_hourly_and_minute_rows(self):
         symbol = self.get_symbol()

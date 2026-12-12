@@ -179,6 +179,23 @@ class PhoenixSnapshotTest(SimpleTestCase):
         )
         self.assertEqual(values["cohort_open_interest"], Decimal("61.6772"))
 
+    def test_zero_native_mark_preserves_decoded_positions(self):
+        original = accounts.decode_snapshot(self.fixture["result"], "BTC")
+        result = deepcopy(self.fixture["result"])
+        for row in result["value"]:
+            data = bytearray(accounts.account_bytes(row["account"]))
+            if accounts.TAGS.get(bytes(data[:8])) != "perp_asset_map":
+                continue
+            for index in range(struct.unpack_from("<I", data, 32)[0]):
+                offset = 48 + index * 1584
+                if data[offset : offset + 16].rstrip(b"\0") == b"BTC":
+                    struct.pack_into("<Q", data, offset + 16 + 24, 0)
+            row["account"]["data"] = [base64.b64encode(data).decode(), "base64"]
+        decoded = accounts.decode_snapshot(result, "BTC")
+        self.assertEqual(decoded["price"], Decimal(0))
+        self.assertEqual(decoded["positions"], original["positions"])
+        self.assertEqual(decoded["open_interest_lots"], original["open_interest_lots"])
+
     def test_missing_corrupt_or_unhandled_accounts_cannot_produce_partial_cohorts(self):
         original = self.fixture["result"]
         cold = next(
@@ -461,10 +478,6 @@ class PhoenixMarketHistoryTest(SimpleTestCase):
                 "hourly buckets",
             ),
             (
-                response([observation(self.start, open_interest=-1)]),
-                "invalid quantities",
-            ),
-            (
                 response([observation(self.start, mark_price="NaN")]),
                 "invalid quantities",
             ),
@@ -490,6 +503,47 @@ class PhoenixMarketHistoryTest(SimpleTestCase):
 class PhoenixMarketHistoryCollectionTest(TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": ""}))
+
+    def test_native_prices_and_quantities_are_preserved_on_retry(self):
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+        )
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(hours=1)
+        for oi, mark, spot in (
+            (2, 100, 100),
+            (-2, -100, -100),
+            (-2, 0, 100),
+            (0, -100, 0),
+        ):
+            with (
+                self.subTest(oi=oi, mark=mark, spot=spot),
+                patch(
+                    "quant_tick.exchanges.phoenix.market_history.get_phoenix_response",
+                    return_value=response(
+                        [
+                            observation(
+                                start,
+                                open_interest=oi,
+                                mark_price=mark,
+                                spot_price=spot,
+                            )
+                        ]
+                    ),
+                ),
+            ):
+                perpetual_stats(symbol, start, end, retry=True)
+            saved = PerpetualStatsData.objects.get(symbol=symbol).to_row()
+            self.assertEqual(saved["open_interest"], Decimal(oi))
+            self.assertEqual(saved["mark_price"], Decimal(mark))
+            self.assertEqual(saved["spot_price"], Decimal(spot))
+            self.assertEqual(saved["open_interest_value"], Decimal(oi * mark))
+            self.assertEqual(
+                saved.get("mark_spot_basis_bps"),
+                (Decimal(mark) / spot - 1) * 10000 if spot else None,
+            )
 
     def test_empty_paid_hour_is_a_gap_until_older_history_is_exhausted(self):
         symbol = Symbol.objects.create(
@@ -1863,6 +1917,17 @@ class PhoenixPositioningTest(SimpleTestCase):
                 self.assertEqual(small["taker_" + closed + "_close_size"], 50)
                 self.assertEqual(small["taker_" + opened + "_open_size"], 150)
 
+    def test_native_price_does_not_override_quantity_reconciliation(self):
+        signatures = self.fixture["sequence"]
+        expected = self.collect(signatures)
+        for price in ("0", "-1", "123"):
+            data = deepcopy(self.fixture["transactions"])
+            for signature in signatures:
+                for row in data[signature]["native_fills"]:
+                    row["price"] = price
+            with self.subTest(price=price):
+                self.assertEqual(self.collect(signatures, data), expected)
+
     def test_missing_or_duplicate_executions_cannot_become_valid_flows(self):
         signatures = self.fixture["sequence"]
         self.assertGreater(self.collect(signatures)["trades"], 0)
@@ -2073,6 +2138,19 @@ class PhoenixPortfolioReplayTest(SimpleTestCase):
             },
         )
         self.assertEqual(request.call_count, 2)
+        for price in (0, -1):
+            rows[1]["price"] = price
+            with (
+                patch.object(
+                    portfolio_prices, "address_transactions", side_effect=[[head], rows]
+                ),
+                patch.object(
+                    portfolio_prices, "decode_transaction", side_effect=decode
+                ),
+            ):
+                self.assertEqual(
+                    portfolio_prices.market_prices(hour, replay, {1})[1]["ticks"], price
+                )
         with (
             patch.object(portfolio_prices, "address_transactions", return_value=[]),
             self.assertRaisesRegex(ValueError, "ledger boundary"),
