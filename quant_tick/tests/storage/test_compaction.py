@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pandas as pd
 from django.core.files.base import ContentFile
-from django.db import IntegrityError, connection, transaction
+from django.db import connection, transaction
 from django.test import TestCase
 
 from quant_tick.constants import Exchange, FileData, Frequency
@@ -379,6 +379,32 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
         self.assertFalse(trades.filter(frequency=Frequency.DAY).exists())
         self.assertEqual(trades.filter(frequency=Frequency.HOUR).count(), 24)
 
+    def test_compaction_rechecks_the_requested_day_after_a_rewrite(self):
+        symbol = self.get_symbol(save_raw=False)
+        start = self.timestamp_from
+        end = start + pd.Timedelta("1d")
+        TradeData.objects.bulk_create(
+            [
+                TradeData(
+                    symbol=symbol,
+                    timestamp=start + pd.Timedelta(hours=i),
+                    frequency=Frequency.HOUR,
+                    ok=True,
+                )
+                for i in range(24)
+            ]
+        )
+        hours = TradeData.objects.filter(symbol=symbol, frequency=Frequency.HOUR)
+        self.assertTrue(TradeData.objects.has_timestamps(symbol, start, end))
+        # A retry replaces the first hours before the compactor reads its sources.
+        hours.filter(timestamp__lt=start + pd.Timedelta("2h")).delete()
+        convert_trade_data(symbol, hours, start, end)
+
+        self.assertEqual(TradeData.objects.filter(symbol=symbol).count(), 22)
+        self.assertFalse(
+            TradeData.objects.has_timestamps(symbol, end, end + pd.Timedelta("2h"))
+        )
+
     def test_convert_trade_data_rolls_back_source_rows_on_failure(self):
         symbol = self.get_symbol()
         timestamp_from = get_min_time(self.timestamp_from, "1h")
@@ -445,7 +471,7 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
             rf"^{timestamp_from:%H%M}-{int(Frequency.HOUR)}m-[0-9a-f]{{32}}\.parquet$",
         )
 
-    def test_convert_trade_data_reserves_existing_target_before_upload(self):
+    def test_compaction_rejects_overlapping_target_before_upload(self):
         symbol = self.get_symbol()
         timestamp_from = get_min_time(self.timestamp_from, "1h")
 
@@ -476,7 +502,7 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
 
         with (
             patch.object(storage, "save", wraps=storage.save) as save,
-            self.assertRaises(IntegrityError),
+            self.assertRaisesRegex(RuntimeError, "TradeData changed during compaction"),
         ):
             convert_trade_data(
                 symbol,

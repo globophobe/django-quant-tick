@@ -3,7 +3,7 @@
 import logging
 import warnings
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 from django.db.models import QuerySet
@@ -51,6 +51,14 @@ class TradeCompactor:
     def run(self, start: datetime, end: datetime) -> None:
         frequency = int((end - start).total_seconds() / 60)
         assert frequency in (Frequency.HOUR, Frequency.DAY)
+        if not self._covers_interval(start, end):
+            logger.warning(
+                "Skipping compaction for %s: sources no longer cover %s to %s",
+                self.symbol,
+                start,
+                end,
+            )
+            return
         self.files = {}
         self.candle_frame = None
         if not self._prepare_files():
@@ -59,7 +67,7 @@ class TradeCompactor:
         if target is None:
             return
         self._check_filenames(target)
-        self._commit(target)
+        self._commit(target, start, end)
         logger.info(
             _("Converted {timestamp_from} {timestamp_to} to {frequency}").format(
                 timestamp_from=start,
@@ -67,6 +75,15 @@ class TradeCompactor:
                 frequency="daily" if frequency == Frequency.DAY else "hourly",
             )
         )
+
+    def _covers_interval(self, start, end):
+        """The source query may have changed since the hour or day was selected."""
+        cursor = start
+        for row in self.partitions:
+            if row.symbol_id != self.symbol.pk or row.timestamp != cursor:
+                return False
+            cursor += timedelta(minutes=row.frequency)
+        return cursor == end
 
     def _prepare_files(self) -> bool:
         for field in TradeData.CANDLE_SOURCE_PRIORITY:
@@ -174,12 +191,18 @@ class TradeCompactor:
         if target_names & source_names:
             raise RuntimeError("Compacted target file conflicts with a source file.")
 
-    def _commit(self, target):
+    def _commit(self, target, start, end):
         # Reading source files can leave the connection idle long enough to be dropped.
         close_old_task_connections()
         with TradeData.storage_transaction(self.symbol, self.assert_lease_owned):
+            # Recheck the whole interval so newly overlapping rows are visible too.
             locked = list(
-                TradeData.objects.select_for_update().filter(pk__in=self.snapshot)
+                TradeData.objects.select_for_update().overlapping(
+                    self.symbol,
+                    start,
+                    end,
+                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+                )
             )
             if _source_snapshot(locked) != self.snapshot:
                 raise RuntimeError("TradeData changed during compaction.")
