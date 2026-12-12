@@ -7,6 +7,7 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
 from quant_tick.lib import (
     get_complete_interval_end,
+    get_current_time,
     iter_chunks,
     parse_datetime,
     parse_fixed_resolution_minutes,
@@ -44,7 +45,6 @@ from .hyperliquid import (
     hyperliquid_funding,
     hyperliquid_trades,
 )
-from .hyperliquid.candles import hyperliquid_candle_end
 from .hyperliquid.funding import HyperliquidFunding
 from .phoenix import phoenix_candles, phoenix_funding, phoenix_trades
 from .phoenix.constants import (
@@ -536,8 +536,7 @@ def _exchange_candle_fetch_windows(
     if requested is None:
         return []
     start, end = requested
-    if symbol.exchange == Exchange.HYPERLIQUID:
-        end = hyperliquid_candle_end(end)
+    end = min(end, get_current_time())
     if retry:
         return [(start, end)] if start < end else []
 

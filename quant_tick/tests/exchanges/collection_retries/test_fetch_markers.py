@@ -1,13 +1,33 @@
 from unittest.mock import patch
 
 import pandas as pd
+import time_machine
 
 from quant_tick.constants import Exchange
+from quant_tick.exchanges.api import exchange_candles
 
 from .base import HOUR, MINUTE, START, CollectionRetryTestCase, ms
 
 
 class CandleFetchMarkerTest(CollectionRetryTestCase):
+    def test_future_requests_leave_unclosed_hours_available_for_collection(self):
+        venue = Exchange.COINBASE
+        symbol = self.symbols[venue]
+        end = START + 3 * HOUR
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                self.candles(venue).delete()
+                self.market.set_candles(START, 1, HOUR)
+                with time_machine.travel(START + HOUR, tick=False):
+                    exchange_candles(symbol, START, end, resolution="1h", retry=retry)
+                    marker = self.candles(venue).get().json_data["_fetched_until"]
+                    self.assertEqual(marker, START + HOUR)
+
+                self.market.set_candles(START, 3, HOUR)
+                with time_machine.travel(end, tick=False):
+                    exchange_candles(symbol, START, end, resolution="1h")
+                self.assertEqual(self.candles(venue).count(), 3)
+
     def test_incomplete_native_open_does_not_cover_a_missing_closed_candle(self):
         start = START + 9 * HOUR
         for venue in (Exchange.COINBASE, Exchange.BYBIT_LINEAR):

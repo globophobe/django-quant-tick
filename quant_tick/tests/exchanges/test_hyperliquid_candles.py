@@ -161,10 +161,10 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         )
         stack = ExitStack()
         self.addCleanup(stack.close)
-        for name in ("hyperliquid", "quicknode"):
+        for module in ("api", "hyperliquid.candles", "quicknode.candles"):
             stack.enter_context(
                 patch(
-                    f"quant_tick.exchanges.{name}.candles.get_current_time",
+                    f"quant_tick.exchanges.{module}.get_current_time",
                     side_effect=lambda: market.now,
                 )
             )
