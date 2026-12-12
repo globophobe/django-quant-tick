@@ -154,7 +154,7 @@ def api(
     *,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Fetch exchange trades and persist them."""
+    """Collect trades for one symbol and pass each fetched slice to TradeData.write."""
 
     def on_data_frame(
         symbol: Symbol,
@@ -167,7 +167,7 @@ def api(
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
     ) -> DataFrame:
-        """Write one trade slice."""
+        """Treat trades as raw only when the adapter supplies no named frames."""
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raw_trades = trades
         TradeData.write(

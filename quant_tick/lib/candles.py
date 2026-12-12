@@ -58,7 +58,6 @@ def candles_to_data_frame(
             # A diagnostic must never turn a usable venue response into a failed fetch.
             with suppress(Exception):
                 _report_inconsistent_ohlc(df, *source)
-    # REST API, data is reverse order.
     return df.iloc[::-1] if reverse else df
 
 
@@ -200,7 +199,11 @@ def aggregate_candles(
     min_volume_exponent: int | None = None,
     min_notional_exponent: int | None = None,
 ) -> list[dict]:
-    """Aggregate candles"""
+    """Return one candle per nonempty window, indexed by its opening time.
+
+    Empty windows contribute no rows. Set as_data_frame=False to receive
+    a list of records with the timestamp in each record.
+    """
     data = []
     for ts_from, ts_to in iter_window(timestamp_from, timestamp_to, window):
         df = filter_by_timestamp(data_frame, ts_from, ts_to)
@@ -241,7 +244,7 @@ def aggregate_candle(
     min_notional_exponent: int | None = None,
     volume_brackets: list | None = None,
 ) -> dict:
-    """Aggregate candle."""
+    """Summarize ordered rows, using the first timestamp unless one is supplied."""
     ts = timestamp if timestamp else data_frame.iloc[0].timestamp
     data = {"timestamp": ts}
     data.update(_aggregate_ohlc(data_frame))
@@ -259,7 +262,7 @@ def aggregate_candle(
 
 
 def _aggregate_ohlc(df: DataFrame) -> dict:
-    """Aggregate OHLC from trade data."""
+    """Use stored extrema when a row represents more than its closing price."""
     if "price" in df.columns:
         return {
             "open": df.iloc[0].price,
@@ -280,7 +283,7 @@ def _aggregate_totals(
     min_volume_exponent: int | None = None,
     min_notional_exponent: int | None = None,
 ) -> dict:
-    """Aggregate volume, notional, ticks, and round fields."""
+    """Use all six totals together so filtered trades still count toward the candle."""
     data = {}
     has_totals = has_column_group(
         df,
@@ -380,6 +383,11 @@ def has_zero_trade_candle(
     timestamp_from: datetime,
     timestamp_to: datetime,
 ) -> bool:
+    """Check whether venue data establishes a quiet interval.
+
+    Only Bitfinex treats a missing candle as zero activity. Phoenix requires
+    a trade count because fills can have zero base and quote quantities.
+    """
     missing_candle_is_zero = exchange == Exchange.BITFINEX
     if not len(candles):
         return missing_candle_is_zero
@@ -389,7 +397,6 @@ def has_zero_trade_candle(
     if exchange == Exchange.PHOENIX and (
         "trades" not in candle or candle["trades"].isna().any()
     ):
-        # Phoenix can report real fills with zero base and quote quantities.
         return False
     if "trades" in candle:
         counts = candle["trades"]
@@ -477,7 +484,6 @@ def compare_aggregated_candles(
             timestamp = row.Index
             try:
                 candle = quantities.loc[timestamp]
-            # Candle may be missing from API result.
             except KeyError:
                 missing_exchange_rows = True
             else:

@@ -48,8 +48,6 @@ def upload_filtered_data_to(instance: "TradeData", filename: str) -> str:
 
 
 class TradeDataQuerySet(QuerySet):
-    """QuerySet helpers for TradeData."""
-
     def overlapping(
         self,
         symbol: Symbol,
@@ -102,7 +100,7 @@ class TradeDataQuerySet(QuerySet):
         return max(timestamp_from, covered_from)
 
     def get_last_uid(self, symbol: Symbol, timestamp: datetime.datetime) -> str:
-        """Get the first later non-empty uid for pagination recovery."""
+        """Find the first nonempty trade ID at or after the pagination boundary."""
         queryset = self.filter(symbol=symbol, timestamp__gte=timestamp)
         trade_data = queryset.exclude(uid="").order_by("timestamp").first()
         if trade_data:
@@ -148,7 +146,7 @@ class TradeDataQuerySet(QuerySet):
         timestamp_to: datetime.datetime,
         frequency: Frequency | tuple[Frequency, ...],
     ) -> int:
-        """Delete overlapping rows; release their files only after commit."""
+        """Delete entire overlapping rows and release their files only after commit."""
         with TradeData.storage_transaction(symbol):
             objs = list(
                 self.overlapping(symbol, timestamp_from, timestamp_to, frequency)
@@ -169,7 +167,12 @@ class TradeDataQuerySet(QuerySet):
 
 
 class TradeData(AbstractDataStorage):
-    """Trade data."""
+    """One minute, hour or day of trades for a symbol.
+
+    The validation result (ok) is True for a match, False for a mismatch
+    and None when verification is unavailable. It guides trade retries.
+    Candle generation can use trades in all three states.
+    """
 
     CANDLE_SOURCE_PRIORITY = (FileData.FILTERED, FileData.AGGREGATED, FileData.RAW)
 
@@ -250,12 +253,17 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
-        """Write trades, validate them, and invalidate affected candle checkpoints.
+        """Replace trade coverage and invalidate dependent candles per partition.
 
-        Historical inserts and replacements invalidate processed candle history
-        in the same transaction, regardless of the previous validation status.
-        Content-preserving storage compaction uses its separate writer.
-        Durations and partition boundaries use elapsed UTC time.
+        Use whole minutes and at most one day per call. A single aligned UTC
+        hour or day forms one partition. Other ranges split into minutes.
+
+        Each partition write and its invalidation share a transaction. Unless
+        the caller wraps the range in a transaction, earlier writes can
+        survive a later failure.
+
+        A write removes whole overlapping partitions. When retrying compacted
+        history, request the entire affected hour or day.
         """
         trades = TradePartition(raw_trades, aggregated_trades, filtered_trades)
         trades.require_frames()
@@ -367,8 +375,7 @@ class TradeData(AbstractDataStorage):
         obj = cls(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
-                # Warmup eligibility depends on history before this replacement.
-                # Cache invalidation rolls back with any failed trade write.
+                # Evaluate adaptive warmups before replacing the original history.
                 apps.get_model("quant_tick", "Candle").invalidate_from(
                     symbol, timestamp_from, timestamp_to
                 )

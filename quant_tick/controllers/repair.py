@@ -1,9 +1,9 @@
 """Repair native trade gaps with an optional historical provider.
 
-Persist validated native minutes first, then replace whole missing minutes with
-vendor data checked against validation candles. Empty
-vendor replies leave gaps retryable, and failures propagate after native progress
-has been saved. Existing failed partitions follow the collector's retry policy.
+Save verified native minutes before requesting gaps from the provider.
+An empty reply leaves a gap for retry unless the validation candles confirm
+zero activity throughout the interval. Provider errors propagate after
+native progress has been saved.
 """
 
 import pandas as pd

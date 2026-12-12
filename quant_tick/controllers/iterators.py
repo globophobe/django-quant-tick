@@ -16,7 +16,11 @@ from quant_tick.models.trades import TradeData
 
 
 class TradeDataIterator:
-    """Fetch missing complete UTC minutes, including partial request edges."""
+    """Plan trade fetches in whole UTC minutes.
+
+    Round partial request edges outward. Hourly fetches stop at the start
+    of the current minute.
+    """
 
     def __init__(self, symbol: Symbol) -> None:
         self.symbol = symbol
@@ -30,10 +34,7 @@ class TradeDataIterator:
         timestamp_to: datetime,
         retry: TradeDataRetry = False,
     ) -> Generator[tuple[datetime, datetime], None, None]:
-        """Iter all, by days in 1 hour chunks, further chunked by 1m intervals.
-
-        1 day -> 24 hours -> 60 minutes, etc.
-        """
+        """Yield missing ranges newest first, splitting at hour boundaries."""
         for ts_from, ts_to, existing in self.iter_days(
             timestamp_from,
             timestamp_to,
@@ -47,12 +48,11 @@ class TradeDataIterator:
         timestamp_to: datetime,
         retry: TradeDataRetry = False,
     ) -> Generator[tuple[datetime, datetime, list[datetime]], None, None]:
-        """Iterate day partitions that still need TradeData."""
+        """Yield each incomplete day with the minutes already covered."""
         if parse_datetime(timestamp_from) >= parse_datetime(timestamp_to):
             return
         timestamp_from = parse_datetime(timestamp_from).floor("min")
         timestamp_to = parse_datetime(timestamp_to).ceil("min")
-        # Trade data iterates from present to past.
         for ts_from, ts_to in iter_timeframe(
             timestamp_from, timestamp_to, value="1d", reverse=True
         ):
@@ -70,7 +70,7 @@ class TradeDataIterator:
         timestamp_to: datetime,
         partition_existing: list[datetime],
     ) -> Generator[tuple[datetime, datetime], None, None]:
-        """Iterate missing hour partitions, then missing minute windows inside them."""
+        """Group consecutive missing minutes within each hour."""
         if parse_datetime(timestamp_from) >= parse_datetime(timestamp_to):
             return
         timestamp_from = parse_datetime(timestamp_from).floor("min")
@@ -98,7 +98,12 @@ class TradeDataIterator:
         timestamp_to: datetime,
         retry: TradeDataRetry = False,
     ) -> list[datetime]:
-        """Return coverage without mutating stored rows or files during discovery."""
+        """Return the minutes that should be skipped during this fetch.
+
+        Ordinary collection keeps all stored coverage. A retry reopens failed
+        partitions. RETRY_INDETERMINATE also reopens unverified ones. Discovery
+        leaves the existing rows and files in place until a replacement arrives.
+        """
         queryset = TradeData.objects.overlapping(
             self.symbol,
             timestamp_from,
@@ -107,7 +112,6 @@ class TradeDataIterator:
         )
         if retry:
             retry_indeterminate = retry == RETRY_INDETERMINATE
-            # Only leave rows that should block refetching in the existing set.
             if retry_indeterminate:
                 queryset = queryset.filter(ok=True)
             else:

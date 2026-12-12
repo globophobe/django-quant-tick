@@ -39,11 +39,10 @@ def use_s3() -> datetime:
 
 
 def get_archive_followup_start(timestamp_from: datetime.datetime) -> datetime.datetime:
-    """Start archive-backed WebSocket/REST follow-up at seven-days-ago UTC midnight.
+    """Clamp the follow-up start to UTC midnight seven days ago at the earliest.
 
-    The archive pass retains the requested range, including retries. REST-only
-    collectors do not use this cutoff. Midnight keeps stored daily/hourly
-    partitions visible to coverage checks and avoids a partial leading day.
+    A midnight cutoff keeps the first day intact for coverage checks. The
+    archive pass and REST-only collectors retain the full requested range.
     """
     cutoff = get_min_time(get_current_time(), "1d") - datetime.timedelta(days=7)
     return max(timestamp_from, cutoff)
@@ -60,7 +59,11 @@ def collect_archive_trades(
     retry: TradeDataRetry = False,
     verbose: bool = False,
 ) -> None:
-    """Save validated recent minutes, collect archives, then revisit recent gaps."""
+    """Collect archives over the requested range and revisit recent gaps.
+
+    Unless retry is True, save verified WebSocket minutes before downloading
+    archives so later passes can skip those minutes.
+    """
     options = {
         "timestamp_to": timestamp_to,
         "on_data_frame": on_data_frame,
@@ -118,7 +121,7 @@ class ExchangeS3(BaseController):
         ]
 
     def main(self) -> None:
-        """Fetch daily S3 files and persist matching partitions."""
+        """Write a whole day only when the entire day needs fetching."""
         iterator = TradeDataIterator(self.symbol)
         for timestamp_from, timestamp_to, existing in iterator.iter_days(
             self.timestamp_from,
@@ -219,7 +222,7 @@ class _ArchiveOrder:
 
 
 class ChunkedExchangeS3(ExchangeS3):
-    """Process complete daily archives in bounded timestamp frames."""
+    """Combine archive chunks by UTC hour, checking order across chunk boundaries."""
 
     archive_chunksize = 200_000
     allow_descending_archive = False
@@ -242,6 +245,7 @@ class ChunkedExchangeS3(ExchangeS3):
     def iter_archive_hours(
         self, data_frames: Iterable[DataFrame]
     ) -> Iterator[tuple[datetime.datetime, DataFrame]]:
+        """Yield hours in archive order with chronological trades inside each hour."""
         order = _ArchiveOrder(allow_descending=self.allow_descending_archive)
         parts = self._iter_hour_parts(data_frames, order)
         for hour, group in groupby(parts, key=itemgetter(0)):

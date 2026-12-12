@@ -21,17 +21,14 @@ class DailyTarget:
 
 
 class AdaptiveCandle(ConstantCandle):
-    """Moving-average threshold candles.
+    """Set each day's threshold from the preceding days' average activity.
 
-    These candles recompute `target_value` from recent daily activity and
-    `target_candles_per_day`, so the threshold adapts with market activity.
-    Example: if a 7-day average volume is 240,000 and the target is 24
-    candles per day, each candle closes at 10,000 volume.
-    Historical trade repairs rewind the series so the daily targets are computed
-    again from repaired inputs. Ordinary resumes reuse the saved current target.
-    Commands and callbacks require a positive threshold. Warmups and target
-    partitions use available trades regardless of validation status. Quiet
-    warmups retain a checkpoint so a later source repair can make the day eligible.
+    With average daily quote volume of 240,000 and a target of 24 candles
+    per day, the threshold is 10,000. Ordinary resumes reuse the saved
+    target. A warmup correction invalidates dependent targets and candles.
+
+    A fully covered warmup with zero activity can advance the checkpoint.
+    Aggregation still requires a positive threshold.
     """
 
     def get_initial_cache(self, timestamp: datetime, *, anchor=None) -> dict:
@@ -53,7 +50,7 @@ class AdaptiveCandle(ConstantCandle):
         return data
 
     def get_trade_data_for_moving_average(self, timestamp: datetime) -> QuerySet:
-        """Get daily trade data for the moving-average window."""
+        """Include all partition sizes from the preceding UTC days."""
         start, end = adaptive_warmup_bounds(timestamp, self.json_data)
         return TradeData.objects.filter(
             symbol=self.symbol, timestamp__gte=start, timestamp__lt=end

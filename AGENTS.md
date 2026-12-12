@@ -1,75 +1,126 @@
-## Commands
+# Working on this project
 
-- Run tests with `cd demo && python manage.py test quant_tick`.
-- Run `ruff check .` to lint.
-- Project tasks live in `demo/tasks.py`; use `cd demo && invoke --list` to inspect them.
-- Common task shortcuts:
-  - `cd demo && invoke coverage`
-  - `cd demo && invoke makemigrations`
-  - `cd demo && invoke migrate`
-  - `cd demo && invoke format`
+## Local checks
 
-## Testing Policy
+- Run `ruff check .` at the repository root.
+- Run the Django suite with `cd demo && python manage.py test quant_tick`.
+  Use SQLite routinely. Production uses PostgreSQL, so check database-specific
+  behavior such as row locking and server-side cursors on local PostgreSQL.
+- Prefer strengthening existing tests. Cover production paths, domain rules and
+  specific regressions. Rewrite or remove misleading or redundant cases.
+- Run `cd demo && invoke --list` to see the tasks in [demo/tasks.py](demo/tasks.py),
+  including `makemigrations` and `migrate`.
 
-- Use SQLite for routine tests. Production runs on PostgreSQL, so use local PostgreSQL for focused checks of database-specific behavior such as row locking and server-side cursors.
-- Prefer strengthening or correcting existing tests over adding new ones.
-- Do not preserve misleading legacy tests; rename, rewrite, or remove them.
-- Focus tests on production paths, domain invariants, and specific regressions.
-- Avoid broad, redundant, or low-value coverage.
+## Where to start
 
-## Project Structure
+The reusable app lives in `quant_tick/`. The Django project and deployment tools
+live in `demo/`.
 
-- `demo/` is the thin Django project and deployment harness.
-- `quant_tick/` is the reusable application package.
-- `demo/tasks.py` is the task automation entrypoint.
+| Task | Start here |
+| --- | --- |
+| Collect trades | [Exchange dispatch](quant_tick/exchanges/api.py), [missing intervals](quant_tick/controllers/iterators.py), [REST and WebSocket](quant_tick/controllers/rest.py), [archives](quant_tick/controllers/s3.py) |
+| Write trades and invalidate candles | [TradeData.write](quant_tick/models/trades.py) and [candle invalidation](quant_tick/controllers/candle_invalidation.py) |
+| Build or resume candles | [CandleAggregator](quant_tick/controllers/candles.py), [candle types](quant_tick/models/candle_types/) and [aggregation functions](quant_tick/lib/candles.py) |
+| Compact or clean up storage | [Storage operations](quant_tick/storage.py), [trade compaction](quant_tick/services/trade_compaction.py) and [coverage checks](quant_tick/services/trade_coverage.py) |
 
-## Domain Notes
+## Market data
 
-- `notional` is the physical quantity.
-- `volume` is the quote-value amount.
-- Use `Decimal` for financial calculations.
-- Trade-level realized variance and its endpoint metadata are retired; do not regenerate them or require them for candle collection, compaction, or cleanup.
-- Do not sort or attempt to dedup timestamps, unless exchange APIs are known to return data out of order or with dups.
+- Use `Decimal` for financial calculations. `notional` is physical quantity and
+  `volume` is quote value.
+- Preserve venue prices, quantities, funding rates and timestamps in their
+  documented units, including zero, negative or contradictory values. Additional
+  data-quality filters require an explicit request.
+- Preserve source order and distinct trades with equal timestamps. Sort or
+  deduplicate only for known venue ordering or duplication issues.
+- Report inconsistent OHLC to Sentry once per affected native fetch if the high
+  is below the low or the open or close falls outside that range. Keep the
+  reported values and continue even if the notification fails.
+- Validate response structure and required fields. An API error, decoding
+  failure or incomplete fetch must never become an empty success that permits
+  deletion of stored history.
+- Review decoding, market selection, pagination, fetch bounds, aggregation and
+  storage. Demonstrate a project error before treating unusual venue data as a bug.
+- Check derived data and reconstructed state against venue inputs. Resampling,
+  compaction, cleanup and retries must preserve the observations and coverage
+  they claim to replace.
+- Trade-level realized variance and its endpoint metadata are retired. Never
+  regenerate them or require them for candle collection, compaction or cleanup.
 
-## Exchange Data Policy
+## Configuration
 
-- Trust exchange-reported market data. Preserve reported prices, quantities, funding rates, and timestamps using the venue's documented units and conventions.
-- Do not reject, clamp, rewrite, or discard an observation merely because its values look implausible or contradictory. This includes inconsistent OHLC, zero or negative numeric values, and unusual timestamps. Additional data-quality filters require an explicit user request.
-- Report a high below the low or an open or close outside that range to Sentry once per affected native candle fetch. Collection continues with the reported values even if the notification fails.
-- Focus fixes and reviews on errors this project introduces: incorrect decoding or units, wrong market attribution, incomplete pagination, wrong fetch windows, incorrect aggregation, and loss or alteration of stored data.
-- Validate the response structure and fields needed to interpret the requested data. An API error, undecodable response, or incomplete fetch must not become an empty successful result that authorizes deleting saved history.
-- Validate derived data and reconstructed state against the authoritative venue inputs. Resampling, compaction, cleanup, and retries must preserve the observations and coverage they claim to replace.
-- A synthetic implausible exchange value alone is not evidence of an implementation defect. Demonstrate what the implementation gets wrong when interpreting, transforming, or persisting the data; do not introduce speculative upstream-data policing as a fix.
+User-configured `Symbol` and `Candle` settings stay fixed after creation. These
+include identity, date bounds, storage modes, filters, source, window, threshold
+and adaptive parameters. Only support in-place changes, including refresh or
+migration logic, on explicit request.
 
-## Symbol and Candle Configuration
+Operational flags such as `is_active`, exchange metadata and checkpoints can
+change. Backfills, corrections and retries with different command dates remain
+supported.
 
-- User-configured `Symbol` and `Candle` data settings are fixed after creation in the supported workflow. This includes symbol identity, `date_from`, storage modes and filters, and candle source, date bounds, window, threshold and adaptive parameters.
-- In-place changes to those settings are outside the supported workflow unless the user explicitly requests support for them. Assess findings against this assumption; do not add configuration-refresh, migration or rebuild machinery solely to accommodate such changes, including collectors holding objects loaded before a configuration change.
-- Operational controls such as `is_active`, exchange-discovered metadata, and collector-maintained state such as checkpoints are separate from these user-configured data settings.
-- Historical backfills, retries and source corrections remain supported. Changing a command's requested dates is not a `Symbol` or `Candle` configuration change. Apply the trade-repair policy below when those writes affect existing candle history.
+## Trade collection and repairs
 
-## Trade Repair and Candle Rebuilding
+Trade collection and candle generation are best effort. `TradeData.ok` guides
+diagnostics and retries. Use available trades for initial candles, appends,
+warmups and rebuilding regardless of validation status. That status alone must
+never trigger a candle error or backoff.
 
-- Trade collection and candle generation are best effort. `TradeData.ok` records validation for diagnostics and trade retries; `ok=False` or `ok=None` must not by itself block initial candles, appends, adaptive warmups, or regeneration. Validation status alone must not raise a candle-task error or trigger backoff.
-- Trade collection owns cache invalidation. Historical inserts and replacements affecting processed candle history roll back its cache to the preceding usable checkpoint and delete the dependent generated candles in the same transaction as the trade write. This includes missing partitions and repairs of `ok=None` or `ok=False` partitions. If no preceding checkpoint survives, keep the initial running state and original start for ordinary regeneration. Fixed-window corrections preserve later independent candles and checkpoints; threshold candles retain their sequential dependency.
-- Commands and scheduled callbacks resume that remaining checkpoint through the ordinary aggregation path. Do not add a persistent rebuild field, a separate repair mode, validation gates, or a second calculation path. A later source correction performs the same invalidation again.
-- The scheduled trade workflow automatically retries `ok=False` and `ok=None` partitions in the most recent hour, then fills gaps across the wider lookback. Keep the two-hour delay on trade compaction so it stays outside the automatic retry window.
-- Manual historical trade retries are optional. When retrying compacted history, request the entire affected hour or day. The first write can replace the whole overlapping partition, so a narrow request or an interruption between writes can leave gaps. This is an accepted tradeoff for manual retries. Do not require `ok=True` on every source row for compaction or add partial file reconstruction to handle this case.
-- Source repairs use the requested fetch range without automatically expanding it to compacted partition boundaries. Cache invalidation does not initiate additional historical API requests. Regeneration reads stored trades and may extend beyond an individual candle command's start.
-- Adaptive candles retain their configured moving-average warmup and positive-threshold requirement. Correcting that warmup invalidates dependent output. `cache_reset` retains its existing calendar reset behavior: reaching a new year resets the running candle state, without replaying the previous year's candles. An adaptive threshold may use preceding-year trade summaries within its configured lookback.
-- Adaptive checkpoints record the original requested history start in `history_from`. Backfill missing starts before upgrading. A skipped warmup can place the first checkpoint later than the original request.
-- Keep trade writes and cache invalidation atomic. An actual trade-write failure restores the prior rows and caches. Explicit candle retries prepare their replacement before deleting saved output; ordinary generation checkpoints its progress. Use the caller's existing gap allowance throughout.
-- Ordinary appends and content-preserving trade compaction reuse cached running totals. Do not add persistent partition fingerprints, duplicate source histories, or general historical replay to rediscover changes the trade writer can invalidate directly.
-- Keep concise checks for concurrent source or candle writes. Compatibility is limited to actually deployed checkpoint formats and fields needed to resume; a bounded read to recover a missing calculation field is acceptable, a general legacy-history reconstruction framework is not.
-- Repairs must use the supported trade collector/writer. Direct edits to database rows or stored files do not invalidate generated candles and require an explicit candle retry.
+The [trade iterator](quant_tick/controllers/iterators.py) fills gaps in every mode.
 
-## Code Style
+| `trades` option | Existing partitions eligible for refetch |
+| --- | --- |
+| Neither flag | None |
+| `--retry` | Failed validation (`ok=False`) |
+| `--retry-indeterminate` | Failed or unverified (`ok=False` or `ok=None`) |
 
-- Prefer "this project" in documentation and docstrings; reserve the package name for commands or identifiers that require it. Keep documentation self-contained without referring to downstream projects.
-- Keep code concise and readable.
-- Prefer minimal comments.
-- Keep imports at the top of the file.
-- Use distinct variable names; avoid shadowing.
-- Avoid unnecessary intermediate variables unless they improve readability.
-- Use short, clear abbreviations consistently, for example `df` for data frame and `cfg` for config.
-- Avoid calling functions directly inside f-strings.
+The [scheduled collector](quant_tick/views/aggregate_trades.py) retries failed
+and unverified partitions in the latest hour, then fills gaps over the wider
+lookback. Keep the two-hour compaction delay to protect this retry window.
+
+Manual historical retries are optional. **For compacted history, request the
+entire affected hour or day.** The first write can replace the whole overlapping
+partition. A narrow request or interruption can leave gaps. This is an accepted
+tradeoff. Do not expand requests to compacted boundaries or reconstruct partial
+files. Compaction does not require every source row to have `ok=True`.
+
+Use the trade collector or writer for repairs. Direct edits to files or database
+rows bypass invalidation and require an explicit candle retry.
+
+## Candle recovery
+
+- Each trade partition write shares a transaction with its cache invalidation.
+  A failure restores that partition's prior rows and caches. Earlier partitions
+  may already have committed.
+- When a trade insert or replacement affects processed history, the writer
+  removes dependent candles and rolls back to the preceding usable checkpoint.
+  If none survives, retain the initial state and original start. Preserve later
+  independent fixed windows. Threshold candles depend on earlier running totals.
+- Commands and callbacks resume ordinary aggregation from stored trades.
+  Regeneration can start before the command range. Invalidation never fetches
+  venue data. Do not add persistent rebuild flags, separate repair paths or
+  validation gates.
+- Explicit candle retries prepare replacement output before deleting saved rows.
+  Ordinary appends checkpoint progress. Respect the caller's gap allowance and
+  recheck concurrent changes before writing.
+- Reuse cached totals on appends and content-preserving compaction. Avoid
+  partition fingerprints, duplicate source histories and general replay. Limit
+  compatibility to deployed checkpoint formats. A bounded read may recover a
+  missing calculation field.
+
+Adaptive candles require their configured warmup and a positive threshold.
+Correcting warmup data invalidates dependent output. A yearly `cache_reset`
+restarts running totals on January 1 without replaying the prior year. The
+moving average can still use prior-year summaries within its lookback.
+
+Before upgrading, backfill missing adaptive checkpoint `history_from` values
+from the original requested start. A skipped warmup can make the first
+checkpoint too late to infer that start.
+
+## Code style
+
+- Keep code concise, imports at the top and names distinct. Avoid shadowing,
+  unnecessary intermediates and function calls inside f-strings. Use clear
+  abbreviations consistently, such as `df` and `cfg`.
+- Document caller-visible behavior in docstrings. Reserve comments for
+  non-obvious decisions and ordering constraints.
+- Keep documentation self-contained. Prefer "this project" and reserve the
+  package name for commands and identifiers. Omit references to downstream projects.

@@ -15,15 +15,12 @@ from ..trades import TradeData
 
 
 class TimeBasedCandle(Candle):
-    """Fixed-window candles.
+    """Keep the original window boundaries across gaps and compaction.
 
-    All slices retain their next boundary, so gaps and file compaction cannot change
-    the series phase. Retries include complete affected windows on that phase.
-    If the available source cannot rebuild a saved window in full,
-    its candles and checkpoints remain unchanged. Coarser checkpoints retain
-    coverage outside the repair, with their terminal state on the surviving tail.
-    Trade repairs invalidate affected windows and retain later independent ones.
-    A partial rebuild retains its resume point before later saved checkpoints.
+    Explicit retries expand to full windows and preserve saved output if
+    the source cannot rebuild it. A trade correction invalidates affected
+    windows and preserves later independent ones. A split checkpoint keeps
+    its terminal state on the surviving tail.
     """
 
     def get_trade_candle(
@@ -34,7 +31,11 @@ class TimeBasedCandle(Candle):
         *,
         anchor=None,
     ) -> dict | None:
-        """Reuse complete metrics for aligned daily-or-higher slices; otherwise read trades."""
+        """Reuse a complete partition summary only within a single window.
+
+        The window must span at least a day. The source and rounding settings
+        must match, and volume brackets require the underlying trades.
+        """
         if self.json_data.get("volume_brackets"):
             return None
         step = pd.Timedelta(self.json_data["window"])
@@ -295,7 +296,7 @@ class TimeBasedCandle(Candle):
             elif "next" in cache_data:
                 candle = cache_data.pop("next")
                 data.append(candle)
-        # Handle incomplete window
+
         could_not_iterate = ts_to is None
         could_not_complete = ts_to and ts_to != timestamp_to
 

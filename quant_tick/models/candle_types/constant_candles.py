@@ -13,14 +13,12 @@ from ..trades import TradeData
 
 
 class ConstantCandle(Candle):
-    """Constant-threshold candles.
+    """Close a candle when its running total reaches target_value.
 
-    These candles close when cumulative ticks, volume, or notional reaches
-    `target_value`. Example: a volume candle with `target_value=10_000`
-    closes each time 10,000 units trade.
-
-    Optional `cache_reset` settings restart the running total on calendar
-    day, week, month, quarter, or year boundaries.
+    The total measures ticks, quote volume or physical quantity. The trade
+    that crosses the threshold belongs entirely to the closing candle.
+    A calendar reset emits any unfinished candle before starting a new
+    total for the day, week, month, quarter or year.
     """
 
     def get_initial_cache(self, timestamp: datetime, *, anchor=None) -> dict:
@@ -172,7 +170,6 @@ class ConstantCandle(Candle):
                     cache_data["sample_value"] = 0
                     start = index + 1
 
-        # Cache incomplete candle
         is_last_row = start == len(data_frame)
         if not is_last_row:
             df = data_frame.iloc[start:]

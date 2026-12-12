@@ -30,6 +30,7 @@ from quant_tick.services.trade_coverage import has_matching_trade_coverage
 
 logger = logging.getLogger(__name__)
 
+# Keep compacted partitions outside the one-hour automatic retry window.
 COMPACT_RECENT_DELAY = pd.Timedelta("2h")
 
 
@@ -102,9 +103,9 @@ def convert_trade_data_to_daily(
     timestamp_to: datetime.datetime,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Convert trade data by minute, or hourly, to daily.
+    """Compact complete hours before checking each day for full coverage.
 
-    * Convert any order.
+    A day can combine newly compacted hours with previously stored ones.
     """
     queryset = TradeData.objects.filter(
         symbol=symbol, frequency__in=(Frequency.MINUTE, Frequency.HOUR)
@@ -122,7 +123,6 @@ def convert_trade_data_to_daily(
         for daily_ts_from, daily_ts_to in iter_timeframe(
             timestamp_from, timestamp_to, value="1d", reverse=True
         ):
-            # First, convert any complete hours of minute data to hourly.
             minute_trade_data = queryset.filter(
                 timestamp__gte=daily_ts_from,
                 timestamp__lt=daily_ts_to,
@@ -151,7 +151,6 @@ def convert_trade_data_to_daily(
                         assert_lease_owned=assert_lease_owned,
                     )
 
-            # Then, convert hourly to daily if complete.
             hourly_trade_data = queryset.filter(
                 timestamp__gte=daily_ts_from,
                 timestamp__lt=daily_ts_to,

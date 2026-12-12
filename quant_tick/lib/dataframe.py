@@ -11,13 +11,13 @@ DECIMAL_CLOSE_EPSILON = Decimal("1e-8")
 
 
 def calculate_notional(data_frame: DataFrame) -> DataFrame:
-    """Calculate notional."""
+    """Derive physical quantity from quote volume and price in place."""
     data_frame["notional"] = data_frame["volume"] / data_frame["price"]
     return data_frame
 
 
 def calculate_tick_rule(data_frame: DataFrame) -> DataFrame:
-    """Calculate tick rule."""
+    """Map PlusTick and ZeroPlusTick to buys and all other directions to sells."""
     data_frame["tickRule"] = np.where(
         data_frame["tickDirection"].isin(("PlusTick", "ZeroPlusTick")), 1, -1
     )
@@ -25,14 +25,13 @@ def calculate_tick_rule(data_frame: DataFrame) -> DataFrame:
 
 
 def set_dtypes(data_frame: DataFrame) -> DataFrame:
-    """Set dtypes."""
+    """Convert price and quote volume to Decimal in place."""
     for column in ("price", "volume"):
         data_frame = set_type_decimal(data_frame, column)
     return data_frame
 
 
 def set_type_decimal(data_frame: DataFrame, column: str) -> DataFrame:
-    """Set type decimal."""
     data_frame[column] = data_frame[column].map(Decimal)
     return data_frame
 
@@ -55,7 +54,6 @@ def normalize_timestamp_data_frame(data_frame: DataFrame) -> DataFrame:
 
 
 def assert_type_decimal(data_frame: DataFrame, columns: Iterable[str]) -> None:
-    """Assert type decimal."""
     for column in columns:
         assert all(isinstance(value, Decimal) for value in data_frame[column])
 

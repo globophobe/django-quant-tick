@@ -15,7 +15,7 @@ def get_next_cache(
     min_notional_exponent: int | None = None,
     volume_brackets: list | None = None,
 ) -> dict:
-    """Get next cache."""
+    """Update cache_data["next"] with this slice of the unfinished candle."""
     values = aggregate_candle(
         data_frame,
         timestamp,
@@ -32,7 +32,10 @@ def get_next_cache(
 
 
 def merge_cache(previous: dict, current: dict) -> dict:
-    """Merge prices, quantities, counts, and configured trade metrics."""
+    """Merge earlier trades into current in place and return it.
+
+    Keep the earlier opening time and price and the later close.
+    """
     if "volumeBrackets" in previous or "volumeBrackets" in current:
         current["volumeBrackets"] = merge_volume_brackets(
             previous.get("volumeBrackets"), current.get("volumeBrackets")

@@ -34,12 +34,16 @@ logger = logging.getLogger(__name__)
 
 
 def camel_to_snake(value: str) -> str:
-    """Convert camelCase to snake_case."""
     return re.sub(r"(?<!^)(?=[A-Z])", "_", value).lower()
 
 
 class Candle(AbstractCodeName, PolymorphicModel):
-    """Base candle model with optional json_data.volume_brackets quote cutoffs."""
+    """A series built from one symbol's stored trades.
+
+    CandleAggregator coordinates each run. Subclasses choose the window or
+    threshold and which later candles depend on a corrected trade.
+    Optional volume_brackets in json_data are quote-value cutoffs.
+    """
 
     symbol = models.ForeignKey(
         "quant_tick.Symbol",
@@ -173,7 +177,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         return self.get_candle_cache(timestamp_from, timestamp_to, retry=True)
 
     def get_initial_cache(self, timestamp: datetime, *, anchor=None) -> dict:
-        """Hook for the initial cache state."""
         return {}
 
     def get_retry_timestamp_from(
@@ -184,11 +187,10 @@ class Candle(AbstractCodeName, PolymorphicModel):
         max_gap: timedelta = timedelta(0),
         cached: bool = True,
     ) -> datetime:
-        """Return timestamp for retry."""
+        """Resume from the checkpoint end, even if it precedes the retry range."""
         return cache_end
 
     def get_cache_data(self, timestamp: datetime, data: dict, *, run=None) -> dict:
-        """Hook for per-slice cache updates."""
         return data
 
     def get_rollback_state(self, timestamp, restart, data):
@@ -207,6 +209,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
     @staticmethod
     def checkpoint_history_from(saved, first_timestamp, config):
+        """An adaptive series may skip warmup days before its first checkpoint."""
         if saved is not None:
             return parse_datetime(saved)
         if config.get("moving_average_number_of_days"):
@@ -526,7 +529,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
         *,
         anchor=None,
     ) -> dict | None:
-        """Return a trade candle when this slice can use one."""
+        """Return a reusable partition summary or None to load the trade file."""
         return None
 
     def get_partition_action(
@@ -559,13 +562,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
         raise NotImplementedError
 
     def _preprocess_data(self, data_frame: DataFrame, cache_data: dict) -> DataFrame:
-        """Preprocess data before iteration. Override in mixins."""
         return data_frame
 
     def _aggregate_candle(
         self, df: DataFrame, timestamp: datetime | None = None
     ) -> dict:
-        """Aggregate one candle payload from a trade slice."""
         return aggregate_candle(
             df,
             timestamp=timestamp,
@@ -575,7 +576,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
 
     def _merge_cache(self, prev: dict, curr: dict) -> dict:
-        """Hook for merging cached candle state into a finished candle."""
         return merge_cache(prev, curr)
 
     def _get_next_cache(
@@ -584,7 +584,6 @@ class Candle(AbstractCodeName, PolymorphicModel):
         cache_data: dict,
         timestamp: datetime | None = None,
     ) -> dict:
-        """Hook for building the next incomplete-cache payload."""
         return get_next_cache(
             df,
             cache_data,
@@ -682,7 +681,11 @@ class Candle(AbstractCodeName, PolymorphicModel):
 
 
 class CandleCache(models.Model):
-    """Cached incomplete candle state keyed by covered minutes."""
+    """State at the end of a processed interval.
+
+    A zero-minute row marks where to restart after a repair. It contributes
+    no coverage and takes precedence over later independent checkpoints.
+    """
 
     candle = models.ForeignKey(
         "quant_tick.Candle", related_name="data", on_delete=models.CASCADE
@@ -693,7 +696,7 @@ class CandleCache(models.Model):
 
     @staticmethod
     def end_expression():
-        """Exclusive end of the checkpoint's coverage, measured in minutes."""
+        """Compute the exclusive end from the start and duration in minutes."""
         return F("timestamp") + models.ExpressionWrapper(
             Cast("frequency", models.IntegerField()) * timedelta(minutes=1),
             output_field=models.DurationField(),
@@ -711,8 +714,6 @@ class CandleCache(models.Model):
 
 
 class CandleDataManager(models.Manager):
-    """Manager for constructing candle rows from aggregated data."""
-
     def from_data(self, candle: Candle, data: dict) -> "CandleData":
         """Build one CandleData row from aggregated candle output."""
         remaining = dict(data)
@@ -731,7 +732,7 @@ class CandleDataManager(models.Manager):
 
 
 class CandleData(models.Model):
-    """Stored aggregated candle row."""
+    """One aggregated candle, including any configured metrics in extra_data."""
 
     DATA_FIELDS = (
         "open",

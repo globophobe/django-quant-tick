@@ -38,7 +38,7 @@ def is_terminal_page(
     interval: timedelta,
     max_results: int,
 ) -> bool:
-    """Check whether the API page is terminal."""
+    """A short page can still span a full window when intervals are missing."""
     if len(data) >= max_results:
         return False
     timestamps = [get_timestamp(item) for item in data]
@@ -60,7 +60,11 @@ def iter_api(
     log_format: str | None = None,
     is_terminal_page: Callable[[list], bool] | None = None,
 ) -> list:
-    """Iterate a paginated exchange API until the partition is covered."""
+    """Return the rows, whether the API is exhausted, and the next cursor.
+
+    Reaching timestamp_from can end this fetch while leaving older pages
+    available for the next partition.
+    """
     results = []
     last_data = []
     stop_iteration = False
@@ -74,13 +78,11 @@ def iter_api(
         else:
             last_trade = data[-1]
             timestamp = get_api_timestamp(last_trade)
-            # Next pagination_id
             pagination_id = get_api_pagination_id(
                 timestamp, last_data=last_data, data=data
             )
-            # B/C unique
+            # Some venues repeat the boundary trade across pages.
             last_data = data
-            # Append results
             results += data
             is_terminal = (
                 is_terminal_page(data)
@@ -89,16 +91,13 @@ def iter_api(
             )
             is_last_iteration = pagination_id is None or is_terminal
             is_within_partition = timestamp_from and timestamp > timestamp_from
-            # Maybe stop iteration
             if is_last_iteration or not is_within_partition:
                 stop_iteration = True
-            # Basic logging for stackdriver
             if log_format and timestamp:
                 t = timestamp.replace(tzinfo=None).isoformat()
                 if not timestamp.microsecond:
                     t += ".000000"
                 logger.info(log_format.format(timestamp=t))
-        # Throttle requests
         elapsed = time.time() - start
         if elapsed < min_elapsed_per_request:
             time.sleep(min_elapsed_per_request - elapsed)
@@ -604,7 +603,7 @@ class ExchangeREST(BaseController):
     def split_trades(
         self, timestamp_from: datetime, timestamp_to: datetime, trades: list[dict]
     ) -> tuple[list[dict], list[dict]]:
-        """Split fetched trades into the current partition and buffered remainder."""
+        """Keep the first occurrence of each trade ID and buffer older trades."""
         unique = set()
         valid_trades = []
         buffered_trades = []
@@ -624,9 +623,8 @@ class ExchangeREST(BaseController):
         raise NotImplementedError
 
     def get_data_frame(self, trades: list) -> DataFrame:
-        """Build a DataFrame from normalized trades in ascending order."""
+        """Reverse the newest-first REST response for chronological aggregation."""
         data_frame = pd.DataFrame(trades, columns=self.columns)
-        # REST API, data is reverse order
         return data_frame.iloc[::-1]
 
     def assert_data_frame(
@@ -636,11 +634,9 @@ class ExchangeREST(BaseController):
         data_frame: DataFrame,
         trades: list | None = None,
     ) -> None:
-        """Assert basic integrity of a normalized trade frame."""
-        # Are trades unique?
+        """Check trade IDs, decimal amounts and the time span of multirow frames."""
         assert len(data_frame["uid"].unique()) == len(trades)
         assert_type_decimal(data_frame, ("price", "volume", "notional"))
-        # Are trades within partition?
         df = data_frame.sort_values(["timestamp", "nanoseconds", "index"])
         if len(df) >= 2:
             assert (
@@ -659,10 +655,9 @@ class ExchangeWebSocket(ExchangeREST):
 
 
 class IntegerPaginationMixin:
-    """REST APIs with integer pagination."""
+    """Resume backward pagination from the next stored trade ID."""
 
     def get_pagination_id(self, timestamp_from: datetime) -> int | None:
-        """Get integer pagination_id."""
         return TradeData.objects.get_last_uid(self.symbol, timestamp_from)
 
 
@@ -676,9 +671,8 @@ class SequentialIntegerMixin(IntegerPaginationMixin):
         data_frame: DataFrame,
         trades: list | None = None,
     ) -> None:
-        """Assert sequential integer data_frame."""
+        """Check that the ID span matches the trade count in either direction."""
         super().assert_data_frame(timestamp_from, timestamp_to, data_frame, trades)
-        # Missing orders.
         expected = len(trades) - 1
         diff = data_frame["index"].diff().dropna()
         assert abs(diff.sum()) == expected
