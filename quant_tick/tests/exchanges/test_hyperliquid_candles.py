@@ -592,6 +592,24 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
                     [(start + i * hour, 91 + i, 1) for i in range(3)],
                 )
 
+    def test_sparse_backfill_preserves_native_candles_across_the_range(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        end = start + pd.Timedelta("30h")
+        opens = pd.date_range(start, end, freq="3min", inclusive="left")
+        symbol = self.get_hyperliquid_symbol()
+        market = self.history_market(start)
+        market.now = end
+        market.fallback = False
+        market.bars = [(opens[0], 111), (opens[-1], 112)]
+        self.read_history(symbol, start, end, retry=True, resolution=1)
+
+        market.now += pd.Timedelta("10d")
+        market.fallback = True
+        market.fills = [(at, 100) for at in opens]
+        saved = self.read_history(symbol, start, end, retry=True, resolution=1)
+        native = dict(market.bars)
+        self.assertEqual(saved, [(at, native.get(at, 100), 1) for at in opens])
+
     def test_sparse_fallback_refresh_loads_only_its_neighbors(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
         minute = pd.Timedelta("1min")

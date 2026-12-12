@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import batched
 from typing import TYPE_CHECKING
 
 import pandas as pd
@@ -147,10 +148,8 @@ class HyperliquidCandleReconciler:
                 fallback_opens.add(at)
         return native_buckets, fallback_opens
 
-    def _overlap_candidates(self, rows, covered):
-        """Read neighboring intervals that survive the native retry."""
-        if not rows and not self.native_overlaps:
-            return self.stored.none()
+    def _overlap_bounds(self, rows):
+        """Merge neighboring search ranges while leaving gaps in sparse history."""
         bounds = []
         for at in sorted({row.timestamp for row in rows} | set(self.native_overlaps)):
             lower = at - self.interval
@@ -161,15 +160,31 @@ class HyperliquidCandleReconciler:
                 bounds[-1] = bounds[-1][0], max(upper, bounds[-1][1])
             else:
                 bounds.append((lower, upper))
-        near = Q(timestamp__in=self.native_overlaps)
-        for lower, upper in bounds:
-            near |= Q(timestamp__gte=lower, timestamp__lte=upper)
-            near |= Q(native_close_after(lower + self.interval), timestamp__lt=upper)
-        candidates = self.stored.filter(near)
+        return bounds
+
+    def _overlap_candidates(self, rows, covered):
+        """Read neighboring intervals that survive the native retry."""
+        candidates = self.stored.only(
+            "pk", "timestamp", "frequency", "volume", "json_data"
+        )
         if self.replace_window:
             replacements = covered.filter(timestamp__gte=self.native_start)
             candidates = candidates.exclude(pk__in=replacements.values("pk"))
-        return candidates.only("pk", "timestamp", "frequency", "volume", "json_data")
+
+        # Each range adds two OR branches. Limit query depth on SQLite.
+        seen = set()
+        for batch in batched(self._overlap_bounds(rows), 64):
+            near = Q()
+            for lower, upper in batch:
+                near |= Q(timestamp__range=(lower, upper))
+                near |= Q(
+                    native_close_after(lower + self.interval), timestamp__lt=upper
+                )
+            for row in candidates.filter(near):
+                # A long native candle can overlap more than one batch.
+                if row.pk not in seen:
+                    seen.add(row.pk)
+                    yield row
 
     def _refresh_deadlines(self, plan: Reconciliation, covered):
         """Mark provisional fallbacks and revisit expired deadlines on surviving rows."""
