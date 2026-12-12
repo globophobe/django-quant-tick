@@ -18,17 +18,15 @@ from quant_tick.constants import Exchange, FileData, Frequency
 from quant_tick.lib import (
     aggregate_candle,
     aggregate_candles,
-    aggregate_trades,
     filter_by_timestamp,
     get_existing,
     get_min_time,
     has_timestamps,
     iter_window,
     parse_datetime,
-    validate_totals,
-    volume_filter_with_time_window,
 )
 from quant_tick.lib.candles import CandleValidation, compare_aggregated_candles
+from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.testing import is_test
 
 from .base import AbstractDataStorage, JSONField
@@ -259,20 +257,28 @@ class TradeData(AbstractDataStorage):
         Content-preserving storage compaction uses its separate writer.
         Durations and partition boundaries use elapsed UTC time.
         """
-        if raw_trades is None and aggregated_trades is None and filtered_trades is None:
-            raise ValueError(
-                "Either raw_trades, aggregated_trades, or filtered_trades is required."
-            )
-        return cls._write_range(
-            symbol,
-            parse_datetime(timestamp_from),
-            parse_datetime(timestamp_to),
-            candles,
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
-            assert_lease_owned=assert_lease_owned,
+        trades = TradePartition(raw_trades, aggregated_trades, filtered_trades)
+        trades.require_frames()
+        start = parse_datetime(timestamp_from)
+        end = parse_datetime(timestamp_to)
+        frequency = cls._get_write_frequency(start, end)
+        windows = (
+            iter_window(start, end, value="1min")
+            if frequency == Frequency.MINUTE
+            else [(start, end)]
         )
+        return [
+            cls._write_partition(
+                symbol,
+                lower,
+                upper,
+                frequency,
+                candles,
+                trades,
+                assert_lease_owned=assert_lease_owned,
+            )
+            for lower, upper in windows
+        ]
 
     @classmethod
     def validate(
@@ -287,30 +293,37 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
     ) -> bool | None:
         """Validate trades against exchange candles without writing TradeData."""
-        timestamp_from = parse_datetime(timestamp_from)
-        timestamp_to = parse_datetime(timestamp_to)
-        if raw_trades is None and aggregated_trades is None and filtered_trades is None:
-            raise ValueError(
-                "Either raw_trades, aggregated_trades, or filtered_trades is required."
-            )
-        cls._get_write_frequency(timestamp_from, timestamp_to)
-        raw_trades, aggregated_trades, filtered_trades = cls._prepare_partition_data(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
+        trades = TradePartition(raw_trades, aggregated_trades, filtered_trades)
+        _, ok = cls.prepare_and_validate(
+            symbol, timestamp_from, timestamp_to, candles, trades
         )
-        return cls._validate_trade_data(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            filter_by_timestamp(candles, timestamp_from, timestamp_to),
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
-        )
+        return ok
+
+    @classmethod
+    def prepare_and_validate(
+        cls,
+        symbol: Symbol,
+        timestamp_from: datetime.datetime,
+        timestamp_to: datetime.datetime,
+        candles: DataFrame,
+        trades: TradePartition,
+    ) -> tuple[TradePartition, bool | None]:
+        """Return the same frames used for validation so collectors can reuse them."""
+        start = parse_datetime(timestamp_from)
+        end = parse_datetime(timestamp_to)
+        trades.require_frames()
+        cls._get_write_frequency(start, end)
+        prepared = trades.prepare(symbol, start, end)
+        return prepared, cls._validate_partition(symbol, start, end, candles, prepared)
+
+    @classmethod
+    def _validate_partition(
+        cls, symbol, start, end, candles, prepared: TradePartition
+    ) -> bool | None:
+        frame = prepared.validation_frame
+        aggregated = aggregate_candles(frame, start, end) if len(frame) else DataFrame()
+        reference = filter_by_timestamp(candles, start, end)
+        return cls.compare_candles(symbol, aggregated, reference).ok
 
     @classmethod
     def _get_write_frequency(
@@ -339,53 +352,6 @@ class TradeData(AbstractDataStorage):
         return Frequency.MINUTE
 
     @classmethod
-    def _write_range(
-        cls,
-        symbol: Symbol,
-        timestamp_from: datetime.datetime,
-        timestamp_to: datetime.datetime,
-        candles: DataFrame,
-        *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
-        assert_lease_owned: Callable[[], None] | None = None,
-    ) -> list["TradeData"]:
-        frequency = cls._get_write_frequency(timestamp_from, timestamp_to)
-        if frequency in (Frequency.DAY, Frequency.HOUR):
-            return [
-                cls._write_partition(
-                    symbol,
-                    timestamp_from,
-                    timestamp_to,
-                    frequency,
-                    candles,
-                    raw_trades=raw_trades,
-                    aggregated_trades=aggregated_trades,
-                    filtered_trades=filtered_trades,
-                    assert_lease_owned=assert_lease_owned,
-                )
-            ]
-        return [
-            cls._write_partition(
-                symbol,
-                ts_from,
-                ts_to,
-                Frequency.MINUTE,
-                candles,
-                raw_trades=raw_trades,
-                aggregated_trades=aggregated_trades,
-                filtered_trades=filtered_trades,
-                assert_lease_owned=assert_lease_owned,
-            )
-            for ts_from, ts_to in iter_window(
-                timestamp_from,
-                timestamp_to,
-                value="1min",
-            )
-        ]
-
-    @classmethod
     def _write_partition(
         cls,
         symbol: Symbol,
@@ -393,22 +359,12 @@ class TradeData(AbstractDataStorage):
         timestamp_to: datetime.datetime,
         frequency: Frequency,
         candles: DataFrame,
+        trades: TradePartition,
         *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> "TradeData":
-        raw_trades, aggregated_trades, filtered_trades = cls._prepare_partition_data(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
-        )
-
-        obj = TradeData(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
+        prepared = trades.prepare(symbol, timestamp_from, timestamp_to)
+        obj = cls(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
                 # Warmup eligibility depends on history before this replacement.
@@ -422,14 +378,8 @@ class TradeData(AbstractDataStorage):
                     timestamp_to,
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
-                saved = cls._save_trade_data(
-                    obj,
-                    filter_by_timestamp(candles, timestamp_from, timestamp_to),
-                    raw_trades=raw_trades,
-                    aggregated_trades=aggregated_trades,
-                    filtered_trades=filtered_trades,
-                )
-                return saved
+                obj._save_trade_data(timestamp_to, candles, prepared)
+                return obj
         except Exception:
             for file_data in FileData:
                 field = getattr(obj, file_data)
@@ -440,183 +390,29 @@ class TradeData(AbstractDataStorage):
                         logger.exception("Stored file cleanup failed: %s", field.name)
             raise
 
-    @classmethod
-    def _prepare_partition_data(
-        cls,
-        symbol: Symbol,
-        timestamp_from: datetime.datetime,
-        timestamp_to: datetime.datetime,
-        *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
-    ) -> tuple[DataFrame | None, DataFrame | None, DataFrame | None]:
-        raw_trades = cls._filter_frame(raw_trades, timestamp_from, timestamp_to)
-        aggregated_trades = cls._filter_frame(
-            aggregated_trades,
-            timestamp_from,
-            timestamp_to,
-        )
-        filtered_trades = cls._filter_frame(
-            filtered_trades,
-            timestamp_from,
-            timestamp_to,
-        )
-        raw_trades, aggregated_trades, filtered_trades = cls._prepare_trade_data(
-            symbol,
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
-        )
-        validate_totals(
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
-        )
-        return raw_trades, aggregated_trades, filtered_trades
-
-    @staticmethod
-    def _filter_frame(
-        data: DataFrame | None,
-        timestamp_from: datetime.datetime,
-        timestamp_to: datetime.datetime,
-    ) -> DataFrame | None:
-        if data is None:
-            return None
-        return filter_by_timestamp(data, timestamp_from, timestamp_to)
-
-    @classmethod
-    def _prepare_trade_data(
-        cls,
-        symbol: Symbol,
-        *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
-    ) -> tuple[DataFrame | None, DataFrame | None, DataFrame | None]:
-        if raw_trades is not None and len(raw_trades):
-            if aggregated_trades is None and (
-                symbol.save_aggregated or symbol.significant_trade_filter
-            ):
-                aggregated_trades = aggregate_trades(raw_trades)
-            if symbol.significant_trade_filter and filtered_trades is None:
-                filtered_trades = volume_filter_with_time_window(
-                    aggregated_trades,
-                    min_volume=symbol.significant_trade_filter,
-                )
-
-        if (
-            aggregated_trades is not None
-            and len(aggregated_trades)
-            and symbol.significant_trade_filter
-            and filtered_trades is None
-        ):
-            filtered_trades = volume_filter_with_time_window(
-                aggregated_trades,
-                min_volume=symbol.significant_trade_filter,
-            )
-
-        return raw_trades, aggregated_trades, filtered_trades
-
-    @classmethod
     def _save_trade_data(
-        cls,
-        obj: "TradeData",
-        candles: DataFrame,
-        *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
-    ) -> "TradeData":
-        """Populate and save one TradeData row."""
-        uid = ""
-        json_data = None
-        raw_data = None
-        aggregated_data = None
-        filtered_data = None
-
-        if raw_trades is not None and len(raw_trades):
-            uid = raw_trades.iloc[0].uid
-            if obj.symbol.save_raw:
-                raw_data = cls.prepare_data(raw_trades)
-
-        if aggregated_trades is not None and len(aggregated_trades):
-            if not uid:
-                uid = aggregated_trades.iloc[0].uid
-            if obj.symbol.save_aggregated:
-                aggregated_data = cls.prepare_data(aggregated_trades)
-
-        if filtered_trades is not None and len(filtered_trades):
-            if not uid:
-                uid = filtered_trades.iloc[0].uid
-            if obj.symbol.significant_trade_filter:
-                filtered_data = cls.prepare_data(filtered_trades)
-
-        validation = cls._get_validation_frame(
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
-        )
-
-        aggregated_candles = pd.DataFrame([])
-        if validation is not None and len(validation):
-            timestamp_to = obj.timestamp + pd.Timedelta(f"{obj.frequency}min")
-            aggregated_candles = aggregate_candles(
-                validation,
-                obj.timestamp,
-                timestamp_to,
-            )
-            json_data = {"candle": aggregate_candle(validation)}
-
-        ok = cls.compare_candles(obj.symbol, aggregated_candles, candles).ok
-        with transaction.atomic():
-            obj.uid = uid
-            obj.json_data = json_data
-            obj.raw_data = raw_data
-            obj.aggregated_data = aggregated_data
-            obj.filtered_data = filtered_data
-            obj.ok = ok
-            obj.save()
-        return obj
-
-    @staticmethod
-    def _get_validation_frame(
-        *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
-    ) -> DataFrame | None:
-        if filtered_trades is not None:
-            return filtered_trades
-        if aggregated_trades is not None:
-            return aggregated_trades
-        return raw_trades
-
-    @classmethod
-    def _validate_trade_data(
-        cls,
-        symbol: Symbol,
-        timestamp_from: datetime.datetime,
+        self,
         timestamp_to: datetime.datetime,
         candles: DataFrame,
-        *,
-        raw_trades: DataFrame | None = None,
-        aggregated_trades: DataFrame | None = None,
-        filtered_trades: DataFrame | None = None,
-    ) -> bool | None:
-        validation = cls._get_validation_frame(
-            raw_trades=raw_trades,
-            aggregated_trades=aggregated_trades,
-            filtered_trades=filtered_trades,
+        prepared: TradePartition,
+    ) -> None:
+        def prepare_file(frame):
+            if frame is None or not len(frame):
+                return None
+            return self.prepare_data(frame)
+
+        enabled = prepared.enabled_for(self.symbol)
+        self.raw_data = prepare_file(enabled.raw)
+        self.aggregated_data = prepare_file(enabled.aggregated)
+        self.filtered_data = prepare_file(enabled.filtered)
+        self.uid = prepared.uid
+        frame = prepared.validation_frame
+        self.json_data = {"candle": aggregate_candle(frame)} if len(frame) else None
+        self.ok = self._validate_partition(
+            self.symbol, self.timestamp, timestamp_to, candles, prepared
         )
-        aggregated_candles = pd.DataFrame([])
-        if validation is not None and len(validation):
-            aggregated_candles = aggregate_candles(
-                validation,
-                timestamp_from,
-                timestamp_to,
-            )
-        return cls.compare_candles(symbol, aggregated_candles, candles).ok
+        with transaction.atomic():
+            self.save()
 
     @staticmethod
     def compare_candles(

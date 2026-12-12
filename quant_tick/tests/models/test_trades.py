@@ -485,17 +485,17 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(len(rows), 1)
         self.assertTrue(TradeData.objects.get(symbol=symbol).ok)
 
-    def test_validate_trade_data_marks_bitfinex_omitted_candle_no_trade_ok(self):
+    def test_omitted_bitfinex_candle_still_requires_an_explicit_trade_frame(self):
         symbol = self.get_symbol(exchange=Exchange.BITFINEX, api_symbol="tBTCF0:USTF0")
-        empty_raw = self.get_raw_validation_data("raw-1").iloc[0:0]
+        args = symbol, self.timestamp_from, self.timestamp_to, pd.DataFrame()
+        for method in (TradeData.validate, TradeData.write):
+            with (
+                self.subTest(method=method.__name__),
+                self.assertRaisesRegex(ValueError, "is required"),
+            ):
+                method(*args)
 
-        ok = TradeData.validate(
-            symbol,
-            self.timestamp_from,
-            self.timestamp_to,
-            pd.DataFrame([]),
-            raw_trades=empty_raw,
-        )
+        ok = TradeData.validate(*args, raw_trades=pd.DataFrame())
 
         self.assertTrue(ok)
         self.assertFalse(TradeData.objects.filter(symbol=symbol).exists())
@@ -509,11 +509,12 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         raw = self.get_raw_validation_data("raw-1")
         aggregated = self.get_aggregated_validation_data("aggregated-1")
         filtered = self.get_aggregated_validation_data("filtered-1")
+        filtered["high"] = Decimal(105)
 
         with (
-            patch("quant_tick.models.trades.aggregate_trades") as aggregate_mock,
+            patch("quant_tick.lib.trade_partition.aggregate_trades") as aggregate_mock,
             patch(
-                "quant_tick.models.trades.volume_filter_with_time_window"
+                "quant_tick.lib.trade_partition.volume_filter_with_time_window"
             ) as filter_mock,
         ):
             rows = TradeData.write(
@@ -532,6 +533,7 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
         trade_data = TradeData.objects.get(symbol=symbol)
         self.assertTrue(trade_data.ok)
         self.assertEqual(trade_data.uid, "raw-1")
+        self.assertEqual(trade_data.json_data["candle"]["high"], Decimal(105))
         self.assertTrue(trade_data.has_data_frame(FileData.RAW))
         self.assertTrue(trade_data.has_data_frame(FileData.AGGREGATED))
         self.assertTrue(trade_data.has_data_frame(FileData.FILTERED))

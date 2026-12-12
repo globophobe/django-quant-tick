@@ -18,6 +18,7 @@ from quant_tick.lib import (
     has_zero_trade_candle,
     iter_window,
 )
+from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.models.trades import TradeData
 from quant_tick.models.websocket import WebSocketData
 
@@ -164,9 +165,6 @@ def throttle_api_requests(
             )
 
 
-type TradePartition = tuple[DataFrame | None, DataFrame | None, DataFrame | None]
-
-
 @dataclass
 class TradeFrames:
     """Collect enabled representations in source order for one partition write."""
@@ -176,13 +174,22 @@ class TradeFrames:
     filtered: list[DataFrame] = field(default_factory=list)
 
     def append(self, partition: TradePartition) -> None:
-        raw, aggregated, filtered = partition
-        if raw is not None:
-            self.raw.append(raw)
-        if aggregated is not None:
-            self.aggregated.append(aggregated)
-        if filtered is not None:
-            self.filtered.append(filtered)
+        if partition.raw is not None:
+            self.raw.append(partition.raw)
+        if partition.aggregated is not None:
+            self.aggregated.append(partition.aggregated)
+        if partition.filtered is not None:
+            self.filtered.append(partition.filtered)
+
+    def combine(self) -> TradePartition:
+        def concat(frames):
+            return pd.concat(frames, ignore_index=True) if frames else None
+
+        return TradePartition(
+            raw=concat(self.raw),
+            aggregated=concat(self.aggregated),
+            filtered=concat(self.filtered),
+        )
 
     def add_websocket_minutes(
         self, partitions: dict[datetime, TradePartition], start: datetime, end: datetime
@@ -412,12 +419,15 @@ class ExchangeREST(BaseController):
 
             self._on_trade_frames(ts_from, ts_to, candles, frames)
 
-    def _on_trade_frames(self, start, end, candles, frames: TradePartition):
-        kwargs = self.get_data_frame_kwargs(*frames)
-        validation = TradeData._get_validation_frame(**kwargs)
-        if validation is None:
-            validation = pd.DataFrame()
-        self.on_data_frame(self.symbol, start, end, validation, candles, **kwargs)
+    def _on_trade_frames(self, start, end, candles, partition: TradePartition):
+        self.on_data_frame(
+            self.symbol,
+            start,
+            end,
+            partition.validation_frame,
+            candles,
+            **partition.as_kwargs(),
+        )
 
     def validate_websocket_partitions(
         self,
@@ -462,19 +472,15 @@ class ExchangeREST(BaseController):
         *,
         validated_only=True,
     ) -> TradePartition | None:
-        frames = row.get_data_frames(self.symbol)
-        if all(frame is None for frame in frames):
+        trades = row.get_data_frames(self.symbol)
+        if not trades.has_frames:
             return None
         try:
-            kwargs = self.get_data_frame_kwargs(*frames)
-            ok = TradeData.validate(
-                self.symbol, row.timestamp, timestamp_to, candles, **kwargs
+            prepared, ok = TradeData.prepare_and_validate(
+                self.symbol, row.timestamp, timestamp_to, candles, trades
             )
-            if ok is not True and validated_only:
+            if validated_only and ok is not True:
                 return None
-            prepared = TradeData._prepare_partition_data(
-                self.symbol, row.timestamp, timestamp_to, **kwargs
-            )
         except Exception:
             logger.exception("%s: websocket data validation failed", self.symbol)
             return None
@@ -484,7 +490,7 @@ class ExchangeREST(BaseController):
             ok,
             row.timestamp.isoformat(),
         )
-        return self.get_enabled_trade_frames(*prepared)
+        return prepared.enabled_for(self.symbol)
 
     def on_websocket_partitions(
         self,
@@ -519,22 +525,12 @@ class ExchangeREST(BaseController):
         frames.add_websocket_minutes(
             websocket_partitions, websocket_start, timestamp_to
         )
-        combined = self._combine_trade_frames(frames)
-        self._on_trade_frames(timestamp_from, timestamp_to, candles, combined)
+        self._on_trade_frames(timestamp_from, timestamp_to, candles, frames.combine())
 
     def _fetch_rest_frames(self, start, end) -> TradePartition:
         raw = self.fetch_rest_data_frame(start, end)
-        prepared = TradeData._prepare_partition_data(
-            self.symbol, start, end, raw_trades=raw
-        )
-        return self.get_enabled_trade_frames(*prepared)
-
-    def _combine_trade_frames(self, frames: TradeFrames) -> TradePartition:
-        return (
-            self.concat_trade_frames(frames.raw),
-            self.concat_trade_frames(frames.aggregated),
-            self.concat_trade_frames(frames.filtered),
-        )
+        prepared = TradePartition(raw=raw).prepare(self.symbol, start, end)
+        return prepared.enabled_for(self.symbol)
 
     def get_invalid_websocket_ranges(
         self,
@@ -599,41 +595,6 @@ class ExchangeREST(BaseController):
         timestamp_to: datetime,
     ) -> DataFrame:
         return TradePaginator(self).fetch(timestamp_from, timestamp_to)
-
-    def get_enabled_trade_frames(
-        self,
-        raw_trades: DataFrame | None,
-        aggregated_trades: DataFrame | None,
-        filtered_trades: DataFrame | None,
-    ) -> TradePartition:
-        if not self.symbol.save_raw:
-            raw_trades = None
-        if not self.symbol.save_aggregated:
-            aggregated_trades = None
-        if not self.symbol.significant_trade_filter:
-            filtered_trades = None
-        return raw_trades, aggregated_trades, filtered_trades
-
-    @staticmethod
-    def concat_trade_frames(frames: list[DataFrame]) -> DataFrame | None:
-        if not frames:
-            return None
-        return pd.concat(frames, ignore_index=True)
-
-    @staticmethod
-    def get_data_frame_kwargs(
-        raw_trades: DataFrame | None,
-        aggregated_trades: DataFrame | None,
-        filtered_trades: DataFrame | None,
-    ) -> dict[str, DataFrame]:
-        kwargs = {}
-        if raw_trades is not None:
-            kwargs["raw_trades"] = raw_trades
-        if aggregated_trades is not None:
-            kwargs["aggregated_trades"] = aggregated_trades
-        if filtered_trades is not None:
-            kwargs["filtered_trades"] = filtered_trades
-        return kwargs
 
     def get_oldest_timestamp(self, trades: list[dict]) -> datetime | None:
         if trades:

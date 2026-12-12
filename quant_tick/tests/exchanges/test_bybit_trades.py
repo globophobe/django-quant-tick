@@ -15,6 +15,7 @@ from quant_tick.exchanges.bybit.controllers import (
     BybitTradesWebSocket,
     bybit_trades,
 )
+from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.models import TradeData, WebSocketData
 
 from ..base import BaseWriteTradeDataTest
@@ -146,7 +147,7 @@ class BybitTradesTest(SimpleTestCase):
         controller.get_websocket_timestamp_from = Mock(return_value=timestamp_from)
         controller.get_candles = Mock(return_value=candles)
         controller.validate_websocket_partitions = Mock(
-            return_value={timestamp_from: (None, None, filtered)}
+            return_value={timestamp_from: TradePartition(filtered=filtered)}
         )
 
         with patch(
@@ -191,8 +192,8 @@ class BybitTradesTest(SimpleTestCase):
         controller.get_candles = Mock(return_value=pd.DataFrame([]))
         controller.validate_websocket_partitions = Mock(
             return_value={
-                timestamp_from: (None, None, old_filtered),
-                newest: (None, None, new_filtered),
+                timestamp_from: TradePartition(filtered=old_filtered),
+                newest: TradePartition(filtered=new_filtered),
             }
         )
 
@@ -234,7 +235,7 @@ class BybitTradesTest(SimpleTestCase):
         controller.get_websocket_timestamp_from = Mock(return_value=timestamp_from)
         controller.get_candles = Mock(return_value=pd.DataFrame([]))
         controller.validate_websocket_partitions = Mock(
-            return_value={timestamp_from: (None, None, filtered)}
+            return_value={timestamp_from: TradePartition(filtered=filtered)}
         )
 
         with patch(
