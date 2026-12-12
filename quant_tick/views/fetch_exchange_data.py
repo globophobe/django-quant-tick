@@ -46,34 +46,16 @@ logger = logging.getLogger(__name__)
 
 class FetchExchangeDataView(View):
     queryset = Symbol.objects.filter(
+        ~Q(exchange_candle_resolution="")
+        | Q(
+            exchange__in=FUNDING_SUPPORTED_EXCHANGES,
+            symbol_type=SymbolType.PERPETUAL,
+        ),
         is_active=True,
         exchange__in=(
             EXCHANGE_CANDLE_SUPPORTED_EXCHANGES | FUNDING_SUPPORTED_EXCHANGES
         ),
     )
-
-    def get_configured_exchanges(self) -> tuple[str, ...]:
-        configured_exchange_candles = ~Q(exchange_candle_resolution="")
-        configured_funding = Q(
-            exchange__in=FUNDING_SUPPORTED_EXCHANGES,
-            symbol_type=SymbolType.PERPETUAL,
-        )
-        exchanges = (
-            self.queryset.filter(configured_funding | configured_exchange_candles)
-            .order_by("exchange")
-            .values_list("exchange", flat=True)
-            .distinct()
-        )
-        return tuple(exchanges)
-
-    def has_exchange_data(self, exchange: str) -> bool:
-        queryset = self.queryset.filter(exchange=exchange)
-        configured_exchange_candles = ~Q(exchange_candle_resolution="")
-        if exchange in FUNDING_SUPPORTED_EXCHANGES:
-            return queryset.filter(
-                Q(symbol_type=SymbolType.PERPETUAL) | configured_exchange_candles
-            ).exists()
-        return queryset.exclude(exchange_candle_resolution="").exists()
 
     def get_query_form(self, request: HttpRequest) -> FetchExchangeDataRequestForm:
         form = FetchExchangeDataRequestForm(request.GET)
@@ -83,8 +65,12 @@ class FetchExchangeDataView(View):
 
     def get_exchanges(self, exchange: str) -> tuple[str, ...]:
         if not exchange:
-            return self.get_configured_exchanges()
-        if not self.has_exchange_data(exchange):
+            return tuple(
+                self.queryset.order_by("exchange")
+                .values_list("exchange", flat=True)
+                .distinct()
+            )
+        if not self.queryset.filter(exchange=exchange).exists():
             raise ValueError("Exchange data is not configured for this exchange.")
         return (exchange,)
 
@@ -92,10 +78,7 @@ class FetchExchangeDataView(View):
         queryset = self.queryset.filter(exchange=exchange)
         if api_symbol:
             queryset = queryset.filter(api_symbol=api_symbol)
-        configured = ~Q(exchange_candle_resolution="")
-        if exchange in FUNDING_SUPPORTED_EXCHANGES:
-            configured |= Q(symbol_type=SymbolType.PERPETUAL)
-        return list(queryset.filter(configured))
+        return list(queryset)
 
     def fetch_symbol_exchange_data(
         self,

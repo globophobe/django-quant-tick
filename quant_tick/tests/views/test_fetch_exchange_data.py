@@ -20,6 +20,14 @@ class FetchExchangeDataViewTest(TestCase):
         )
         self.mock_perpetual_stats = perpetual_stats_patcher.start()
         self.addCleanup(perpetual_stats_patcher.stop)
+
+    @classmethod
+    def setUpTestData(cls):
+        Symbol.objects.create(
+            exchange=Exchange.BINANCE,
+            api_symbol="BTCUSDT",
+            symbol_type=SymbolType.SPOT,
+        )
         Symbol.objects.create(
             exchange=Exchange.HYPERLIQUID,
             api_symbol="BTC",
@@ -153,120 +161,68 @@ class FetchExchangeDataViewTest(TestCase):
             response = self.client.get(self.get_url())
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["funding"], 6)
-        self.assertEqual(response.json()["perpetual_stats"], 3)
-        self.assertEqual(response.json()["exchange_candles"], 6)
-        self.assertEqual(mock_funding.call_count, 6)
-        self.assertTrue(
-            all(
-                callable(call.kwargs["assert_lease_owned"])
-                for call in mock_funding.call_args_list
-            )
-        )
-        self.assertTrue(
-            all(call.args[2] == current_time for call in mock_funding.call_args_list)
-        )
-        self.assertTrue(
-            all(
-                callable(call.kwargs["assert_lease_owned"])
-                for call in self.mock_perpetual_stats.call_args_list
-            )
-        )
-        self.assertTrue(
-            all(
-                call.args[2] == current_time
-                for call in self.mock_perpetual_stats.call_args_list
-            )
-        )
-        self.assertTrue(
-            all(
-                callable(call.kwargs["assert_lease_owned"])
-                for call in mock_candles.call_args_list
-            )
-        )
+        data = response.json()
+        funding = {
+            (Exchange.BINANCE_FUTURES, "BTCUSDT"),
+            (Exchange.BITFINEX, "tBTCF0:USTF0"),
+            (Exchange.BYBIT_LINEAR, "BTCUSDT"),
+            (Exchange.DERIBIT, "BTC-PERPETUAL"),
+            (Exchange.HYPERLIQUID, "BTC"),
+            (Exchange.PHOENIX, "BTC"),
+        }
+        stats = {
+            (Exchange.BINANCE_FUTURES, "BTCUSDT"),
+            (Exchange.BYBIT_LINEAR, "BTCUSDT"),
+            (Exchange.PHOENIX, "BTC"),
+        }
+        candles = {
+            (Exchange.BITFINEX, "tBTCF0:USTF0"): "1h",
+            (Exchange.COINBASE, "BTC-USD"): "1d",
+            (Exchange.DERIBIT, "BTC-PERPETUAL"): "8h",
+            (Exchange.HYPERLIQUID, "BTC"): "4h",
+            (Exchange.HYPERLIQUID, "SOL"): "1h",
+            (Exchange.PHOENIX, "BTC"): "8h",
+        }
         completed_minute = datetime(2026, 5, 2, 0, 0, tzinfo=UTC)
-        self.assertTrue(
-            all(
-                call.args[2] == completed_minute for call in mock_candles.call_args_list
+        for field, fetch, expected, end in (
+            ("funding", mock_funding, funding, current_time),
+            ("perpetual_stats", self.mock_perpetual_stats, stats, current_time),
+            ("exchange_candles", mock_candles, candles.keys(), completed_minute),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(data[field], len(expected))
+                collected = []
+                for call in fetch.call_args_list:
+                    symbol = call.args[0]
+                    collected.append((symbol.exchange, symbol.api_symbol))
+                    self.assertEqual(call.args[2], end)
+                    self.assertTrue(callable(call.kwargs["assert_lease_owned"]))
+                self.assertCountEqual(collected, expected)
+
+        for call in mock_candles.call_args_list:
+            symbol = call.args[0]
+            self.assertEqual(
+                call.kwargs["resolution"], candles[symbol.exchange, symbol.api_symbol]
             )
+
+        configured = funding | candles.keys()
+        exchanges = sorted({exchange for exchange, _ in configured})
+        self.assertEqual(list(data["exchanges"]), exchanges)
+        states = TaskState.objects.filter(task_type=TaskType.FETCH_EXCHANGE_DATA)
+        self.assertCountEqual(
+            [(state.exchange, state.api_symbol) for state in states], configured
         )
-        funding_symbols = {
-            (call.args[0].exchange, call.args[0].api_symbol)
-            for call in mock_funding.call_args_list
-        }
+        for state in states:
+            self.assertEqual(state.recent_error_count, 0)
+            self.assertIsNone(state.locked_until)
+
+    def test_get_rejects_exchange_without_configured_data(self):
+        response = self.client.get(self.get_url(), {"exchange": Exchange.BINANCE})
+
+        self.assertEqual(response.status_code, 400)
         self.assertEqual(
-            funding_symbols,
-            {
-                (Exchange.BINANCE_FUTURES, "BTCUSDT"),
-                (Exchange.BITFINEX, "tBTCF0:USTF0"),
-                (Exchange.BYBIT_LINEAR, "BTCUSDT"),
-                (Exchange.DERIBIT, "BTC-PERPETUAL"),
-                (Exchange.HYPERLIQUID, "BTC"),
-                (Exchange.PHOENIX, "BTC"),
-            },
-        )
-        perpetual_stats_symbols = {
-            (call.args[0].exchange, call.args[0].api_symbol)
-            for call in self.mock_perpetual_stats.call_args_list
-        }
-        self.assertEqual(
-            perpetual_stats_symbols,
-            {
-                (Exchange.BINANCE_FUTURES, "BTCUSDT"),
-                (Exchange.BYBIT_LINEAR, "BTCUSDT"),
-                (Exchange.PHOENIX, "BTC"),
-            },
-        )
-        self.assertEqual(mock_candles.call_count, 6)
-        candle_symbols = {
-            call.args[0].api_symbol for call in mock_candles.call_args_list
-        }
-        self.assertEqual(
-            candle_symbols, {"BTC", "BTC-PERPETUAL", "SOL", "BTC-USD", "tBTCF0:USTF0"}
-        )
-        candle_resolutions = {
-            call.kwargs["resolution"] for call in mock_candles.call_args_list
-        }
-        self.assertEqual(candle_resolutions, {"1d", "1h", "4h", "8h"})
-        self.assertEqual(
-            set(response.json()["exchanges"]),
-            {
-                Exchange.BINANCE_FUTURES,
-                Exchange.BITFINEX,
-                Exchange.BYBIT_LINEAR,
-                Exchange.COINBASE,
-                Exchange.DERIBIT,
-                Exchange.HYPERLIQUID,
-                Exchange.PHOENIX,
-            },
-        )
-        task_states = TaskState.objects.filter(
-            task_type=TaskType.FETCH_EXCHANGE_DATA,
-        ).order_by("exchange", "api_symbol")
-        self.assertEqual(
-            [
-                (task_state.exchange, task_state.api_symbol)
-                for task_state in task_states
-            ],
-            [
-                (Exchange.BINANCE_FUTURES, "BTCUSDT"),
-                (Exchange.BITFINEX, "tBTCF0:USTF0"),
-                (Exchange.BYBIT_LINEAR, "BTCUSDT"),
-                (Exchange.COINBASE, "BTC-USD"),
-                (Exchange.DERIBIT, "BTC-PERPETUAL"),
-                (Exchange.HYPERLIQUID, "BTC"),
-                (Exchange.HYPERLIQUID, "SOL"),
-                (Exchange.PHOENIX, "BTC"),
-            ],
-        )
-        for task_state in task_states:
-            self.assertEqual(task_state.recent_error_count, 0)
-            self.assertIsNone(task_state.locked_until)
-        self.assertFalse(
-            TaskState.objects.filter(
-                task_type=TaskType.FETCH_EXCHANGE_DATA,
-                exchange="",
-            ).exists()
+            response.json(),
+            {"error": "Exchange data is not configured for this exchange."},
         )
 
     @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
