@@ -476,6 +476,31 @@ class ExchangeCandleFetchTest(BaseSymbolTest, TestCase):
         market.native.assert_called_once()
         market.paid.assert_not_called()
 
+    def test_predecessor_preserves_earlier_fallback_until_native_is_saved(self):
+        start = pd.Timestamp("2026-01-05T00:00Z")
+        hour = pd.Timedelta("1h")
+        market = self.history_market(start)
+        market.fills = [(start + pd.Timedelta("15min"), 99)]
+        for retry in (False, True):
+            for lower, opening in (
+                (start + hour, start + hour - pd.Timedelta("2s")),
+                (start + pd.Timedelta("1min"), start),
+            ):
+                with self.subTest(retry=retry, opening=opening):
+                    symbol = self.get_hyperliquid_symbol()
+                    market.bars = []
+                    expected = self.read_history(symbol, start, start + hour)
+                    self.assertEqual(expected, [(start, 99, 1)])
+                    market.bars = [(opening, 111)]
+                    self.assertEqual(
+                        self.read_history(symbol, lower, start + 2 * hour, retry=retry),
+                        expected,
+                    )
+                    self.assertEqual(
+                        self.read_history(symbol, start, start + 2 * hour, retry=True),
+                        [(opening, 111, 1)],
+                    )
+
     def test_native_predecessor_bounds_a_narrow_fallback_read(self):
         start = pd.Timestamp("2026-01-05T00:00Z")
         hour = pd.Timedelta("1h")

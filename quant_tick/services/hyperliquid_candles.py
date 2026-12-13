@@ -70,6 +70,7 @@ class HyperliquidCandleReconciler:
         self.native_start = parse_datetime(
             attrs.get("native_coverage_start", coverage_start)
         )
+        self.coverage_start = coverage_start
         self.coverage_end = coverage_end
         self.replace_window = replace_window
 
@@ -130,10 +131,13 @@ class HyperliquidCandleReconciler:
         )
 
     def _tag_incoming(self, rows):
+        # A predecessor outside this fetch is only context. Only a persisted
+        # native observation can displace an earlier fallback outside coverage.
         native_buckets = {
             bucket
             for at in self.native_overlaps
             for bucket in self._fallback_buckets(at, self.native_closes.get(at))
+            if self.coverage_start <= bucket < self.coverage_end
         }
         fallback_opens = set()
         for row in rows:
