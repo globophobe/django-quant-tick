@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+from itertools import repeat
 
 import pandas as pd
 from django.db import transaction
@@ -156,8 +157,17 @@ class ConstantCandle(Candle):
         if len(data_frame):
             sample_type = self.json_data["sample_type"]
             total_key = "total" + sample_type.title()
-            sample_key = total_key if total_key in data_frame.columns else sample_type
-            for index, sample_value in enumerate(data_frame[sample_key]):
+            if total_key in data_frame:
+                samples = data_frame[total_key]
+            elif sample_type == "ticks":
+                samples = (
+                    data_frame.ticks.fillna(1)
+                    if "ticks" in data_frame
+                    else repeat(1, len(data_frame))
+                )
+            else:
+                samples = data_frame[sample_type]
+            for index, sample_value in enumerate(samples):
                 cache_data["sample_value"] += sample_value
                 if self.should_aggregate_candle(cache_data):
                     df = data_frame.iloc[start : index + 1]

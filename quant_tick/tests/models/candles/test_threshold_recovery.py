@@ -18,6 +18,28 @@ from .base import (
 
 
 class ThresholdRecoveryTest(CandleCheckpointTestCase):
+    def test_empty_or_reversed_retry_cannot_rewind_an_hourly_checkpoint(self):
+        sym, candle = self.model(ConstantCandle, sample_type="notional", target_value=1)
+        write(sym, DAY, HOUR, ticks([10, 20, 30], offsets=[1, 61, 121]))
+        collect_derived(candle, DAY, DAY + 3 * MINUTE)
+        before = self.state(candle)
+        self.assertEqual(len(before), 3)
+        cache = CandleCache.objects.get(candle=candle)
+        for start in (DAY + MINUTE, DAY + 2 * MINUTE):
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, "after"):
+                collect_derived(candle, start, DAY + MINUTE, retry=True)
+            self.assertEqual(self.state(candle), before)
+            self.assertEqual(CandleCache.objects.get(candle=candle), cache)
+
+    def test_tick_candle_counts_individual_raw_trades_across_partitions(self):
+        sym, candle = self.model(ConstantCandle, sample_type="ticks", target_value=3)
+        write(sym, DAY, MINUTE, ticks([10, 20]))
+        write(sym, DAY + MINUTE, MINUTE, ticks([30, 40], start=DAY + MINUTE))
+        for retry in (False, True):
+            collect_derived(candle, DAY, DAY + 2 * MINUTE, retry=retry)
+            (row,) = self.state(candle)
+            self.assertEqual((row["ticks"], row["open"], row["close"]), (3, 10, 30))
+
     def test_threshold_retry_preserves_candles_sharing_a_partition(self):
         sym, candle = self.model(ConstantCandle, sample_type="notional", target_value=3)
         for minute, prices in enumerate(([10, 20], [30, 40, 50, 60], [70, 80, 90])):

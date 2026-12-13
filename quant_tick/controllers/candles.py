@@ -54,6 +54,14 @@ class CandleAggregator:
         timestamp_to = parse_datetime(timestamp_to)
         if any(ts != ts.floor("min") for ts in (timestamp_from, timestamp_to)):
             raise ValueError("Candle aggregation requires whole-minute boundaries.")
+        if retry:
+            # Window expansion and checkpoint rollback can turn an empty request
+            # into a nonempty rebuild that discards later threshold candles.
+            if timestamp_to <= timestamp_from:
+                raise ValueError("timestamp_to must be after timestamp_from.")
+            bounds = candle.clamp_timestamp_range(timestamp_from, timestamp_to)
+            if bounds is None or bounds[0] >= bounds[1]:
+                return
         self.assert_lease_owned = assert_lease_owned
         self.max_gap = max_gap
         with TradeData.storage_transaction(candle.symbol, assert_lease_owned):

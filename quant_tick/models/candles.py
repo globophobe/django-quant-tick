@@ -90,6 +90,8 @@ class Candle(AbstractCodeName, PolymorphicModel):
         )
         if last:
             end = min(end, last.timestamp + timedelta(minutes=last.frequency))
+        if retry and start >= end:
+            return start, end, {}
 
         cache = (
             self.get_retry_cache(start, end)
