@@ -46,10 +46,12 @@ class TradePartition(NamedTuple):
         filtered = in_window(self.filtered)
         threshold = symbol.significant_trade_filter
         has_raw = raw is not None and len(raw) > 0
-        if aggregated is None and has_raw and (symbol.save_aggregated or threshold):
+        # Repaired raw files have no per-trade IDs. If the filtered frame
+        # is already supplied, it needs no intermediate aggregation.
+        need_filtered = threshold and filtered is None
+        if aggregated is None and has_raw and (symbol.save_aggregated or need_filtered):
             aggregated = aggregate_trades(raw)
-        has_aggregated = aggregated is not None and len(aggregated) > 0
-        if filtered is None and threshold and (has_raw or has_aggregated):
+        if need_filtered and aggregated is not None and len(aggregated):
             filtered = volume_filter_with_time_window(aggregated, min_volume=threshold)
 
         prepared = TradePartition(raw, aggregated, filtered)

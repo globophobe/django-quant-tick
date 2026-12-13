@@ -205,6 +205,9 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
+            stage=replacement.stage
+            if replacement and not replacement.complete
+            else None,
             assert_lease_owned=assert_lease_owned,
         )
 
@@ -218,9 +221,9 @@ def api(
             assert_lease_owned=assert_lease_owned,
         )
         if retry
-        else [(timestamp_from, timestamp_to)]
+        else [(timestamp_from, timestamp_to, None)]
     )
-    for start, end in windows:
+    for start, end, replacement in windows:
         trades_api(
             symbol=symbol,
             timestamp_from=start,

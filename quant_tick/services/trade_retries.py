@@ -3,24 +3,30 @@
 Only a complete, verified replacement can displace a selectively repaired
 partition. Leave an inconclusive repair retryable without sending the same
 window through the regular collector again during this run.
+
+If a full day needs the ordinary collector, keep its original coverage until
+the collector has supplied every window, including confirmed quiet periods.
 """
 
 import logging
+from contextlib import contextmanager
 from datetime import timedelta
 from itertools import batched
 
 import pandas as pd
 
-from quant_tick.constants import RETRY_INDETERMINATE, FileData, Frequency
+from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, Frequency
 from quant_tick.lib import (
     get_current_time,
+    has_timestamps,
     has_zero_trade_candle,
     iter_missing,
     iter_window,
+    parse_datetime,
 )
 from quant_tick.lib.candles import validation_minutes
 from quant_tick.lib.trade_partition import TradePartition
-from quant_tick.models import TradeData
+from quant_tick.models import Candle, TradeData
 from quant_tick.models.task_state import close_old_task_connections
 from quant_tick.services.trade_coverage import source_snapshot
 
@@ -35,7 +41,7 @@ def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
     start, end = bounds
     closed = min(end, get_current_time())
     if closed - start < timedelta(hours=1):
-        yield start, end
+        yield start, end, None
         return
 
     rows = TradeData.objects.filter(
@@ -51,13 +57,82 @@ def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
         upper = row.timestamp + timedelta(minutes=row.frequency)
         if upper > closed:
             continue
+        replacement = None
         if not _retry(symbol, row, upper, get_source, assert_lease_owned):
-            continue
+            if row.frequency != Frequency.DAY:
+                continue
+            replacement = DailyReplacement(symbol, row, assert_lease_owned)
         if upper < end:
-            yield upper, end
+            yield upper, end, None
+        if replacement is not None:
+            yield row.timestamp, upper, replacement
+            if not replacement.complete:
+                logger.warning(
+                    "Keeping %s trades at %s after an incomplete daily retry",
+                    symbol,
+                    row.timestamp,
+                )
+                replacement.pending.clear()
         end = row.timestamp
     if start < end:
-        yield start, end
+        yield start, end, None
+
+
+class DailyReplacement:
+    """Keep the original day until every replacement window has arrived.
+
+    Collectors can visit quiet hours first or last. Buffer only the encoded
+    files for one day and commit as soon as coverage is complete, so archive
+    follow-up sees the new rows.
+    """
+
+    def __init__(self, symbol, row, assert_lease_owned):
+        self.symbol = symbol
+        self.row = row
+        self.assert_lease_owned = assert_lease_owned
+        self.pending = {}
+        self.complete = False
+
+    def stage(self, part):
+        self.pending[part.timestamp] = part
+        if sum(p.frequency for p in self.pending.values()) != Frequency.DAY:
+            return
+        start = self.row.timestamp
+        end = start + timedelta(days=1)
+        cursor = start
+        for at, row in sorted(self.pending.items()):
+            if at != cursor:
+                return
+            cursor += timedelta(minutes=row.frequency)
+
+        try:
+            with _locked_original(self.symbol, self.row, end, self.assert_lease_owned):
+                Candle.invalidate_from(self.symbol, start, end)
+                TradeData.objects.cleanup(self.symbol, start, end, Frequency.DAY)
+                for row in self.pending.values():
+                    row.save(force_insert=True)
+                if self.assert_lease_owned:
+                    self.assert_lease_owned()
+        except Exception:
+            for row in self.pending.values():
+                row.discard_uploads()
+            raise
+        self.pending.clear()
+        self.complete = True
+
+
+def _covers_partition(symbol, start, end, candles):
+    # Native Hyperliquid candles can be sparse. The combined native and
+    # QuickNode bounds determine how far back the reference reaches.
+    lower = parse_datetime(candles.attrs.get("coverage_start", start))
+    upper = parse_datetime(candles.attrs.get("coverage_end", end))
+    if not (lower <= start and end <= upper):
+        return False
+    # Phoenix must account for quiet minutes because even a fill can have
+    # zero base and quote quantities.
+    return symbol.exchange != Exchange.PHOENIX or has_timestamps(
+        start, end, candles.index
+    )
 
 
 def _retry(symbol, row, end, get_source, assert_lease_owned):
@@ -67,24 +142,35 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
     if not fields or (present != set(fields) and (present or row.json_data or row.uid)):
         # Summary-only history cannot establish which minutes were traded.
         return False
+    candles, controller = get_source(symbol, start, end)
+    if not _covers_partition(symbol, start, end, candles):
+        logger.warning("Incomplete candle coverage for %s at %s", symbol, start)
+        return True
     saved = {
         field: row.get_data_frame(field) if present else pd.DataFrame()
         for field in fields
     }
-    candles, controller = get_source(symbol, start, end)
     totals = [validation_minutes(frame) for frame in saved.values()]
+    failed = set()
+    if symbol.exchange == Exchange.PHOENIX:
+        # Recheck minutes lacking both saved fills and a reported count.
+        unknown = candles.index
+        if "trades" in candles:
+            unknown = unknown[candles.trades.isna()]
+        for frame in totals:
+            failed.update(unknown.difference(frame.index))
     mismatches = [
         frame
         for frame in totals
         if TradeData.compare_candles(symbol, frame, candles).ok is not True
     ]
-    if not mismatches:
+    if not mismatches and not failed:
         _commit(symbol, row, end, candles, assert_lease_owned)
         return True
 
     if controller is None:
         return False
-    failed = _failed_minutes(symbol, mismatches, candles)
+    failed.update(_failed_minutes(symbol, mismatches, candles))
     if not failed:
         logger.warning(
             "Cannot verify %s trades at %s from the available candles", symbol, start
@@ -198,7 +284,8 @@ def _merge(row, saved, replacements, failed):
     return partition, uid
 
 
-def _commit(symbol, row, end, candles, assert_lease_owned, merged=None, uid=None):
+@contextmanager
+def _locked_original(symbol, row, end, assert_lease_owned):
     close_old_task_connections()
     with TradeData.storage_transaction(symbol, assert_lease_owned):
         locked = TradeData.objects.select_for_update().overlapping(
@@ -209,6 +296,11 @@ def _commit(symbol, row, end, candles, assert_lease_owned, merged=None, uid=None
         )
         if source_snapshot(locked) != source_snapshot([row]):
             raise RuntimeError("TradeData changed during retry.")
+        yield
+
+
+def _commit(symbol, row, end, candles, assert_lease_owned, merged=None, uid=None):
+    with _locked_original(symbol, row, end, assert_lease_owned):
         if merged is None:
             row.ok = True
             row.save(update_fields=["ok"])

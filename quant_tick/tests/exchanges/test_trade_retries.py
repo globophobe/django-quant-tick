@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+from itertools import product
 from unittest.mock import call, patch
 
 import httpx2
@@ -9,7 +10,7 @@ from django.test import TestCase
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
-from quant_tick.exchanges.binance.controllers import BinanceTradesS3
+from quant_tick.exchanges.binance.controllers import BinanceTradesREST, BinanceTradesS3
 from quant_tick.exchanges.bitfinex.controllers import BitfinexTrades
 from quant_tick.exchanges.bybit.controllers import (
     BybitSpotTradesS3,
@@ -251,6 +252,118 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         invalidate.assert_not_called()
         self.fetch.assert_not_called()
 
+    def _binance_day_with_stale_last_hour(self):
+        symbol = self.get_symbol(exchange=Exchange.BINANCE, api_symbol="BNBBTC")
+        minutes = list(range(0, 23 * 60, 60))
+        reference = self.reference(*minutes, span=DAY)
+        self.candles.return_value = reference
+        original = self.store(
+            self.trades(*minutes, 23 * 60), DAY, candles=reference, symbol=symbol
+        )
+        end = START + DAY
+        candle = TimeBasedCandle.objects.create(
+            symbol=symbol, json_data={"window": "1h", "source_data": FileData.RAW}
+        )
+        candle.candles(START, end)
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 24)
+        rows = [
+            {
+                "id": hour + 1,
+                "time": (START + hour * HOUR).value // 1_000_000,
+                "price": "100",
+                "qty": "1",
+                "isBuyerMaker": False,
+            }
+            for hour in reversed(range(23))
+        ]
+
+        def hourly(lower, upper):
+            return reference.loc[lower : upper - MINUTE]
+
+        self.enterContext(
+            patch.object(BinanceTradesS3, "get_data_frame_chunks", return_value=None)
+        )
+        self.enterContext(
+            patch.object(BinanceTradesREST, "iter_api", return_value=(rows, True, None))
+        )
+        hours = self.enterContext(
+            patch.object(BinanceTradesREST, "get_candles", side_effect=hourly)
+        )
+        return original, candle, hours
+
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_daily_binance_retry_keeps_verified_quiet_hours_and_removes_stale_candles(
+        self,
+    ):
+        original, candle, _ = self._binance_day_with_stale_last_hour()
+        symbol, end = original.symbol, START + DAY
+        api(symbol, end - HOUR, end, retry=True)
+        self.assertEqual(TradeData.objects.get(symbol=symbol), original)
+        with self.captureOnCommitCallbacks(execute=True):
+            api(symbol, START, end, retry=True)
+        self.assertFalse(original.raw_data.storage.exists(original.raw_data.name))
+        saved = list(TradeData.objects.filter(symbol=symbol))
+        self.assertEqual(
+            [r.timestamp for r in saved], [START + i * HOUR for i in range(24)]
+        )
+        self.assertTrue(all(r.ok and r.frequency == 60 for r in saved))
+        self.assertIsNone(saved[-1].json_data)
+        candle.candles(START, end)
+        self.assertEqual(
+            list(
+                CandleData.objects.filter(candle=candle)
+                .order_by("timestamp")
+                .values_list("timestamp", flat=True)
+            ),
+            [START + i * HOUR for i in range(23)],
+        )
+
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_failed_full_day_retry_preserves_original_files_and_candles(self):
+        original, candle, hours = self._binance_day_with_stale_last_hour()
+        end = START + DAY
+        storage = original.raw_data.storage
+        hourly = hours.side_effect
+        save = storage.save
+        uploaded = []
+
+        def fail_second_upload(name, content, **kwargs):
+            if uploaded:
+                raise OSError("upload failed")
+            uploaded.append(save(name, content, **kwargs))
+            return uploaded[0]
+
+        def assert_preserved():
+            self.assertEqual(TradeData.objects.get(symbol=original.symbol), original)
+            self.assertTrue(storage.exists(original.raw_data.name))
+            self.assertEqual(CandleData.objects.filter(candle=candle).count(), 24)
+
+        hours.side_effect = [
+            hourly(end - HOUR, end),
+            hourly(end - 2 * HOUR, end - HOUR),
+            RuntimeError("download interrupted"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "download interrupted"):
+            api(original.symbol, START, end, retry=True)
+        assert_preserved()
+
+        hours.side_effect = lambda lower, upper: (
+            pd.DataFrame() if upper == end else hourly(lower, upper)
+        )
+        with self.assertLogs("quant_tick.services.trade_retries", level="WARNING"):
+            api(original.symbol, START, end, retry=True)
+        assert_preserved()
+
+        hours.side_effect = hourly
+        with (
+            self.captureOnCommitCallbacks(execute=True),
+            patch.object(storage, "save", side_effect=fail_second_upload),
+            self.assertRaisesRegex(OSError, "upload failed"),
+        ):
+            api(original.symbol, START, end, retry=True)
+        assert_preserved()
+        self.assertFalse(storage.exists(uploaded[0]))
+
     def test_daily_retry_fetches_only_failed_ranges_and_preserves_ties(self):
         frame = self.trades(0, 5, 5, 7, 1439)
         frame.loc[1:2, "nanoseconds"] = 876
@@ -378,30 +491,45 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(saved.get_data_frame(FileData.RAW).price.tolist(), [101, 102])
 
     def test_deribit_replaces_the_same_minutes_in_all_enabled_files(self):
+        for raw, aggregated, filtered in product((False, True), repeat=3):
+            if raw or aggregated or filtered:
+                with self.subTest(raw=raw, aggregated=aggregated, filtered=filtered):
+                    self.check_storage_combination(raw, aggregated, filtered)
+
+    def check_storage_combination(self, raw, aggregated, filtered):
         symbol = self.get_symbol(
             exchange=Exchange.DERIBIT,
             api_symbol="BTC-PERPETUAL",
             symbol_type=SymbolType.PERPETUAL,
-            save_raw=True,
-            save_aggregated=True,
-            significant_trade_filter=1000,
+            save_raw=raw,
+            save_aggregated=aggregated,
+            significant_trade_filter=1000 if filtered else 0,
         )
-        self.store(self.trades(0, 2, 59), symbol=symbol)
+        original = self.store(self.trades(0, 2, 59), symbol=symbol)
         self.candles.return_value = self.reference(0, 2, 2, 59)
         with patch.object(
             DeribitTrades, "fetch_rest_data_frame", return_value=self.trades(2, 2)
         ) as fetch:
             api(symbol, START, START + HOUR, retry=True)
         fetch.assert_called_once_with(START + 2 * MINUTE, START + 3 * MINUTE)
-        saved = TradeData.objects.get()
+        saved = TradeData.objects.get(symbol=symbol)
         self.assertTrue(saved.ok)
-        self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 4)
-        self.assertEqual(
-            saved.get_data_frame(FileData.AGGREGATED).ticks.tolist(), [1, 2, 1]
-        )
-        self.assertEqual(
-            saved.get_data_frame(FileData.FILTERED).totalTicks.tolist(), [1, 2, 1]
-        )
+        self.assertEqual(saved.uid, original.uid)
+        self.assertEqual(saved.json_data["candle"]["ticks"], 4)
+        for field in FileData:
+            self.assertEqual(
+                saved.has_data_frame(field), field in symbol.trade_data_fields
+            )
+        if raw:
+            self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 4)
+        if aggregated:
+            self.assertEqual(
+                saved.get_data_frame(FileData.AGGREGATED).ticks.tolist(), [1, 2, 1]
+            )
+        if filtered:
+            self.assertEqual(
+                saved.get_data_frame(FileData.FILTERED).totalTicks.tolist(), [1, 2, 1]
+            )
 
     def test_id_based_collector_revalidates_before_falling_back(self):
         symbol = self.get_symbol(exchange=Exchange.COINBASE, api_symbol="BTC-USD")
@@ -485,6 +613,28 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(current.ok)
         self.assertFalse(current.raw_data)
         self.assertEqual(current.uid, "")
+
+    def test_phoenix_rechecks_missing_count_even_when_both_quantities_are_zero(self):
+        minute = START + 15 * MINUTE
+        reference = self.reference()
+        reference["volume"] = Decimal(0)
+        reference["trades"] = reference.trades.astype(object)
+        reference.loc[minute, "trades"] = 1
+        original = self.store(pd.DataFrame(), candles=reference)
+        self.assertIs(original.ok, False)
+        reference.loc[minute, "trades"] = None
+        self.candles.return_value = reference
+        fill = self.trades(15)
+        fill["notional"] = fill["volume"] = Decimal(0)
+        self.fetch.side_effect = [pd.DataFrame(), fill]
+        api(self.symbol, START, START + HOUR, retry=True)
+        original.refresh_from_db()
+        self.assertIs(original.ok, False)
+        api(self.symbol, START, START + HOUR, retry=True)
+        self.assertEqual(self.fetch.call_args_list, [call(minute, minute + MINUTE)] * 2)
+        repaired = TradeData.objects.get(symbol=self.symbol)
+        self.assertTrue(repaired.ok)
+        self.assertEqual(repaired.json_data["candle"]["ticks"], 1)
 
     def test_write_failure_rolls_back_invalidation_and_preserves_original(self):
         saved = self.store(self.trades(0, 1))

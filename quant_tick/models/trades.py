@@ -274,6 +274,7 @@ class TradeData(AbstractDataStorage):
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
         protect_empty: bool = False,
+        stage: Callable[["TradeData"], None] | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
         """Replace trade coverage and invalidate dependent candles per partition.
@@ -288,6 +289,7 @@ class TradeData(AbstractDataStorage):
         A write removes whole overlapping partitions. When retrying compacted
         history, request the entire affected hour or day. Collectors set
         protect_empty to skip empty replacements without evidence of inactivity.
+        A full-day retry can stage encoded rows for a single atomic replacement.
         """
         trades = TradePartition(raw_trades, aggregated_trades, filtered_trades)
         trades.require_frames()
@@ -309,6 +311,7 @@ class TradeData(AbstractDataStorage):
                 candles,
                 trades,
                 protect_empty=protect_empty,
+                stage=stage,
                 assert_lease_owned=assert_lease_owned,
             )
             if row is not None:
@@ -386,6 +389,13 @@ class TradeData(AbstractDataStorage):
         return Frequency.MINUTE
 
     @classmethod
+    def _verified_empty(cls, symbol, start, end, candles):
+        return has_zero_trade_candle(symbol.exchange, candles, start, end) and (
+            symbol.exchange == Exchange.BITFINEX
+            or has_timestamps(start, end, candles.index)
+        )
+
+    @classmethod
     def _can_store_empty(cls, symbol, start, end, frequency, candles):
         existing = cls.objects.overlapping(
             symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
@@ -399,14 +409,7 @@ class TradeData(AbstractDataStorage):
         widest = existing.aggregate(widest=models.Max("frequency"))["widest"]
         if widest is None:
             return True
-        return (
-            widest <= frequency
-            and has_zero_trade_candle(symbol.exchange, candles, start, end)
-            and (
-                symbol.exchange == Exchange.BITFINEX
-                or has_timestamps(start, end, candles.index)
-            )
-        )
+        return widest <= frequency and cls._verified_empty(symbol, start, end, candles)
 
     @classmethod
     def write_partition(
@@ -422,6 +425,7 @@ class TradeData(AbstractDataStorage):
         source_uid: str | None = None,
         compacted: bool = False,
         protect_empty: bool = False,
+        stage: Callable[["TradeData"], None] | None = None,
     ) -> "TradeData | None":
         """Replace one complete partition, including dependent candle invalidation.
 
@@ -443,6 +447,14 @@ class TradeData(AbstractDataStorage):
                     frame, min_volume_exponent=exponent, min_notional_exponent=exponent
                 )
             }
+        if stage is not None:
+            if frame.empty and not cls._verified_empty(
+                symbol, timestamp_from, timestamp_to, candles
+            ):
+                return None
+            obj._prepare_trade_data(timestamp_to, candles, prepared)
+            stage(obj)
+            return None
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
                 if (
@@ -468,19 +480,24 @@ class TradeData(AbstractDataStorage):
                     timestamp_to,
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
-                obj._save_trade_data(timestamp_to, candles, prepared)
+                obj._prepare_trade_data(timestamp_to, candles, prepared)
+                obj.save()
                 return obj
         except Exception:
-            for file_data in FileData:
-                field = getattr(obj, file_data)
-                if field.name and field._committed:
-                    try:
-                        field.storage.delete(field.name)
-                    except Exception:
-                        logger.exception("Stored file cleanup failed: %s", field.name)
+            obj.discard_uploads()
             raise
 
-    def _save_trade_data(
+    def discard_uploads(self):
+        """Release newly uploaded files after their database write rolled back."""
+        for file_data in FileData:
+            field = getattr(self, file_data)
+            if field.name and field._committed:
+                try:
+                    field.storage.delete(field.name)
+                except Exception:
+                    logger.exception("Stored file cleanup failed: %s", field.name)
+
+    def _prepare_trade_data(
         self,
         timestamp_to: datetime.datetime,
         candles: DataFrame,
@@ -498,8 +515,6 @@ class TradeData(AbstractDataStorage):
         self.ok = self._validate_partition(
             self.symbol, self.timestamp, timestamp_to, candles, prepared
         )
-        with transaction.atomic():
-            self.save()
 
     @staticmethod
     def compare_candles(

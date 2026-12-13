@@ -377,6 +377,96 @@ class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
             saved.refresh_from_db()
             self.assertTrue(saved.ok)
 
+    def test_hourly_retry_needs_full_coverage_before_certifying_saved_trades(self):
+        start = pd.Timestamp(self.start)
+        end = start + pd.Timedelta("1h")
+        middle = start + pd.Timedelta("30min")
+        reference = pd.DataFrame(
+            {"notional": Decimal(1), "trades": 1}, index=[start, middle]
+        )
+        original = TradeData.write(
+            self.symbol,
+            start,
+            end,
+            reference,
+            raw_trades=self.get_raw(middle, price=Decimal(100), notional=Decimal(1)),
+        )[0]
+        self.assertIs(original.ok, False)
+        native = reference.iloc[1:].copy()
+        native.attrs["native_coverage_start"] = middle
+        with (
+            patch(
+                "quant_tick.exchanges.hyperliquid.controllers.native_hyperliquid_candles",
+                return_value=native,
+            ),
+            patch(
+                "quant_tick.exchanges.quicknode.trades.iter_trades",
+                return_value=[self.vendor_minute(0)],
+            ) as fetch,
+        ):
+            with patch.dict(os.environ, {"QUICKNODE_API_KEY": ""}):
+                for lower, upper in (
+                    (middle, end),
+                    (start, end - timedelta(minutes=1)),
+                ):
+                    native.attrs.update(coverage_start=lower, coverage_end=upper)
+                    api(self.symbol, start, end, retry=True)
+                    original.refresh_from_db()
+                    self.assertIs(original.ok, False)
+                fetch.assert_not_called()
+
+            native.attrs.update(coverage_start=middle, coverage_end=end)
+            with (
+                patch(
+                    "quant_tick.exchanges.hyperliquid.candles.history_start",
+                    return_value=start,
+                ),
+                patch(
+                    "quant_tick.exchanges.hyperliquid.controllers.validation_candles",
+                    return_value=reference.iloc[:1],
+                ),
+            ):
+                api(self.symbol, start, end, retry=True)
+            fetch.assert_called_once_with("BTC", start, start + timedelta(minutes=1))
+        repaired = TradeData.objects.get(symbol=self.symbol)
+        self.assertTrue(repaired.ok)
+        self.assertEqual(repaired.json_data["candle"]["ticks"], 2)
+
+    def test_hourly_retry_requires_all_enabled_websocket_representations(self):
+        end = self.start + timedelta(hours=1)
+        TradeData.write(
+            self.symbol,
+            self.start,
+            end,
+            self.candles,
+            raw_trades=self.get_raw(
+                self.start, price=Decimal(100), notional=Decimal(1)
+            ),
+        )
+        self.websocket_minute(1)
+        self.websocket_minute(2)
+        row = WebSocketData.objects.get(timestamp=self.start + timedelta(minutes=2))
+        row.aggregated_trades = [row.raw_trades[0] | {"ticks": 1}]
+        row.raw_trades = []
+        row.save()
+        with (
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.history_start",
+                return_value=None,
+            ),
+            patch(
+                "quant_tick.exchanges.quicknode.trades.iter_trades",
+                return_value=[self.vendor_minute(2)],
+            ) as fetch,
+        ):
+            api(self.symbol, self.start, end, retry=True)
+            api(self.symbol, self.start, end, retry=True)
+        fetch.assert_called_once_with("BTC", row.timestamp, self.end)
+        saved = TradeData.objects.get(symbol=self.symbol)
+        self.assertTrue(saved.ok)
+        for field in FileData:
+            self.assertEqual(len(saved.get_data_frame(field)), 3)
+
     def test_hourly_retry_preserves_file_if_provider_history_is_unavailable(self):
         end = self.start + timedelta(hours=1)
         original = TradeData.write(
