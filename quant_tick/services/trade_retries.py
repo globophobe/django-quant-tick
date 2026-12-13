@@ -6,6 +6,7 @@ window through the regular collector again during this run.
 
 If a full day needs the ordinary collector, keep its original coverage until
 the collector has supplied every window, including confirmed quiet periods.
+For Binance, also stage individual hours across the archive and REST passes.
 """
 
 import logging
@@ -16,10 +17,13 @@ from itertools import batched
 import pandas as pd
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, Frequency
+from quant_tick.controllers.s3 import get_archive_followup_start
 from quant_tick.lib import (
     get_current_time,
+    get_min_time,
     has_zero_trade_candle,
     iter_missing,
+    iter_timeframe,
     iter_window,
 )
 from quant_tick.lib.candles import conflicting_tick_minutes, validation_minutes
@@ -61,22 +65,62 @@ def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
                 continue
             replacement = DailyReplacement(symbol, row, assert_lease_owned)
         if upper < end:
-            yield upper, end, None
+            yield from _collection_windows(symbol, upper, end, assert_lease_owned)
         if replacement is not None:
             yield row.timestamp, upper, replacement
         end = row.timestamp
+    yield from _collection_windows(symbol, start, end, assert_lease_owned)
+
+
+def _collection_windows(symbol, start, end, assert_lease_owned):
+    # Only recent Binance archives have a second trade source. Bound the
+    # staged files to one UTC day, including hours collected into gaps.
+    if symbol.exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+        recent = get_archive_followup_start(start)
+        if recent < end:
+            for lower, upper in iter_timeframe(recent, end, reverse=True):
+                replacement = None
+                if get_min_time(upper, "1h") - lower >= timedelta(hours=1):
+                    replacement = DailyReplacement.for_hours(
+                        symbol, lower, upper, assert_lease_owned
+                    )
+                yield lower, upper, replacement
+            end = recent
     if start < end:
         yield start, end, None
 
 
 class DailyReplacement:
-    """Stage encoded files until the archive and any follow-up finish successfully."""
+    """Stage a UTC day's replacements, committing each original partition atomically."""
 
     def __init__(self, symbol, row, assert_lease_owned):
         self.symbol = symbol
-        self.row = row
+        self.day = row
+        self.originals = {}
         self.assert_lease_owned = assert_lease_owned
         self.pending = {}
+
+    @classmethod
+    def for_hours(cls, symbol, start, end, assert_lease_owned):
+        batch = cls(symbol, None, assert_lease_owned)
+        rows = TradeData.objects.overlapping(
+            symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
+        ).exclude(ok=True)
+        for row in rows:
+            if row.frequency == Frequency.DAY:
+                # A partial request inside a compacted day is not an hour retry.
+                return None
+            hour = get_min_time(row.timestamp, "1h")
+            batch.originals.setdefault(hour, []).append(row)
+        return batch
+
+    def stage_for(self, start, end):
+        """Leave partial hours and WebSocket minute writes to the normal writer."""
+        if self.day is not None or (
+            start.minute == 0 and end - start == timedelta(hours=1)
+        ):
+            return self.stage
+        return None
 
     def stage(self, part):
         previous = self.pending.get(part.timestamp)
@@ -93,30 +137,44 @@ class DailyReplacement:
         return cursor == end
 
     def commit(self):
-        """Replace the original day only after a successful, contiguous collection."""
-        start = self.row.timestamp
-        end = start + timedelta(days=1)
-        if not self._covers_day(start, end):
-            logger.warning(
-                "Keeping %s trades at %s after an incomplete daily retry",
-                self.symbol,
-                start,
-            )
-            self.pending.clear()
-            return
+        """Replace each partition only after collection finishes successfully."""
+        if self.day is not None:
+            start = self.day.timestamp
+            end = start + timedelta(days=1)
+            if self._covers_day(start, end):
+                self._replace(start, end, [self.day], self.pending.values())
+            else:
+                logger.warning(
+                    "Keeping %s trades at %s after an incomplete daily retry",
+                    self.symbol,
+                    start,
+                )
+        else:
+            for start, part in self.pending.items():
+                end = start + timedelta(hours=1)
+                self._replace(start, end, self.originals.get(start, []), [part])
+        self.pending.clear()
+
+    def _replace(self, start, end, originals, parts):
         try:
-            with _locked_original(self.symbol, self.row, end, self.assert_lease_owned):
+            with _locked_originals(
+                self.symbol, start, end, originals, self.assert_lease_owned
+            ):
                 Candle.invalidate_from(self.symbol, start, end)
-                TradeData.objects.cleanup(self.symbol, start, end, Frequency.DAY)
-                for row in self.pending.values():
+                TradeData.objects.cleanup(
+                    self.symbol,
+                    start,
+                    end,
+                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+                )
+                for row in parts:
                     row.save(force_insert=True)
                 if self.assert_lease_owned:
                     self.assert_lease_owned()
         except Exception:
-            for row in self.pending.values():
+            for row in parts:
                 row.discard_uploads()
             raise
-        self.pending.clear()
 
 
 def _retry(symbol, row, end, get_source, assert_lease_owned):
@@ -138,9 +196,6 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
     failed = set()
     if symbol.exchange == Exchange.HYPERLIQUID:
         failed.update(conflicting_tick_minutes(totals))
-    if symbol.exchange == Exchange.PHOENIX:
-        # An extra zero-quantity fill is invisible even in an active minute.
-        failed.update(TradeData.minutes_without_trade_count(candles))
     mismatches = [
         frame
         for frame in totals
@@ -268,22 +323,22 @@ def _merge(row, saved, replacements, failed):
 
 
 @contextmanager
-def _locked_original(symbol, row, end, assert_lease_owned):
+def _locked_originals(symbol, start, end, originals, assert_lease_owned):
     close_old_task_connections()
     with TradeData.storage_transaction(symbol, assert_lease_owned):
         locked = TradeData.objects.select_for_update().overlapping(
             symbol,
-            row.timestamp,
+            start,
             end,
             (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
         )
-        if source_snapshot(locked) != source_snapshot([row]):
+        if source_snapshot(locked) != source_snapshot(originals):
             raise RuntimeError("TradeData changed during retry.")
         yield
 
 
 def _commit(symbol, row, end, candles, assert_lease_owned, merged=None, uid=None):
-    with _locked_original(symbol, row, end, assert_lease_owned):
+    with _locked_originals(symbol, row.timestamp, end, [row], assert_lease_owned):
         if merged is None:
             row.ok = True
             row.save(update_fields=["ok"])

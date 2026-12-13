@@ -9,6 +9,7 @@ from quant_tick.controllers import (
 from quant_tick.controllers.s3 import collect_archive_trades
 from quant_tick.lib import gzip_chunk_downloader
 from quant_tick.models import Symbol, TradeData
+from quant_tick.services.trade_retries import DailyReplacement
 
 from .base import (
     BybitMixin,
@@ -26,7 +27,7 @@ def bybit_trades(
     retry: TradeDataRetry = False,
     verbose: bool = False,
     *,
-    staged: dict[datetime, TradeData] | None = None,
+    staged: DailyReplacement | None = None,
 ) -> None:
     """Validate WebSocket minutes before archives, then recover remaining minutes."""
     category = validate_bybit_trade_symbol(symbol)

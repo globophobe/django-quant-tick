@@ -5,7 +5,8 @@ from quant_tick.constants import TradeDataRetry
 from quant_tick.controllers import ChunkedExchangeS3, ExchangeREST
 from quant_tick.controllers.s3 import collect_archive_trades
 from quant_tick.lib import zip_chunk_downloader
-from quant_tick.models import Symbol, TradeData
+from quant_tick.models import Symbol
+from quant_tick.services.trade_retries import DailyReplacement
 
 from .base import BinanceMixin, BinanceS3Mixin
 
@@ -18,7 +19,7 @@ def binance_trades(
     retry: TradeDataRetry = False,
     verbose: bool = False,
     *,
-    staged: dict[datetime.datetime, TradeData] | None = None,
+    staged: DailyReplacement | None = None,
 ) -> None:
     """Get Binance trades."""
     collect_archive_trades(

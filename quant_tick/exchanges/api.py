@@ -14,7 +14,7 @@ from quant_tick.lib import (
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
 from quant_tick.services.exchange_candles import ExchangeCandlePlanner
-from quant_tick.services.trade_retries import retry_windows
+from quant_tick.services.trade_retries import DailyReplacement, retry_windows
 
 from .binance import binance_candles, binance_trades
 from .binance_futures import (
@@ -205,7 +205,9 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
-            stage=replacement.stage if replacement else None,
+            stage=replacement.stage_for(timestamp_from, timestamp_to)
+            if replacement
+            else None,
             assert_lease_owned=assert_lease_owned,
         )
 
@@ -229,7 +231,7 @@ def api(
             on_data_frame=on_data_frame,
             retry=retry,
             verbose=verbose,
-            staged=replacement.pending if replacement else None,
+            staged=replacement,
         )
         if replacement is not None:
             replacement.commit()
@@ -243,9 +245,9 @@ def trades_api(
     retry: TradeDataRetry = False,
     verbose: bool = False,
     *,
-    staged: dict[datetime, TradeData] | None = None,
+    staged: DailyReplacement | None = None,
 ) -> None:
-    """Dispatch trade fetching and share uncommitted daily rows with archive adapters."""
+    """Share uncommitted replacements between archive and follow-up passes."""
     timestamp_range = symbol.clamp_timestamp_range(timestamp_from, timestamp_to)
     if timestamp_range is None:
         return

@@ -290,7 +290,8 @@ class TradeData(AbstractDataStorage):
         A write removes whole overlapping partitions. When retrying compacted
         history, request the entire affected hour or day. Collectors set
         protect_empty to skip empty replacements without evidence of inactivity.
-        A full-day retry can stage encoded rows for a single atomic replacement.
+        Unverified Phoenix fills cannot displace existing observations.
+        Retries can stage encoded rows for atomic replacement.
         """
         trades = TradePartition(raw_trades, aggregated_trades, filtered_trades)
         trades.require_frames()
@@ -365,6 +366,12 @@ class TradeData(AbstractDataStorage):
             upper = parse_datetime(candles.attrs.get("coverage_end", end))
             if not (lower <= start and end <= upper):
                 return False
+        # Phoenix fills can have zero base and quote quantities. Even an
+        # active minute needs the count to establish that every fill arrived.
+        if symbol.exchange == Exchange.PHOENIX and (
+            "trades" not in candles or candles.trades.isna().any()
+        ):
+            return False
         if symbol.exchange in (
             Exchange.BINANCE,
             Exchange.BINANCE_FUTURES,
@@ -408,20 +415,7 @@ class TradeData(AbstractDataStorage):
             return False
         if None in verdicts or not cls.reference_covers(symbol, start, end, reference):
             return None
-        if symbol.exchange == Exchange.PHOENIX:
-            # A quiet minute needs a reported zero. A freshly fetched fill
-            # can itself establish activity even if its quantities are zero.
-            unknown = cls.minutes_without_trade_count(reference)
-            if len(unknown.difference(totals[0].index)):
-                return None
         return True
-
-    @staticmethod
-    def minutes_without_trade_count(candles):
-        """Return candle timestamps for which the venue supplied no fill count."""
-        if "trades" not in candles:
-            return candles.index
-        return candles.index[candles.trades.isna()]
 
     def revalidate_staged(self, candles: DataFrame) -> bool:
         """Recheck an unsaved archive window before downloading any REST trades."""
@@ -522,18 +516,42 @@ class TradeData(AbstractDataStorage):
                     frame, min_volume_exponent=exponent, min_notional_exponent=exponent
                 )
             }
+        totals = cls._validation_totals(symbol, prepared)
+        obj.ok = cls._validate_minutes(
+            symbol, timestamp_from, timestamp_to, candles, totals
+        )
+        unverified_phoenix = symbol.exchange == Exchange.PHOENIX and obj.ok is not True
         if stage is not None:
+            if unverified_phoenix:
+                return None
             if frame.empty and not cls._verified_empty(
                 symbol, timestamp_from, timestamp_to, candles
             ):
                 return None
-            totals = obj._prepare_trade_data(timestamp_to, candles, prepared)
+            obj._prepare_trade_data(prepared)
             if obj.ok is not True:
                 obj._staged_totals = totals
             stage(obj)
             return None
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
+                # Minute retries and summary-only history bypass selective
+                # repair. Keep the old partition until the new fills verify.
+                if (
+                    unverified_phoenix
+                    and cls.objects.overlapping(
+                        symbol,
+                        timestamp_from,
+                        timestamp_to,
+                        (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+                    ).exists()
+                ):
+                    logger.warning(
+                        "Keeping saved Phoenix trades for %s at %s",
+                        symbol,
+                        timestamp_from,
+                    )
+                    return None
                 if (
                     protect_empty
                     and frame.empty
@@ -557,7 +575,7 @@ class TradeData(AbstractDataStorage):
                     timestamp_to,
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
-                obj._prepare_trade_data(timestamp_to, candles, prepared)
+                obj._prepare_trade_data(prepared)
                 obj.save()
                 return obj
         except Exception:
@@ -574,12 +592,7 @@ class TradeData(AbstractDataStorage):
                 except Exception:
                     logger.exception("Stored file cleanup failed: %s", field.name)
 
-    def _prepare_trade_data(
-        self,
-        timestamp_to: datetime.datetime,
-        candles: DataFrame,
-        prepared: TradePartition,
-    ) -> list[DataFrame]:
+    def _prepare_trade_data(self, prepared: TradePartition) -> None:
         def prepare_file(frame):
             if frame is None or not len(frame):
                 return None
@@ -589,11 +602,6 @@ class TradeData(AbstractDataStorage):
         self.raw_data = prepare_file(enabled.raw)
         self.aggregated_data = prepare_file(enabled.aggregated)
         self.filtered_data = prepare_file(enabled.filtered)
-        totals = self._validation_totals(self.symbol, prepared)
-        self.ok = self._validate_minutes(
-            self.symbol, self.timestamp, timestamp_to, candles, totals
-        )
-        return totals
 
     @staticmethod
     def compare_candles(

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from itertools import groupby, pairwise
 from operator import itemgetter
 from tempfile import SpooledTemporaryFile
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -28,6 +29,9 @@ from quant_tick.models.trades import TradeData
 from .base import BaseController
 from .iterators import TradeDataIterator
 from .rest import ExchangeREST
+
+if TYPE_CHECKING:
+    from quant_tick.services.trade_retries import DailyReplacement
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +65,7 @@ def collect_archive_trades(
     followup: type[ExchangeREST],
     retry: TradeDataRetry = False,
     verbose: bool = False,
-    staged: dict[datetime.datetime, TradeData] | None = None,
+    staged: "DailyReplacement | None" = None,
 ) -> None:
     """Collect archives over the requested range and revisit recent gaps.
 
@@ -76,7 +80,7 @@ def collect_archive_trades(
         "verbose": verbose,
     }
     if staged is not None:
-        options["staged"] = staged
+        options["staged"] = staged.pending
     recent_start = get_archive_followup_start(timestamp_from)
     recent = None
     websocket_rows = None
@@ -87,8 +91,12 @@ def collect_archive_trades(
             websocket_rows = recent.get_websocket_rows(recent_start, timestamp_to)
             recent.collect_websocket(websocket_rows=websocket_rows)
 
+    # Only whole-day replacements stage every callback. Hourly retries can
+    # also contain gaps that must wait until the archive closes successfully.
+    if staged is not None and staged.day is None:
+        options.pop("staged")
     history = archive(symbol, timestamp_from=timestamp_from, **options)
-    if retry and staged is None:
+    if retry and "staged" not in options:
         history.reference_reader = recent
     history.main()
     if recent is not None:

@@ -10,7 +10,8 @@ from quant_tick.controllers.s3 import collect_archive_trades
 from quant_tick.exchanges.binance.api import BinanceTradeHistoryExhausted
 from quant_tick.lib import zip_chunk_downloader
 from quant_tick.lib.trade_partition import TradePartition
-from quant_tick.models import Symbol, TradeData
+from quant_tick.models import Symbol
+from quant_tick.services.trade_retries import DailyReplacement
 
 from .base import BinanceFuturesMixin, BinanceFuturesS3Mixin
 
@@ -47,7 +48,7 @@ def binance_futures_trades(
     retry: TradeDataRetry = False,
     verbose: bool = False,
     *,
-    staged: dict[datetime.datetime, TradeData] | None = None,
+    staged: DailyReplacement | None = None,
 ) -> None:
     """Get Binance Futures trades."""
     collect_archive_trades(

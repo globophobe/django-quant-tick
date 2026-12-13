@@ -7,6 +7,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, SymbolType
 from quant_tick.exchanges.api import api
+from quant_tick.exchanges.phoenix.controllers import PhoenixTrades
 from quant_tick.exchanges.phoenix.trades import get_trades, has_trades
 from quant_tick.models import Symbol, TradeData
 
@@ -71,6 +72,69 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def test_missing_count_preserves_active_minute_until_all_fills_are_confirmed(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        first = fill(start)
+        zero = fill(start + timedelta(seconds=1), base="0", quote="0")
+        last = fill(start + timedelta(seconds=2))
+        for minutes in (1, 60, 1440):
+            for retry in (True, RETRY_INDETERMINATE):
+                with self.subTest(minutes=minutes, retry=retry):
+                    end = start + timedelta(minutes=minutes)
+                    symbol = Symbol.objects.create(
+                        exchange=Exchange.PHOENIX,
+                        api_symbol="BTC",
+                        symbol_type=SymbolType.PERPETUAL,
+                        save_raw=True,
+                    )
+                    candles = pd.DataFrame(
+                        {"notional": Decimal(0), "trades": 0},
+                        index=pd.date_range(start, end, freq="min", inclusive="left"),
+                    )
+                    candles.loc[start] = [Decimal("0.2"), 3]
+                    candles["trades"] = candles.trades.astype(object)
+                    with (
+                        patch(
+                            "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                            return_value=candles,
+                        ),
+                        patch(
+                            "quant_tick.exchanges.api.candles_api", return_value=candles
+                        ),
+                        patch(
+                            "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                            return_value={"data": [zero, first], "hasMore": False},
+                        ) as request,
+                    ):
+                        reader = PhoenixTrades(symbol, start, end, None)
+                        raw = reader.fetch_rest_data_frame(start, end)
+                        (original,) = TradeData.write(
+                            symbol, start, end, candles, raw_trades=raw
+                        )
+                        self.assertIs(original.ok, False)
+                        candles.loc[start, "trades"] = None
+                        request.return_value = {"data": [last, first], "hasMore": False}
+                        api(symbol, start, end, retry=retry)
+                        saved = TradeData.objects.get(symbol=symbol)
+                        self.assertEqual(saved.pk, original.pk)
+                        self.assertIs(saved.ok, False)
+                        self.assertEqual(
+                            saved.get_data_frame("raw_data").notional.tolist(),
+                            [Decimal("0.1"), 0],
+                        )
+                        candles.loc[start, "trades"] = 3
+                        request.return_value = {
+                            "data": [last, zero, first],
+                            "hasMore": False,
+                        }
+                        api(symbol, start, end, retry=retry)
+                        saved = TradeData.objects.get(symbol=symbol)
+                        self.assertIs(saved.ok, True)
+                        self.assertEqual(
+                            saved.get_data_frame("raw_data").notional.tolist(),
+                            [Decimal("0.1"), 0, Decimal("0.1")],
+                        )
+
     def test_empty_retry_without_count_cannot_hide_a_zero_quantity_fill(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         end = start + timedelta(minutes=1)
@@ -104,6 +168,7 @@ class PhoenixTradeCollectionTest(TestCase):
                     saved = TradeData.objects.get(symbol=symbol)
                     self.assertIs(saved.ok, False)
                     self.assertEqual(saved.pk, original.pk)
+                    candles["trades"] = 1
                     request.return_value = {
                         "data": [fill(start, base="0", quote="0")],
                         "hasMore": False,
@@ -255,7 +320,7 @@ class PhoenixTradeCollectionTest(TestCase):
                     for retry in (False, True):
                         api(symbol, start, end, retry=retry)
                         saved = TradeData.objects.get(symbol=symbol)
-                        self.assertTrue(saved.ok)
+                        self.assertIs(saved.ok, None if count is None else True)
                         self.assertEqual(saved.json_data["candle"]["ticks"], 1)
                         self.assertEqual(
                             saved.get_data_frame("raw_data").price.tolist(),
@@ -272,12 +337,13 @@ class PhoenixTradeCollectionTest(TestCase):
             save_raw=True,
         )
         row = fill(start)
+        reference = pd.DataFrame(
+            {"notional": [Decimal("0.2")], "trades": [1]}, index=[start]
+        )
         with (
             patch(
                 "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
-                return_value=pd.DataFrame(
-                    {"notional": [Decimal("0.2")]}, index=[start]
-                ),
+                return_value=reference,
             ),
             patch(
                 "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
@@ -305,6 +371,7 @@ class PhoenixTradeCollectionTest(TestCase):
                             [Decimal(1000)],
                         )
             row["price"] = 0
+            reference["notional"] = Decimal("0.1")
             api(symbol, start, end, retry=True)
             self.assertEqual(
                 TradeData.objects.get(symbol=symbol)
@@ -337,7 +404,7 @@ class PhoenixTradeCollectionTest(TestCase):
             patch(
                 "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
                 return_value=pd.DataFrame(
-                    {"notional": [Decimal("0.2")]}, index=[start]
+                    {"notional": [Decimal("0.2")], "trades": [3]}, index=[start]
                 ),
             ),
         ):
@@ -511,7 +578,9 @@ class PhoenixTradeCollectionTest(TestCase):
             save_raw=True,
             save_aggregated=True,
         )
-        candles = pd.DataFrame({"notional": [Decimal("0.3")]}, index=[start])
+        candles = pd.DataFrame(
+            {"notional": [Decimal("0.3")], "trades": [3]}, index=[start]
+        )
         with (
             patch(
                 "quant_tick.controllers.rest.TradeDataIterator.iter_all",
