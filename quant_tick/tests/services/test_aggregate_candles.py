@@ -27,8 +27,15 @@ class AggregateCandleServiceTest(TestCase):
 
     def test_aggregate_processes_all_candles(self):
         order = []
-        Candle.objects.create(symbol=self.symbol)
-        Candle.objects.create(symbol=self.symbol)
+        other = Symbol.objects.create(
+            exchange=self.symbol.exchange,
+            api_symbol=self.symbol.api_symbol,
+            save_aggregated=True,
+        )
+        candles = [
+            Candle.objects.create(symbol=symbol)
+            for symbol in (self.symbol, self.symbol, other)
+        ]
 
         def on_candles(candle, *_args, **_kwargs):
             order.append(candle.code_name)
@@ -40,9 +47,9 @@ class AggregateCandleServiceTest(TestCase):
         ) as mock_candles:
             response = aggregate_candle_data([{}])
 
-        self.assertEqual(response, {"ok": True, "processed": 2})
-        self.assertEqual(mock_candles.call_count, 2)
-        self.assertEqual(len(order), 2)
+        self.assertEqual(response, {"ok": True, "processed": 3})
+        self.assertEqual(mock_candles.call_count, 3)
+        self.assertCountEqual(order, [c.code_name for c in candles])
         task_state = TaskState.objects.get(
             task_type=TaskType.AGGREGATE_CANDLES,
             exchange=Exchange.COINBASE,

@@ -86,10 +86,10 @@ class AggregateTradeDataView(View):
     def get_params(self, request: HttpRequest):
         form = self.get_query_form(request)
         start, end = get_timestamp_range(form.cleaned_data["time_ago"])
-        symbols = {}
+        markets = {}
         for symbol in self.get_queryset(form.cleaned_data):
-            symbols.setdefault(symbol.api_symbol, symbol)
-        return symbols.values(), start, end
+            markets.setdefault(symbol.api_symbol, []).append(symbol)
+        return markets.values(), start, end
 
     def get_recent_retry_window(
         self,
@@ -118,21 +118,24 @@ class AggregateTradeDataView(View):
 
     def get(self, request: HttpRequest, *args, **kwargs) -> JsonResponse:
         try:
-            symbols, start, end = self.get_params(request)
+            markets, start, end = self.get_params(request)
         except ValueError as exc:
             return JsonResponse({"error": str(exc)}, status=400)
 
         aggregate_candle_params = []
         skipped = []
-        for symbol in symbols:
-            task_state = TaskState.for_symbol(TaskType.AGGREGATE_TRADES, symbol)
+        for symbols in markets:
+            # Configurations have separate storage but share a market lease.
+            market = symbols[0]
+            task_state = TaskState.for_symbol(TaskType.AGGREGATE_TRADES, market)
             with TaskLease(task_state) as lease:
                 if lease.skipped:
                     skipped.append(lease.skipped)
                     continue
                 try:
                     lease.start_heartbeat()
-                    self.collect(symbol, start, end, lease)
+                    for symbol in symbols:
+                        self.collect(symbol, start, end, lease)
                 except TaskLeaseLost:
                     raise
                 except ArchiveDownloadError:
@@ -141,7 +144,7 @@ class AggregateTradeDataView(View):
                 except httpx2.HTTPStatusError as exc:
                     lease.assert_owned()
                     if is_soft_collection_error(exc):
-                        logger.warning("%s: collection skipped: %s", symbol, exc)
+                        logger.warning("%s: collection skipped: %s", market, exc)
                         continue
                     mark_task_recent_error(state=task_state)
                     raise
@@ -152,10 +155,10 @@ class AggregateTradeDataView(View):
                     raise
                 clear_task_recent_error(state=task_state)
                 aggregate_candle_params.append(
-                    {"exchange": symbol.exchange, "api_symbol": symbol.api_symbol}
+                    {"exchange": market.exchange, "api_symbol": market.api_symbol}
                 )
 
-        if skipped and len(skipped) == len(symbols):
+        if skipped and len(skipped) == len(markets):
             reason = "backoff" if "backoff" in skipped else "locked"
             return JsonResponse({"ok": True, "skipped": reason})
         if aggregate_candle_params:

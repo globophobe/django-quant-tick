@@ -201,7 +201,9 @@ class CalendarResetTest(CandleCheckpointTestCase):
 
     def test_january_callback_retry_preserves_completed_december_shared_opening(self):
         january = pd.Timestamp("2026-01-01T00:00Z")
-        for gap, tied in ((True, True), (True, False), (False, True)):
+        for count, (gap, tied) in enumerate(
+            ((True, True), (True, False), (False, True)), start=1
+        ):
             with self.subTest(gap=gap, tied=tied):
                 symbol, candle = self.model(
                     ConstantCandle,
@@ -242,7 +244,8 @@ class CalendarResetTest(CandleCheckpointTestCase):
                             }
                         ]
                     )
-                self.assertEqual(result, {"ok": True, "processed": 1})
+                # Each subtest adds another active configuration for the same market.
+                self.assertEqual(result, {"ok": True, "processed": count})
                 self.assertEqual(self.state(candle), saved)
                 self.assertEqual(
                     list(

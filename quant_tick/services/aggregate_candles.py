@@ -46,16 +46,16 @@ class AggregateCandleService:
         return timestamp_from, timestamp_to, retry
 
     def get_tasks(self, payloads: list[dict]):
-        """Run each symbol once, using the first matching payload's range."""
+        """Run all configurations under the market's first matching payload and lease."""
         tasks = {}
         for payload in payloads:
             params = self.get_request_params(payload)
             groups = {}
             for candle in self.get_queryset(payload):
-                groups.setdefault(candle.symbol, []).append(candle)
-            for symbol, candles in groups.items():
-                key = symbol.exchange, symbol.api_symbol
-                tasks.setdefault(key, (symbol, candles, params))
+                key = candle.symbol.exchange, candle.symbol.api_symbol
+                groups.setdefault(key, []).append(candle)
+            for key, candles in groups.items():
+                tasks.setdefault(key, (candles[0].symbol, candles, params))
         return tasks.values()
 
     def collect(self, candles: list[Candle], params: tuple, lease: TaskLease) -> None:

@@ -103,6 +103,38 @@ class AggregateTradeViewTest(TestCase):
             ).exists()
         )
 
+    def test_market_lease_covers_every_storage_configuration(self, mock_api):
+        first = self.symbols["test-1"]
+        other = Symbol.objects.create(
+            exchange=first.exchange, api_symbol=first.api_symbol, save_aggregated=True
+        )
+        leases = []
+
+        def record(*args, **kwargs):
+            leases.append(
+                TaskState.objects.get(task_type=TaskType.AGGREGATE_TRADES).lock_token
+            )
+
+        mock_api.side_effect = record
+        with patch(
+            "quant_tick.views.aggregate_trades.aggregate_candle_data"
+        ) as callback:
+            response = self.client.get(self.get_url(), {"api_symbol": first.api_symbol})
+        self.assertEqual(response.status_code, 200)
+        self.assertCountEqual(
+            [(item.args[0], item.args[3]) for item in mock_api.call_args_list],
+            [
+                (symbol, retry)
+                for symbol in (first, other)
+                for retry in (RETRY_INDETERMINATE, False)
+            ],
+        )
+        self.assertEqual(len(set(leases)), 1)
+        self.assertNotIn(None, leases)
+        callback.assert_called_once_with(
+            [{"exchange": first.exchange, "api_symbol": first.api_symbol}]
+        )
+
     def test_get_floors_time_ago_start_to_day_boundary(self, mock_api):
         now = datetime(2026, 5, 2, 0, 10, 42, tzinfo=UTC)
         with patch(
