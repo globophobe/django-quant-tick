@@ -181,6 +181,11 @@ def api(
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
     """Collect trades and revalidate fully requested hours and days on retry."""
+    preserve_minutes = bool(retry) and symbol.exchange in (
+        Exchange.BINANCE,
+        Exchange.BINANCE_FUTURES,
+        Exchange.PHOENIX,
+    )
 
     def on_data_frame(
         symbol: Symbol,
@@ -205,6 +210,7 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
+            preserve_minutes=preserve_minutes,
             stage=replacement.stage_for(timestamp_from, timestamp_to)
             if replacement
             else None,

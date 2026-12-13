@@ -275,6 +275,7 @@ class TradeData(AbstractDataStorage):
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
         protect_empty: bool = False,
+        preserve_minutes: bool = False,
         stage: Callable[["TradeData"], None] | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
@@ -282,6 +283,8 @@ class TradeData(AbstractDataStorage):
 
         Use whole minutes and at most one day per call. A single aligned UTC
         hour or day forms one partition. Other ranges split into minutes.
+        With preserve_minutes, a full hour containing minute rows keeps
+        independent validation and replacement decisions for each minute.
 
         Each partition write and its invalidation share a transaction. Unless
         the caller wraps the range in a transaction, earlier writes can
@@ -298,6 +301,12 @@ class TradeData(AbstractDataStorage):
         start = parse_datetime(timestamp_from)
         end = parse_datetime(timestamp_to)
         frequency = cls._get_write_frequency(start, end)
+        if (
+            preserve_minutes
+            and frequency == Frequency.HOUR
+            and cls.objects.overlapping(symbol, start, end, Frequency.MINUTE).exists()
+        ):
+            frequency = Frequency.MINUTE
         windows = (
             iter_window(start, end, value="1min")
             if frequency == Frequency.MINUTE
@@ -524,8 +533,14 @@ class TradeData(AbstractDataStorage):
         if stage is not None:
             if unverified_phoenix:
                 return None
-            if frame.empty and not cls._verified_empty(
-                symbol, timestamp_from, timestamp_to, candles
+            # A Binance follow-up can still confirm an empty archive window
+            # with fresh candles. The batch discards unresolved empty rows.
+            if (
+                frame.empty
+                and symbol.exchange not in (Exchange.BINANCE, Exchange.BINANCE_FUTURES)
+                and not cls._verified_empty(
+                    symbol, timestamp_from, timestamp_to, candles
+                )
             ):
                 return None
             obj._prepare_trade_data(prepared)

@@ -91,13 +91,13 @@ def collect_archive_trades(
             websocket_rows = recent.get_websocket_rows(recent_start, timestamp_to)
             recent.collect_websocket(websocket_rows=websocket_rows)
 
-    # Only whole-day replacements stage every callback. Hourly retries can
-    # also contain gaps that must wait until the archive closes successfully.
+    # Only a whole-day replacement stages every callback, including WebSocket.
     if staged is not None and staged.day is None:
         options.pop("staged")
     history = archive(symbol, timestamp_from=timestamp_from, **options)
     if retry and "staged" not in options:
         history.reference_reader = recent
+        history.replacement = staged
     history.main()
     if recent is not None:
         recent.main(websocket_rows=websocket_rows)
@@ -256,6 +256,7 @@ class ChunkedExchangeS3(ExchangeS3):
     archive_chunksize = 200_000
     allow_descending_archive = False
     reference_reader: ExchangeREST | None = None
+    replacement: "DailyReplacement | None" = None
 
     def get_data_frame_chunks(
         self,
@@ -350,6 +351,10 @@ class ChunkedExchangeS3(ExchangeS3):
             count = 0
             saw_hour = False
             try:
+                # Capture coverage after verified WebSocket writes, and only
+                # when an archive is available to compete with the REST pass.
+                if self.replacement is not None:
+                    self.replacement.begin_archive(timestamp_from, timestamp_to)
                 candles = self.get_candles(timestamp_from, timestamp_to)
                 for hour, raw_data in self.iter_archive_hours(chunks):
                     if hour.date() != date:
@@ -404,8 +409,7 @@ class ChunkedExchangeS3(ExchangeS3):
             timestamp_from,
             timestamp_to,
         )
-        # Standalone hours are written before the REST pass. Resolve a gap
-        # in the daily reference while the archive trades are still available.
+        # The daily candle response may omit minutes present in the archive.
         reader = self.reference_reader
         if (
             reader is not None

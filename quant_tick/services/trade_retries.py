@@ -6,7 +6,7 @@ window through the regular collector again during this run.
 
 If a full day needs the ordinary collector, keep its original coverage until
 the collector has supplied every window, including confirmed quiet periods.
-For Binance, also stage individual hours across the archive and REST passes.
+For Binance, also stage individual hours and minutes across both passes.
 """
 
 import logging
@@ -43,7 +43,7 @@ def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
     start, end = bounds
     closed = min(end, get_current_time())
     if closed - start < timedelta(hours=1):
-        yield start, end, None
+        yield from _collection_windows(symbol, start, end, assert_lease_owned)
         return
 
     rows = TradeData.objects.filter(
@@ -79,12 +79,7 @@ def _collection_windows(symbol, start, end, assert_lease_owned):
         recent = get_archive_followup_start(start)
         if recent < end:
             for lower, upper in iter_timeframe(recent, end, reverse=True):
-                replacement = None
-                if get_min_time(upper, "1h") - lower >= timedelta(hours=1):
-                    replacement = DailyReplacement.for_hours(
-                        symbol, lower, upper, assert_lease_owned
-                    )
-                yield lower, upper, replacement
+                yield lower, upper, DailyReplacement(symbol, None, assert_lease_owned)
             end = recent
     if start < end:
         yield start, end, None
@@ -96,36 +91,42 @@ class DailyReplacement:
     def __init__(self, symbol, row, assert_lease_owned):
         self.symbol = symbol
         self.day = row
-        self.originals = {}
+        self.originals = None
         self.assert_lease_owned = assert_lease_owned
         self.pending = {}
 
-    @classmethod
-    def for_hours(cls, symbol, start, end, assert_lease_owned):
-        batch = cls(symbol, None, assert_lease_owned)
+    def begin_archive(self, start, end):
+        """Snapshot eligible rows after the verified WebSocket prepass."""
+        originals = {}
         rows = TradeData.objects.overlapping(
-            symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
+            self.symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
         ).exclude(ok=True)
         for row in rows:
             if row.frequency == Frequency.DAY:
-                # A partial request inside a compacted day is not an hour retry.
-                return None
+                # A partial request inside a compacted day uses the regular writer.
+                return
             hour = get_min_time(row.timestamp, "1h")
-            batch.originals.setdefault(hour, []).append(row)
-        return batch
+            originals.setdefault(hour, []).append(row)
+        self.originals = originals
 
     def stage_for(self, start, end):
-        """Leave partial hours and WebSocket minute writes to the normal writer."""
-        if self.day is not None or (
-            start.minute == 0 and end - start == timedelta(hours=1)
-        ):
+        """Stage every partition in a fetch, including consecutive minutes."""
+        if self.day is not None:
             return self.stage
-        return None
+        if self.originals is None:
+            return None
+        originals = self.originals.get(get_min_time(start, "1h"), ())
+        if any(timedelta(minutes=row.frequency) > end - start for row in originals):
+            return None
+        return self.stage
 
     def stage(self, part):
         previous = self.pending.get(part.timestamp)
-        # Only a verified follow-up can displace an archive candidate.
-        if previous is None or (previous.ok is not True and part.ok is True):
+        # Keep archive fills unless the follow-up verifies. An unconfirmed
+        # empty window has no observations to protect.
+        if previous is None or (
+            previous.ok is not True and (part.ok is True or previous.json_data is None)
+        ):
             self.pending[part.timestamp] = part
 
     def _covers_day(self, start, end):
@@ -138,6 +139,11 @@ class DailyReplacement:
 
     def commit(self):
         """Replace each partition only after collection finishes successfully."""
+        self.pending = {
+            at: row
+            for at, row in self.pending.items()
+            if row.json_data is not None or row.ok is True
+        }
         if self.day is not None:
             start = self.day.timestamp
             end = start + timedelta(days=1)
@@ -151,8 +157,10 @@ class DailyReplacement:
                 )
         else:
             for start, part in self.pending.items():
-                end = start + timedelta(hours=1)
-                self._replace(start, end, self.originals.get(start, []), [part])
+                end = start + timedelta(minutes=part.frequency)
+                rows = self.originals.get(get_min_time(start, "1h"), ())
+                originals = [r for r in rows if start <= r.timestamp < end]
+                self._replace(start, end, originals, [part])
         self.pending.clear()
 
     def _replace(self, start, end, originals, parts):

@@ -12,10 +12,12 @@ from pandas import DataFrame
 from quant_tick.constants import Frequency
 from quant_tick.lib import (
     assert_type_decimal,
+    filter_by_timestamp,
     get_current_time,
     get_existing,
     get_min_time,
     has_zero_trade_candle,
+    iter_missing,
     iter_window,
 )
 from quant_tick.lib.trade_partition import TradePartition
@@ -290,16 +292,32 @@ class ExchangeREST(BaseController):
         for start, end in TradeDataIterator(self.symbol).iter_all(
             self.timestamp_from, self.timestamp_to, retry=self.retry
         ):
-            # The archive's candles can be incomplete even when its fills
-            # are correct. Try the fresh reference before requesting trades.
-            row = self.staged.get(start) if self.staged else None
-            if row is not None and end - start != timedelta(minutes=row.frequency):
-                row = None
-            if row is not None and row.ok is True:
+            if not self.staged:
+                yield start, end, self.get_candles(start, end)
+                continue
+            # A single fetch can span several independent minute partitions.
+            # Recheck all of them against one reference before fetching trades.
+            rows = [
+                self.staged[at]
+                for at, _ in iter_window(start, end)
+                if at in self.staged
+            ]
+            verified = sum(row.frequency for row in rows if row.ok is True)
+            if timedelta(minutes=verified) == end - start:
                 continue
             candles = self.get_candles(start, end)
-            if row is None or not row.revalidate_staged(candles):
-                yield start, end, candles
+            for row in rows:
+                if row.ok is not True:
+                    row.revalidate_staged(candles)
+            covered = get_existing(
+                [
+                    {"timestamp": row.timestamp, "frequency": row.frequency}
+                    for row in rows
+                    if row.ok is True
+                ]
+            )
+            for lower, upper in iter_missing(start, end, covered, reverse=True):
+                yield lower, upper, filter_by_timestamp(candles, lower, upper)
 
     def main(self, *, websocket_rows=None) -> None:
         """Collect newest first. Only ordinary backfills probe for older history."""
