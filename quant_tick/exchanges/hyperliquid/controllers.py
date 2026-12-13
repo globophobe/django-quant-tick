@@ -68,16 +68,9 @@ class HyperliquidTradesWebSocket(ExchangeWebSocket):
             ok=True,
         ).exists():
             return None
-        partition = super().validate_websocket_partition(
+        return super().validate_websocket_partition(
             row, timestamp_to, candles, validated_only=validated_only
         )
-        if validated_only and partition is not None:
-            # Count enabled frames after deriving aggregates and filters. A
-            # valid aggregate alone cannot supply a requested raw file.
-            supplied = sum(frame is not None and not frame.empty for frame in partition)
-            if supplied != len(self.symbol.trade_data_fields):
-                return None
-        return partition
 
 
 class HyperliquidTrades(QuickNodeTrades, ExchangeRepair, HyperliquidTradesWebSocket):

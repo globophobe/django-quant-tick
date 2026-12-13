@@ -5,6 +5,7 @@ from django.db import transaction
 from pandas import DataFrame
 
 from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
+from quant_tick.controllers.s3 import get_archive_followup_start
 from quant_tick.lib import (
     get_complete_interval_end,
     get_current_time,
@@ -17,10 +18,15 @@ from quant_tick.services.exchange_candles import ExchangeCandlePlanner
 from quant_tick.services.trade_retries import DailyReplacement, retry_windows
 
 from .binance import binance_candles, binance_trades
+from .binance.controllers import BinanceTradesREST, BinanceTradesS3
 from .binance_futures import (
     binance_futures_candles,
     binance_futures_funding,
     binance_futures_trades,
+)
+from .binance_futures.controllers import (
+    BinanceFuturesTradesREST,
+    BinanceFuturesTradesS3,
 )
 from .binance_futures.funding import (
     BinanceFuturesFunding,
@@ -33,9 +39,11 @@ from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
 from .bybit.constants import CANDLE_RESOLUTIONS_BY_MINUTES as BYBIT_CANDLE_RESOLUTIONS
+from .bybit.controllers import BybitSpotTradesS3, BybitTradesS3
 from .bybit.funding import BybitFunding, get_bybit_funding_interval
 from .coinbase import coinbase_candles, coinbase_trades
 from .coinbase.candles import COINBASE_GRANULARITY_BY_MINUTES
+from .coinbase.controllers import CoinbaseTrades
 from .deribit import deribit_candles, deribit_funding, deribit_trades
 from .deribit.constants import (
     CANDLE_RESOLUTIONS_BY_MINUTES as DERIBIT_CANDLE_RESOLUTIONS,
@@ -74,25 +82,23 @@ NATIVE_CANDLE_RESOLUTIONS = {
     **{exchange: BYBIT_CANDLE_RESOLUTIONS for exchange in BYBIT_EXCHANGES},
 }
 
-# These adapters can start at an arbitrary time without an adjacent trade ID.
-TIME_BASED_TRADES = {
+RETRY_ARCHIVES = {
+    Exchange.BINANCE: BinanceTradesS3,
+    Exchange.BINANCE_FUTURES: BinanceFuturesTradesS3,
+    Exchange.BYBIT: BybitSpotTradesS3,
+    Exchange.BYBIT_LINEAR: BybitTradesS3,
+    Exchange.BYBIT_INVERSE: BybitTradesS3,
+}
+RETRY_READERS = {
+    Exchange.BINANCE: BinanceTradesREST,
+    Exchange.BINANCE_FUTURES: BinanceFuturesTradesREST,
+    Exchange.COINBASE: CoinbaseTrades,
     Exchange.BITFINEX: BitfinexTradeWindow,
     Exchange.DERIBIT: DeribitTrades,
     Exchange.HYPERLIQUID: HyperliquidTrades,
     Exchange.PHOENIX: PhoenixTrades,
 }
-TRADE_SUPPORTED_EXCHANGES = frozenset(
-    {
-        Exchange.BINANCE,
-        Exchange.BINANCE_FUTURES,
-        Exchange.BITFINEX,
-        *BYBIT_EXCHANGES,
-        Exchange.COINBASE,
-        Exchange.DERIBIT,
-        Exchange.HYPERLIQUID,
-        Exchange.PHOENIX,
-    }
-)
+TRADE_SUPPORTED_EXCHANGES = frozenset(RETRY_ARCHIVES | RETRY_READERS)
 EXCHANGE_CANDLE_SUPPORTED_EXCHANGES = TRADE_SUPPORTED_EXCHANGES
 FUNDING_SUPPORTED_EXCHANGES = frozenset(
     {
@@ -158,8 +164,10 @@ def require_market_type(symbol: Symbol, expected: str) -> None:
 
 
 def _retry_source(symbol, start, end):
-    """Return minute references and an optional time-bounded trade reader."""
-    adapter = TIME_BASED_TRADES.get(symbol.exchange)
+    """Get the minute reference once and preserve the archive follow-up cutoff."""
+    adapter = RETRY_READERS.get(symbol.exchange)
+    if symbol.exchange in RETRY_ARCHIVES and start < get_archive_followup_start(start):
+        adapter = None
     controller = adapter(symbol, start, end, None, retry=True) if adapter else None
     if symbol.exchange == Exchange.HYPERLIQUID:
         # The normal QuickNode OHLC fallback streams every fill. Use the
@@ -181,10 +189,8 @@ def api(
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
     """Collect trades and revalidate fully requested hours and days on retry."""
-    preserve_minutes = bool(retry) and symbol.exchange in (
-        Exchange.BINANCE,
-        Exchange.BINANCE_FUTURES,
-        Exchange.PHOENIX,
+    preserve_minutes = bool(retry) and (
+        symbol.exchange in RETRY_ARCHIVES or symbol.exchange == Exchange.PHOENIX
     )
 
     def on_data_frame(
@@ -224,6 +230,7 @@ def api(
             timestamp_to,
             retry,
             get_source=_retry_source,
+            archive=RETRY_ARCHIVES.get(symbol.exchange),
             assert_lease_owned=assert_lease_owned,
         )
         if retry

@@ -79,11 +79,12 @@ lookback. Keep the two-hour compaction delay to protect this retry window.
 Manual historical retries are optional. **For compacted history, request the
 entire affected hour or day.** [Trade retries](quant_tick/services/trade_retries.py)
 check saved trades against fresh minute candles first. A match updates only
-`ok`. Bitfinex, Deribit, Hyperliquid and Phoenix can recover mismatched minutes
-and replace the complete partition atomically after validation. Hyperliquid
-prefers retained WebSocket minutes and uses QuickNode for remaining gaps when
-configured. Other venues and unsupported storage layouts use the usual
-collector when a download is needed.
+`ok`. For every supported market, repair only failed minutes and atomically
+replace the same hour or day after the merged files validate. A daily archive
+or trade-ID page can span many good minutes. Discard those incoming minutes
+and retain the saved observations. Hyperliquid prefers retained WebSocket
+minutes and uses QuickNode for remaining gaps when configured. Summary-only
+history and incomplete storage layouts still require the regular collector.
 
 Keep partial requests within the caller's bounds. A narrow write or an
 interrupted full refetch can still leave gaps because writes replace entire

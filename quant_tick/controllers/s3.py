@@ -318,6 +318,40 @@ class ChunkedExchangeS3(ExchangeS3):
             frame = frame.iloc[indices].reset_index(drop=True)
         return frame
 
+    def _dated_hours(self, chunks, date):
+        for hour, raw in self.iter_archive_hours(chunks):
+            if hour.date() != date:
+                raise ValueError(
+                    f"Daily archive contains trades outside UTC date {date}"
+                )
+            yield hour, raw
+
+    def retry_frames(self, date, minutes):
+        """Read one UTC archive to completion, retaining only requested minutes.
+
+        None means unavailable. An empty result from a valid archive can
+        confirm inactivity together with an explicit zero candle.
+        """
+        hours = {get_min_time(at, "1h") for at in minutes}
+        chunks = self._load_archive(date, self.get_data_frame_chunks)
+        if chunks is None:
+            return None
+        frames = {}
+        saw_hour = False
+        try:
+            for hour, raw in self._dated_hours(chunks, date):
+                saw_hour = True
+                if hour in hours:
+                    trades = self.parse_dtypes_and_strip_columns(raw)
+                    frames[hour] = trades.loc[
+                        trades.timestamp.dt.floor("min").isin(minutes)
+                    ]
+        finally:
+            close = getattr(chunks, "close", None)
+            if close is not None:
+                close()
+        return frames if saw_hour else None
+
     def main(self) -> None:
         """Fetch daily archives and persist bounded hourly frames."""
         iterator = TradeDataIterator(self.symbol)
@@ -356,11 +390,7 @@ class ChunkedExchangeS3(ExchangeS3):
                 if self.replacement is not None:
                     self.replacement.begin_archive(timestamp_from, timestamp_to)
                 candles = self.get_candles(timestamp_from, timestamp_to)
-                for hour, raw_data in self.iter_archive_hours(chunks):
-                    if hour.date() != date:
-                        raise ValueError(
-                            f"Daily archive contains trades outside UTC date {date}"
-                        )
+                for hour, raw_data in self._dated_hours(chunks, date):
                     saw_hour = True
                     hour_windows = windows_by_hour.pop(hour, ())
                     if not hour_windows:

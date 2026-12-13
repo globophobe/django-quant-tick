@@ -541,6 +541,12 @@ class ExchangeREST(BaseController):
             prepared, ok = TradeData.prepare_and_validate(
                 self.symbol, row.timestamp, timestamp_to, candles, trades
             )
+            # A derived aggregate can replace an omitted aggregate. An
+            # aggregate-only payload cannot supply raw fills, even on fallback.
+            enabled = prepared.enabled_for(self.symbol)
+            supplied = sum(frame is not None and not frame.empty for frame in enabled)
+            if supplied != len(self.symbol.trade_data_fields):
+                return None
             if validated_only and ok is not True:
                 return None
         except Exception:
@@ -552,7 +558,7 @@ class ExchangeREST(BaseController):
             ok,
             row.timestamp.isoformat(),
         )
-        return prepared.enabled_for(self.symbol)
+        return enabled
 
     def on_websocket_partitions(
         self,
@@ -664,6 +670,18 @@ class ExchangeREST(BaseController):
         """Prepare a failed range without writing. None means history is unavailable."""
         return [self._rest_partition(start, end).prepare(self.symbol, start, end)]
 
+    def retry_minutes(self, minutes, candles):
+        """Request consecutive failed minutes together from time-based readers."""
+        result = []
+        for start, end in iter_missing(
+            self.timestamp_from, self.timestamp_to, [], timestamps=minutes
+        ):
+            parts = self.retry_partitions(start, end, candles)
+            if parts is None:
+                return None
+            result.extend(parts)
+        return result
+
     def get_oldest_timestamp(self, trades: list[dict]) -> datetime | None:
         if trades:
             return trades[-1]["timestamp"]
@@ -732,6 +750,22 @@ class IntegerPaginationMixin:
                 if at >= timestamp_from and row.ok is True and row.uid != "":
                     return row.uid
         return TradeData.objects.get_last_uid(self.symbol, timestamp_from)
+
+    def retry_minutes(self, minutes, candles):
+        """Walk the ID range once, keeping only requested minutes before derivation."""
+        if self.partition_scoped:
+            return super().retry_minutes(minutes, candles)
+        start, end = min(minutes), max(minutes) + timedelta(minutes=1)
+        frames = self._rest_partition(start, end)
+        selected = TradePartition(
+            *(
+                frame.loc[frame.timestamp.dt.floor("min").isin(minutes)]
+                if frame is not None and len(frame)
+                else frame
+                for frame in frames
+            )
+        )
+        return [selected.prepare(self.symbol, start, end)]
 
 
 class SequentialIntegerMixin(IntegerPaginationMixin):

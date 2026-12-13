@@ -254,17 +254,6 @@ def native_hyperliquid_candles(
     coverage_start = start_ms
     if interval != "1M":
         coverage_start = max(coverage_start, _native_retention_start(interval_ms))
-    if not rows:
-        empty = DataFrame(
-            columns=["timestamp", "open", "high", "low", "close", "notional"]
-        ).set_index("timestamp")
-        empty.attrs["coverage_start"] = pd.Timestamp(
-            coverage_start, unit="ms", tz="UTC"
-        )
-        empty.attrs["native_coverage_start"] = empty.attrs["coverage_start"]
-        empty.attrs["coverage_end"] = timestamp_to
-        return empty
-
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
@@ -295,6 +284,10 @@ def native_hyperliquid_candles(
         reverse=False,
         source=(Exchange.HYPERLIQUID, api_symbol, interval),
     )
+    if frame.empty:
+        # Keep the typed UTC index for fallback range selection even when
+        # the response contained only unfinished or out-of-range candles.
+        frame = df.iloc[:0].set_index("timestamp")
     frame.attrs["coverage_start"] = pd.Timestamp(coverage_start, unit="ms", tz="UTC")
     frame.attrs["native_coverage_start"] = frame.attrs["coverage_start"]
     frame.attrs["coverage_end"] = timestamp_to

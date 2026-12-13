@@ -10,6 +10,7 @@ from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
+from quant_tick.exchanges.hyperliquid.candles import native_hyperliquid_candles
 from quant_tick.exchanges.hyperliquid.controllers import (
     HyperliquidTradesWebSocket,
     hyperliquid_trades,
@@ -228,6 +229,46 @@ class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
             "size": Decimal(1),
             "side": "B",
         }
+
+    def test_unfinished_native_candle_leaves_the_minute_for_quicknode(self):
+        end = self.start + timedelta(minutes=1)
+        opening = int(end.timestamp() * 1000)
+        bar = {
+            "t": opening,
+            "T": opening + 59_999,
+            "o": "100",
+            "h": "100",
+            "l": "100",
+            "c": "100",
+            "v": "1",
+            "n": 1,
+        }
+        with (
+            time_machine.travel(end, tick=False),
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.get_hyperliquid_candle_response",
+                return_value=[bar],
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.controllers.native_hyperliquid_candles",
+                side_effect=native_hyperliquid_candles,
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.history_start",
+                return_value=pd.Timestamp(self.start),
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.controllers.validation_candles",
+                return_value=self.candles.iloc[:1],
+            ),
+            patch(
+                "quant_tick.exchanges.quicknode.trades.iter_trades",
+                return_value=[self.vendor_minute(0)],
+            ) as fetch,
+        ):
+            api(self.symbol, self.start, end, retry=RETRY_INDETERMINATE)
+        fetch.assert_called_once_with("BTC", self.start, end)
+        self.assertTrue(TradeData.objects.get(symbol=self.symbol).ok)
 
     def test_missing_or_invalid_native_minute_uses_only_vendor_remainder(self):
         symbols = (

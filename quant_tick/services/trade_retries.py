@@ -11,20 +11,20 @@ For Binance, also stage individual hours and minutes across both passes.
 
 import logging
 from contextlib import contextmanager
-from datetime import timedelta
-from itertools import batched
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from itertools import batched, groupby
 
 import pandas as pd
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, Frequency
+from quant_tick.controllers.rest import ExchangeREST
 from quant_tick.controllers.s3 import get_archive_followup_start
 from quant_tick.lib import (
     get_current_time,
     get_min_time,
     has_zero_trade_candle,
-    iter_missing,
     iter_timeframe,
-    iter_window,
 )
 from quant_tick.lib.candles import conflicting_tick_minutes, validation_minutes
 from quant_tick.lib.trade_partition import TradePartition
@@ -35,7 +35,9 @@ from quant_tick.services.trade_coverage import source_snapshot
 logger = logging.getLogger(__name__)
 
 
-def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
+def retry_windows(
+    symbol, start, end, retry, *, get_source, archive, assert_lease_owned
+):
     """Handle whole stored partitions and yield remaining collection ranges."""
     bounds = symbol.clamp_timestamp_range(start, end)
     if not bounds:
@@ -55,20 +57,37 @@ def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
     rows = (
         rows.exclude(ok=True) if retry == RETRY_INDETERMINATE else rows.filter(ok=False)
     )
-    for row in rows:
-        upper = row.timestamp + timedelta(minutes=row.frequency)
-        if upper > closed:
-            continue
-        replacement = None
-        if not _retry(symbol, row, upper, get_source, assert_lease_owned):
-            if row.frequency != Frequency.DAY:
+    for date, group in groupby(rows, key=lambda row: row.timestamp.date()):
+        pending = []
+        for row in group:
+            upper = row.timestamp + timedelta(minutes=row.frequency)
+            if upper > closed:
                 continue
-            replacement = DailyReplacement(symbol, row, assert_lease_owned)
-        if upper < end:
-            yield from _collection_windows(symbol, upper, end, assert_lease_owned)
-        if replacement is not None:
-            yield row.timestamp, upper, replacement
-        end = row.timestamp
+            replacement = None
+            if _can_repair(symbol, row):
+                plan = _plan(symbol, row, upper, get_source, assert_lease_owned)
+                if plan is not None:
+                    if archive is None:
+                        _repair(symbol, plan, assert_lease_owned)
+                    else:
+                        pending.append(plan)
+            elif row.frequency == Frequency.DAY:
+                replacement = DailyReplacement(symbol, row, assert_lease_owned)
+            else:
+                continue
+            if upper < end:
+                yield from _collection_windows(symbol, upper, end, assert_lease_owned)
+            if replacement is not None:
+                yield row.timestamp, upper, replacement
+            end = row.timestamp
+        if pending:
+            reader = archive(
+                symbol, pending[-1].row.timestamp, pending[0].end, None, retry=True
+            )
+            minutes = set().union(*(plan.failed for plan in pending))
+            frames = reader.retry_frames(date, minutes)
+            for plan in pending:
+                _repair(symbol, plan, assert_lease_owned, frames)
     yield from _collection_windows(symbol, start, end, assert_lease_owned)
 
 
@@ -185,20 +204,36 @@ class DailyReplacement:
             raise
 
 
-def _retry(symbol, row, end, get_source, assert_lease_owned):
-    start = row.timestamp
+@dataclass
+class _Repair:
+    row: TradeData
+    end: datetime
+    candles: pd.DataFrame
+    saved: dict[FileData, pd.DataFrame]
+    failed: set[datetime]
+    controller: ExchangeREST | None
+
+
+def _can_repair(symbol, row):
+    # Summary-only history cannot establish which minutes were traded.
     fields = symbol.trade_data_fields
     present = {field for field in FileData if row.has_data_frame(field)}
-    if not fields or (present != set(fields) and (present or row.json_data or row.uid)):
-        # Summary-only history cannot establish which minutes were traded.
-        return False
+    return bool(fields) and (
+        present == set(fields) or not (present or row.json_data or row.uid)
+    )
+
+
+def _plan(symbol, row, end, get_source, assert_lease_owned):
+    start = row.timestamp
     candles, controller = get_source(symbol, start, end)
     if not TradeData.reference_covers(symbol, start, end, candles):
         logger.warning("Incomplete candle coverage for %s at %s", symbol, start)
-        return True
+        return None
     saved = {
-        field: row.get_data_frame(field) if present else pd.DataFrame()
-        for field in fields
+        field: row.get_data_frame(field)
+        if row.has_data_frame(field)
+        else pd.DataFrame()
+        for field in symbol.trade_data_fields
     }
     totals = [validation_minutes(frame) for frame in saved.values()]
     failed = set()
@@ -211,39 +246,65 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
     ]
     if not mismatches and not failed:
         _commit(symbol, row, end, candles, assert_lease_owned)
-        return True
+        return None
 
-    if controller is None:
-        return False
     failed.update(_failed_minutes(symbol, mismatches, candles))
     if not failed:
         logger.warning(
             "Cannot verify %s trades at %s from the available candles", symbol, start
         )
-        return True
+        return None
 
-    replacements = []
-    for lower, upper in iter_missing(start, end, [], timestamps=failed):
-        patches = controller.retry_partitions(lower, upper, candles)
+    return _Repair(row, end, candles, saved, failed, controller)
+
+
+def _archive_patches(symbol, plan, frames):
+    """Use verified archive minutes first. A follow-up only supplies the rest."""
+    start = plan.row.timestamp
+    parts = [frames[at] for at in sorted(frames) if start <= at < plan.end]
+    trades = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    reference = plan.candles.loc[plan.candles.index.isin(plan.failed)]
+    missing = _failed_minutes(symbol, [validation_minutes(trades)], reference)
+    if missing and len(trades):
+        trades = trades.loc[~trades.timestamp.dt.floor("min").isin(missing)]
+    patch = (
+        TradePartition(aggregated=trades)
+        if symbol.exchange == Exchange.BINANCE_FUTURES
+        else TradePartition(raw=trades)
+    )
+    return [patch.prepare(symbol, start, plan.end)], missing
+
+
+def _repair(symbol, plan, assert_lease_owned, frames=None):
+    row, end = plan.row, plan.end
+    start = row.timestamp
+    candles, failed, saved = plan.candles, plan.failed, plan.saved
+    replacements, missing = [], failed
+    if frames is not None:
+        replacements, missing = _archive_patches(symbol, plan, frames)
+    if missing:
+        controller = plan.controller
+        patches = controller.retry_minutes(missing, candles) if controller else None
         if patches is None:
             logger.warning(
-                "No replacement trades available for %s at %s", symbol, lower
+                "No replacement trades available for %s at %s", symbol, start
             )
-            return True
-        observed = set()
-        for patch in patches:
-            frame = patch.validation_frame
-            if len(frame):
-                observed.update(frame.timestamp.dt.floor("min"))
-        for minute, stop in iter_window(lower, upper):
-            if minute not in observed and not has_zero_trade_candle(
-                symbol.exchange, candles, minute, stop
-            ):
-                logger.warning(
-                    "Preserving %s trades after an empty retry at %s", symbol, minute
-                )
-                return True
+            return
         replacements.extend(patches)
+
+    observed = set()
+    for patch in replacements:
+        frame = patch.validation_frame
+        if len(frame):
+            observed.update(frame.timestamp.dt.floor("min"))
+    for minute in failed - observed:
+        if not has_zero_trade_candle(
+            symbol.exchange, candles, minute, minute + timedelta(minutes=1)
+        ):
+            logger.warning(
+                "Preserving %s trades after an empty retry at %s", symbol, minute
+            )
+            return
 
     merged, uid = _merge(row, saved, replacements, failed)
     repaired = [validation_minutes(frame) for frame in merged if frame is not None]
@@ -256,9 +317,8 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
         logger.warning(
             "Preserving %s trades at %s after an incomplete retry", symbol, start
         )
-        return True
+        return
     _commit(symbol, row, end, candles, assert_lease_owned, merged, uid)
-    return True
 
 
 def _failed_minutes(symbol, mismatches, candles):
@@ -273,7 +333,11 @@ def _failed_minutes(symbol, mismatches, candles):
             for minute in batch:
                 saved = actual.loc[actual.index == minute]
                 reference = expected.loc[expected.index == minute]
-                if TradeData.compare_candles(symbol, saved, reference).ok is False:
+                if TradeData.compare_candles(symbol, saved, reference).ok is False or (
+                    symbol.exchange == Exchange.BITFINEX
+                    and reference.empty
+                    and not saved.empty
+                ):
                     failed.add(minute)
     return failed
 

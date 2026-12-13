@@ -82,6 +82,12 @@ class BinanceFuturesTradesREST(BinanceFuturesMixin, ExchangeREST):
         except BinanceTradeHistoryExhausted:
             return
 
+    def retry_minutes(self, minutes, candles):
+        try:
+            return super().retry_minutes(minutes, candles)
+        except BinanceTradeHistoryExhausted:
+            return None
+
 
 class BinanceFuturesTradesS3(BinanceFuturesS3Mixin, ChunkedExchangeS3):
     """Binance Futures trades S3."""
