@@ -467,6 +467,57 @@ class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
         for field in FileData:
             self.assertEqual(len(saved.get_data_frame(field)), 3)
 
+    def test_mismatched_websocket_tick_counts_use_vendor_on_collection_and_retry(self):
+        minute = self.start + timedelta(minutes=2)
+        self.candles.loc[minute, "notional"] = Decimal(2)
+        self.websocket_minute(2, "2")
+        row = WebSocketData.objects.get(timestamp=minute)
+        row.aggregated_trades = [row.raw_trades[0] | {"ticks": 2}]
+        row.save()
+        first = self.vendor_minute(2)
+        second = first | {"trade_id": first["trade_id"] + 1}
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                self.candles["trades"] = [1, 1, 2 if retry else None]
+                symbol = self.get_symbol(
+                    exchange=Exchange.HYPERLIQUID,
+                    api_symbol=self.symbol.api_symbol,
+                    symbol_type=SymbolType.PERPETUAL,
+                    save_aggregated=True,
+                    significant_trade_filter=1,
+                )
+                start, end = minute, self.end
+                if retry:
+                    start, end = self.start, self.start + timedelta(hours=1)
+                    TradeData.write(
+                        symbol,
+                        start,
+                        end,
+                        self.candles,
+                        raw_trades=self.get_raw(
+                            start, price=Decimal(100), notional=Decimal(1)
+                        ),
+                    )
+                    self.websocket_minute(1)
+                with (
+                    patch(
+                        "quant_tick.exchanges.hyperliquid.candles.history_start",
+                        return_value=None,
+                    ),
+                    patch(
+                        "quant_tick.exchanges.quicknode.trades.iter_trades",
+                        return_value=[first, second],
+                    ) as fetch,
+                ):
+                    api(symbol, start, end, retry=retry)
+                    api(symbol, start, end, retry=True)
+                fetch.assert_called_once_with("BTC", minute, self.end)
+                saved = TradeData.objects.get(symbol=symbol)
+                self.assertTrue(saved.ok)
+                self.assertEqual(
+                    len(saved.get_data_frame(FileData.RAW)), 4 if retry else 2
+                )
+
     def test_hourly_retry_preserves_file_if_provider_history_is_unavailable(self):
         end = self.start + timedelta(hours=1)
         original = TradeData.write(

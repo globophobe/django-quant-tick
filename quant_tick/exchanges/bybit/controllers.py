@@ -25,6 +25,8 @@ def bybit_trades(
     on_data_frame: Callable,
     retry: TradeDataRetry = False,
     verbose: bool = False,
+    *,
+    staged: dict[datetime, TradeData] | None = None,
 ) -> None:
     """Validate WebSocket minutes before archives, then recover remaining minutes."""
     category = validate_bybit_trade_symbol(symbol)
@@ -36,6 +38,7 @@ def bybit_trades(
         on_data_frame,
         archive=archive,
         followup=BybitTradesWebSocket,
+        staged=staged,
         retry=retry,
         verbose=verbose,
     )

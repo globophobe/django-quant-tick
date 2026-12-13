@@ -217,6 +217,21 @@ def validation_minutes(frame: DataFrame) -> DataFrame:
     return totals
 
 
+def conflicting_tick_minutes(totals: list[DataFrame]) -> set[datetime]:
+    """Compare per-minute fill counts even when the venue omits its own count."""
+    if len(totals) < 2:
+        return set()
+    empty = pd.Series(dtype=int)
+    first = totals[0].get("ticks", empty)
+    conflicts = set()
+    for frame in totals[1:]:
+        # Merging stored and fresh trades can represent the same count as
+        # either 1 or 1.0. Compare values aligned by minute, ignoring dtype.
+        mismatch = first.ne(frame.get("ticks", empty))
+        conflicts.update(mismatch.index[mismatch])
+    return conflicts
+
+
 def aggregate_candles(
     data_frame: DataFrame,
     timestamp_from: datetime,

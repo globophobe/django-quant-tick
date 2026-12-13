@@ -1,10 +1,14 @@
 from collections.abc import Callable
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from django.db import models
 from pandas import DataFrame
 
 from quant_tick.constants import TradeDataRetry
+
+if TYPE_CHECKING:
+    from quant_tick.models.trades import TradeData
 
 
 class BaseController:
@@ -18,6 +22,8 @@ class BaseController:
         on_data_frame: Callable,
         retry: TradeDataRetry = False,
         verbose: bool = True,
+        *,
+        staged: dict[datetime, "TradeData"] | None = None,
     ) -> None:
         self.symbol = symbol
         self.timestamp_from = timestamp_from
@@ -25,6 +31,7 @@ class BaseController:
         self.on_data_frame = on_data_frame
         self.retry = retry
         self.verbose = verbose
+        self.staged = staged
 
     @property
     def log_format(self) -> str:

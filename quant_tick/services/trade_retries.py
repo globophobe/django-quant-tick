@@ -18,13 +18,11 @@ import pandas as pd
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, Frequency
 from quant_tick.lib import (
     get_current_time,
-    has_timestamps,
     has_zero_trade_candle,
     iter_missing,
     iter_window,
-    parse_datetime,
 )
-from quant_tick.lib.candles import validation_minutes
+from quant_tick.lib.candles import conflicting_tick_minutes, validation_minutes
 from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.models import Candle, TradeData
 from quant_tick.models.task_state import close_old_task_connections
@@ -66,45 +64,45 @@ def retry_windows(symbol, start, end, retry, *, get_source, assert_lease_owned):
             yield upper, end, None
         if replacement is not None:
             yield row.timestamp, upper, replacement
-            if not replacement.complete:
-                logger.warning(
-                    "Keeping %s trades at %s after an incomplete daily retry",
-                    symbol,
-                    row.timestamp,
-                )
-                replacement.pending.clear()
         end = row.timestamp
     if start < end:
         yield start, end, None
 
 
 class DailyReplacement:
-    """Keep the original day until every replacement window has arrived.
-
-    Collectors can visit quiet hours first or last. Buffer only the encoded
-    files for one day and commit as soon as coverage is complete, so archive
-    follow-up sees the new rows.
-    """
+    """Stage encoded files until the archive and any follow-up finish successfully."""
 
     def __init__(self, symbol, row, assert_lease_owned):
         self.symbol = symbol
         self.row = row
         self.assert_lease_owned = assert_lease_owned
         self.pending = {}
-        self.complete = False
 
     def stage(self, part):
-        self.pending[part.timestamp] = part
-        if sum(p.frequency for p in self.pending.values()) != Frequency.DAY:
-            return
-        start = self.row.timestamp
-        end = start + timedelta(days=1)
+        previous = self.pending.get(part.timestamp)
+        if previous is None or previous.ok is not True:
+            self.pending[part.timestamp] = part
+
+    def _covers_day(self, start, end):
         cursor = start
         for at, row in sorted(self.pending.items()):
             if at != cursor:
-                return
+                return False
             cursor += timedelta(minutes=row.frequency)
+        return cursor == end
 
+    def commit(self):
+        """Replace the original day only after a successful, contiguous collection."""
+        start = self.row.timestamp
+        end = start + timedelta(days=1)
+        if not self._covers_day(start, end):
+            logger.warning(
+                "Keeping %s trades at %s after an incomplete daily retry",
+                self.symbol,
+                start,
+            )
+            self.pending.clear()
+            return
         try:
             with _locked_original(self.symbol, self.row, end, self.assert_lease_owned):
                 Candle.invalidate_from(self.symbol, start, end)
@@ -118,21 +116,6 @@ class DailyReplacement:
                 row.discard_uploads()
             raise
         self.pending.clear()
-        self.complete = True
-
-
-def _covers_partition(symbol, start, end, candles):
-    # Native Hyperliquid candles can be sparse. The combined native and
-    # QuickNode bounds determine how far back the reference reaches.
-    lower = parse_datetime(candles.attrs.get("coverage_start", start))
-    upper = parse_datetime(candles.attrs.get("coverage_end", end))
-    if not (lower <= start and end <= upper):
-        return False
-    # Phoenix must account for quiet minutes because even a fill can have
-    # zero base and quote quantities.
-    return symbol.exchange != Exchange.PHOENIX or has_timestamps(
-        start, end, candles.index
-    )
 
 
 def _retry(symbol, row, end, get_source, assert_lease_owned):
@@ -143,7 +126,7 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
         # Summary-only history cannot establish which minutes were traded.
         return False
     candles, controller = get_source(symbol, start, end)
-    if not _covers_partition(symbol, start, end, candles):
+    if not TradeData.reference_covers(symbol, start, end, candles):
         logger.warning("Incomplete candle coverage for %s at %s", symbol, start)
         return True
     saved = {
@@ -152,13 +135,15 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
     }
     totals = [validation_minutes(frame) for frame in saved.values()]
     failed = set()
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        failed.update(conflicting_tick_minutes(totals))
     if symbol.exchange == Exchange.PHOENIX:
-        # Recheck minutes lacking both saved fills and a reported count.
-        unknown = candles.index
-        if "trades" in candles:
-            unknown = unknown[candles.trades.isna()]
-        for frame in totals:
-            failed.update(unknown.difference(frame.index))
+        # An extra zero-quantity fill is invisible even in an active minute.
+        failed.update(
+            candles.index[candles.trades.isna()]
+            if "trades" in candles
+            else candles.index
+        )
     mismatches = [
         frame
         for frame in totals
@@ -201,11 +186,12 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
         replacements.extend(patches)
 
     merged, uid = _merge(row, saved, replacements, failed)
-    if any(
-        TradeData.compare_candles(symbol, validation_minutes(frame), candles).ok
-        is not True
-        for frame in merged
-        if frame is not None
+    repaired = [validation_minutes(frame) for frame in merged if frame is not None]
+    if (
+        symbol.exchange == Exchange.HYPERLIQUID and conflicting_tick_minutes(repaired)
+    ) or any(
+        TradeData.compare_candles(symbol, frame, candles).ok is not True
+        for frame in repaired
     ):
         logger.warning(
             "Preserving %s trades at %s after an incomplete retry", symbol, start

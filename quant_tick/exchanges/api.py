@@ -192,7 +192,7 @@ def api(
         raw_trades: DataFrame | None = None,
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
-    ) -> DataFrame:
+    ) -> None:
         """Treat trades as raw only when the adapter supplies no named frames."""
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raw_trades = trades
@@ -205,9 +205,7 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
-            stage=replacement.stage
-            if replacement and not replacement.complete
-            else None,
+            stage=replacement.stage if replacement else None,
             assert_lease_owned=assert_lease_owned,
         )
 
@@ -231,7 +229,10 @@ def api(
             on_data_frame=on_data_frame,
             retry=retry,
             verbose=verbose,
+            staged=replacement.pending if replacement else None,
         )
+        if replacement is not None:
+            replacement.commit()
 
 
 def trades_api(
@@ -241,8 +242,10 @@ def trades_api(
     on_data_frame: Callable,
     retry: TradeDataRetry = False,
     verbose: bool = False,
+    *,
+    staged: dict[datetime, TradeData] | None = None,
 ) -> None:
-    """Dispatch trade fetching to the exchange-specific adapter."""
+    """Dispatch trade fetching and share uncommitted daily rows with archive adapters."""
     timestamp_range = symbol.clamp_timestamp_range(timestamp_from, timestamp_to)
     if timestamp_range is None:
         return
@@ -259,6 +262,12 @@ def trades_api(
         "retry": retry,
         "verbose": verbose,
     }
+    if staged is not None and exchange in (
+        Exchange.BINANCE,
+        Exchange.BINANCE_FUTURES,
+        *BYBIT_EXCHANGES,
+    ):
+        kwargs["staged"] = staged
     if exchange == Exchange.BINANCE:
         get_binance_symbol_type(symbol)
         binance_trades(symbol, **kwargs)

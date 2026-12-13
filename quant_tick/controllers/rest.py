@@ -290,6 +290,12 @@ class ExchangeREST(BaseController):
         for start, end in TradeDataIterator(self.symbol).iter_all(
             self.timestamp_from, self.timestamp_to, retry=self.retry
         ):
+            # During a daily retry the database still contains the original
+            # day. Treat verified archive hours as covered in the REST pass.
+            if self.staged:
+                row = self.staged.get(start)
+                if row and row.ok is True and row.frequency == Frequency.HOUR:
+                    continue
             yield start, end, self.get_candles(start, end)
 
     def main(self, *, websocket_rows=None) -> None:
@@ -700,6 +706,10 @@ class IntegerPaginationMixin:
     """Resume backward pagination from the next stored trade ID."""
 
     def get_pagination_id(self, timestamp_from: datetime) -> int | None:
+        if self.staged:
+            for at, row in sorted(self.staged.items()):
+                if at >= timestamp_from and row.ok is True and row.uid != "":
+                    return row.uid
         return TradeData.objects.get_last_uid(self.symbol, timestamp_from)
 
 

@@ -1,9 +1,11 @@
 import datetime
 import logging
+import pickle
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from itertools import groupby, pairwise
 from operator import itemgetter
+from tempfile import SpooledTemporaryFile
 
 import numpy as np
 import pandas as pd
@@ -21,6 +23,7 @@ from quant_tick.lib import (
 )
 from quant_tick.lib.download import ArchiveDownloadError
 from quant_tick.models.symbols import Symbol
+from quant_tick.models.trades import TradeData
 
 from .base import BaseController
 from .iterators import TradeDataIterator
@@ -58,6 +61,7 @@ def collect_archive_trades(
     followup: type[ExchangeREST],
     retry: TradeDataRetry = False,
     verbose: bool = False,
+    staged: dict[datetime.datetime, TradeData] | None = None,
 ) -> None:
     """Collect archives over the requested range and revisit recent gaps.
 
@@ -70,6 +74,8 @@ def collect_archive_trades(
         "retry": retry,
         "verbose": verbose,
     }
+    if staged is not None:
+        options["staged"] = staged
     recent_start = get_archive_followup_start(timestamp_from)
     recent = None
     websocket_rows = None
@@ -320,6 +326,15 @@ class ChunkedExchangeS3(ExchangeS3):
             for window_from, window_to in windows:
                 hour = get_min_time(window_from, "1h")
                 windows_by_hour.setdefault(hour, []).append((window_from, window_to))
+            self._collect_day(chunks, windows_by_hour, timestamp_from, timestamp_to)
+
+    def _collect_day(self, chunks, windows_by_hour, timestamp_from, timestamp_to):
+        # A daily replacement already buffers encoded files. For other retries
+        # defer callbacks until the last chunk and the reader's close succeed.
+        defer = self.retry and self.staged is None
+        date = timestamp_from.date()
+        with SpooledTemporaryFile(max_size=1024 * 1024) as pending:
+            count = 0
             saw_hour = False
             try:
                 candles = self.get_candles(timestamp_from, timestamp_to)
@@ -335,12 +350,14 @@ class ChunkedExchangeS3(ExchangeS3):
                         continue
                     data_frame = self.parse_dtypes_and_strip_columns(raw_data)
                     for window_from, window_to in hour_windows:
-                        self._write_archive_window(
-                            window_from,
-                            window_to,
-                            data_frame,
-                            candles,
-                        )
+                        trades = filter_by_timestamp(data_frame, window_from, window_to)
+                        if defer:
+                            pickle.dump((window_from, window_to, trades), pending)
+                            count += 1
+                        else:
+                            self._write_archive_window(
+                                window_from, window_to, trades, candles
+                            )
                     del data_frame, raw_data
             finally:
                 close = getattr(chunks, "close", None)
@@ -348,7 +365,10 @@ class ChunkedExchangeS3(ExchangeS3):
                     close()
 
             if not saw_hour:
-                continue
+                return
+            pending.seek(0)
+            for _ in range(count):
+                self._write_archive_window(*pickle.load(pending), candles)
             empty = pd.DataFrame(columns=self.columns)
             for hour_windows in windows_by_hour.values():
                 for window_from, window_to in hour_windows:
@@ -363,10 +383,9 @@ class ChunkedExchangeS3(ExchangeS3):
         self,
         timestamp_from: datetime.datetime,
         timestamp_to: datetime.datetime,
-        data_frame: DataFrame,
+        trades: DataFrame,
         candles: DataFrame,
     ) -> None:
-        trades = filter_by_timestamp(data_frame, timestamp_from, timestamp_to)
         window_candles = filter_by_timestamp(
             candles,
             timestamp_from,

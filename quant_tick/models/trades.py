@@ -28,6 +28,7 @@ from quant_tick.lib import (
 from quant_tick.lib.candles import (
     CandleValidation,
     compare_aggregated_candles,
+    conflicting_tick_minutes,
     validation_minutes,
 )
 from quant_tick.lib.trade_partition import TradePartition
@@ -354,13 +355,52 @@ class TradeData(AbstractDataStorage):
         prepared = trades.prepare(symbol, start, end)
         return prepared, cls._validate_partition(symbol, start, end, candles, prepared)
 
+    @staticmethod
+    def reference_covers(symbol, start, end, candles) -> bool:
+        """Check venue coverage independently of the trades we happened to receive."""
+        # Hyperliquid can be sparse. Use the combined native and provider bounds.
+        if candles.attrs:
+            lower = parse_datetime(candles.attrs.get("coverage_start", start))
+            upper = parse_datetime(candles.attrs.get("coverage_end", end))
+            if not (lower <= start and end <= upper):
+                return False
+        if symbol.exchange in (
+            Exchange.BINANCE,
+            Exchange.BINANCE_FUTURES,
+            Exchange.PHOENIX,
+        ):
+            return has_timestamps(start, end, candles.index)
+        return True
+
     @classmethod
     def _validate_partition(
         cls, symbol, start, end, candles, prepared: TradePartition
     ) -> bool | None:
-        aggregated = validation_minutes(prepared.validation_frame)
         reference = filter_by_timestamp(candles, start, end)
-        return cls.compare_candles(symbol, aggregated, reference).ok
+        frames = (prepared.validation_frame,)
+        if symbol.exchange == Exchange.HYPERLIQUID and symbol.trade_data_fields:
+            # Separate WebSocket payloads can agree on quantity but disagree
+            # on the number of fills. Check each file after deriving missing ones.
+            supplied = tuple(
+                frame
+                for frame in prepared.enabled_for(symbol)
+                if frame is not None and not frame.empty
+            )
+            if supplied:
+                if len(supplied) != len(symbol.trade_data_fields):
+                    return None
+                frames = supplied
+        totals = [validation_minutes(frame) for frame in frames]
+        if conflicting_tick_minutes(totals):
+            return False
+        verdicts = {
+            cls.compare_candles(symbol, frame, reference).ok for frame in totals
+        }
+        if False in verdicts:
+            return False
+        if None in verdicts or not cls.reference_covers(symbol, start, end, reference):
+            return None
+        return True
 
     @classmethod
     def _get_write_frequency(
