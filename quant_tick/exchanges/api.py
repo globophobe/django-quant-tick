@@ -14,6 +14,7 @@ from quant_tick.lib import (
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
 from quant_tick.services.exchange_candles import ExchangeCandlePlanner
+from quant_tick.services.trade_retries import retry_windows
 
 from .binance import binance_candles, binance_trades
 from .binance_futures import (
@@ -27,6 +28,7 @@ from .binance_futures.funding import (
 )
 from .bitfinex import bitfinex_candles, bitfinex_funding, bitfinex_trades
 from .bitfinex.candles import BITFINEX_TIME_FRAMES_BY_MINUTES
+from .bitfinex.controllers import BitfinexTradeWindow
 from .bitfinex.funding import BitfinexFunding
 from .bybit import bybit_candles, bybit_funding, bybit_trades
 from .bybit.candles import get_bybit_category
@@ -38,6 +40,7 @@ from .deribit import deribit_candles, deribit_funding, deribit_trades
 from .deribit.constants import (
     CANDLE_RESOLUTIONS_BY_MINUTES as DERIBIT_CANDLE_RESOLUTIONS,
 )
+from .deribit.controllers import DeribitTrades
 from .deribit.funding import DeribitFunding
 from .funding import ExchangeFunding
 from .hyperliquid import (
@@ -45,11 +48,13 @@ from .hyperliquid import (
     hyperliquid_funding,
     hyperliquid_trades,
 )
+from .hyperliquid.controllers import HyperliquidTrades
 from .hyperliquid.funding import HyperliquidFunding
 from .phoenix import phoenix_candles, phoenix_funding, phoenix_trades
 from .phoenix.constants import (
     CANDLE_RESOLUTIONS_BY_MINUTES as PHOENIX_CANDLE_RESOLUTIONS,
 )
+from .phoenix.controllers import PhoenixTrades
 from .phoenix.funding import PhoenixFunding
 
 BYBIT_EXCHANGES = {
@@ -69,6 +74,13 @@ NATIVE_CANDLE_RESOLUTIONS = {
     **{exchange: BYBIT_CANDLE_RESOLUTIONS for exchange in BYBIT_EXCHANGES},
 }
 
+# These adapters can start at an arbitrary time without an adjacent trade ID.
+TIME_BASED_TRADES = {
+    Exchange.BITFINEX: BitfinexTradeWindow,
+    Exchange.DERIBIT: DeribitTrades,
+    Exchange.HYPERLIQUID: HyperliquidTrades,
+    Exchange.PHOENIX: PhoenixTrades,
+}
 TRADE_SUPPORTED_EXCHANGES = frozenset(
     {
         Exchange.BINANCE,
@@ -145,6 +157,20 @@ def require_market_type(symbol: Symbol, expected: str) -> None:
         raise ValueError(f"{symbol.exchange} {symbol.api_symbol} requires {expected}.")
 
 
+def _retry_source(symbol, start, end):
+    """Return minute references and an optional time-bounded trade reader."""
+    adapter = TIME_BASED_TRADES.get(symbol.exchange)
+    controller = adapter(symbol, start, end, None, retry=True) if adapter else None
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        # The normal QuickNode OHLC fallback streams every fill. Use the
+        # collector's independent minute totals for gaps in native coverage.
+        native = controller.get_native_candles(start, end)
+        candles = controller.get_validation_candles(start, end, native)
+    else:
+        candles = candles_api(symbol, start, end, resolution="1m")
+    return candles, controller
+
+
 def api(
     symbol: Symbol,
     timestamp_from: datetime,
@@ -154,7 +180,7 @@ def api(
     *,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Collect trades for one symbol and pass each fetched slice to TradeData.write."""
+    """Collect trades and revalidate fully requested hours and days on retry."""
 
     def on_data_frame(
         symbol: Symbol,
@@ -181,14 +207,27 @@ def api(
             assert_lease_owned=assert_lease_owned,
         )
 
-    trades_api(
-        symbol=symbol,
-        timestamp_from=timestamp_from,
-        timestamp_to=timestamp_to,
-        on_data_frame=on_data_frame,
-        retry=retry,
-        verbose=verbose,
+    windows = (
+        retry_windows(
+            symbol,
+            timestamp_from,
+            timestamp_to,
+            retry,
+            get_source=_retry_source,
+            assert_lease_owned=assert_lease_owned,
+        )
+        if retry
+        else [(timestamp_from, timestamp_to)]
     )
+    for start, end in windows:
+        trades_api(
+            symbol=symbol,
+            timestamp_from=start,
+            timestamp_to=end,
+            on_data_frame=on_data_frame,
+            retry=retry,
+            verbose=verbose,
+        )
 
 
 def trades_api(

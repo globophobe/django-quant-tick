@@ -15,6 +15,22 @@ from quant_tick.lib import (
 from quant_tick.models import TradeData
 
 
+def source_snapshot(rows):
+    return {
+        row.pk: (
+            row.timestamp,
+            row.frequency,
+            row.uid,
+            row.raw_data.name,
+            row.aggregated_data.name,
+            row.filtered_data.name,
+            row.json_data,
+            row.ok,
+        )
+        for row in rows
+    }
+
+
 def validate_compaction_frames(partitions, field, frames):
     """Check totals for every representation and OHLC for the summary's source."""
     for row in partitions:

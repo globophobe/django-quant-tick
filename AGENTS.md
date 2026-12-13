@@ -77,10 +77,18 @@ and unverified partitions in the latest hour, then fills gaps over the wider
 lookback. Keep the two-hour compaction delay to protect this retry window.
 
 Manual historical retries are optional. **For compacted history, request the
-entire affected hour or day.** The first write can replace the whole overlapping
-partition. A narrow request or interruption can leave gaps. This is an accepted
-tradeoff. Do not expand requests to compacted boundaries or reconstruct partial
-files. Compaction does not require every source row to have `ok=True`.
+entire affected hour or day.** [Trade retries](quant_tick/services/trade_retries.py)
+check saved trades against fresh minute candles first. A match updates only
+`ok`. Bitfinex, Deribit, Hyperliquid and Phoenix can recover mismatched minutes
+and replace the complete partition atomically after validation. Hyperliquid
+prefers retained WebSocket minutes and uses QuickNode for remaining gaps when
+configured. Other venues and unsupported storage layouts use the usual
+collector when a download is needed.
+
+Keep partial requests within the caller's bounds. A narrow write or an
+interrupted full refetch can still leave gaps because writes replace entire
+overlapping partitions. Compaction does not require every source row to have
+`ok=True`.
 
 Use the trade collector or writer for repairs. Direct edits to files or database
 rows bypass invalidation and require an explicit candle retry.

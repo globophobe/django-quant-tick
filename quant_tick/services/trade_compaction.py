@@ -13,25 +13,12 @@ from quant_tick.constants import FileData, Frequency
 from quant_tick.lib import aggregate_candle, is_decimal_close, merge_cache
 from quant_tick.models import Symbol, TradeData
 from quant_tick.models.task_state import close_old_task_connections
-from quant_tick.services.trade_coverage import validate_compaction_frames
+from quant_tick.services.trade_coverage import (
+    source_snapshot,
+    validate_compaction_frames,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _source_snapshot(rows):
-    return {
-        row.pk: (
-            row.timestamp,
-            row.frequency,
-            row.uid,
-            row.raw_data.name,
-            row.aggregated_data.name,
-            row.filtered_data.name,
-            row.json_data,
-            row.ok,
-        )
-        for row in rows
-    }
 
 
 class TradeCompactor:
@@ -45,7 +32,7 @@ class TradeCompactor:
     ):
         self.symbol = symbol
         self.partitions = list(trade_data)
-        self.snapshot = _source_snapshot(self.partitions)
+        self.snapshot = source_snapshot(self.partitions)
         self.assert_lease_owned = assert_lease_owned
 
     def run(self, start: datetime, end: datetime) -> None:
@@ -204,7 +191,7 @@ class TradeCompactor:
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
             )
-            if _source_snapshot(locked) != self.snapshot:
+            if source_snapshot(locked) != self.snapshot:
                 raise RuntimeError("TradeData changed during compaction.")
             if self.assert_lease_owned is not None:
                 self.assert_lease_owned()

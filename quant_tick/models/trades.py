@@ -17,7 +17,6 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange, FileData, Frequency
 from quant_tick.lib import (
     aggregate_candle,
-    aggregate_candles,
     filter_by_timestamp,
     get_existing,
     get_min_time,
@@ -25,7 +24,11 @@ from quant_tick.lib import (
     iter_window,
     parse_datetime,
 )
-from quant_tick.lib.candles import CandleValidation, compare_aggregated_candles
+from quant_tick.lib.candles import (
+    CandleValidation,
+    compare_aggregated_candles,
+    validation_minutes,
+)
 from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.testing import is_test
 
@@ -294,7 +297,7 @@ class TradeData(AbstractDataStorage):
             else [(start, end)]
         )
         return [
-            cls._write_partition(
+            cls.write_partition(
                 symbol,
                 lower,
                 upper,
@@ -346,8 +349,7 @@ class TradeData(AbstractDataStorage):
     def _validate_partition(
         cls, symbol, start, end, candles, prepared: TradePartition
     ) -> bool | None:
-        frame = prepared.validation_frame
-        aggregated = aggregate_candles(frame, start, end) if len(frame) else DataFrame()
+        aggregated = validation_minutes(prepared.validation_frame)
         reference = filter_by_timestamp(candles, start, end)
         return cls.compare_candles(symbol, aggregated, reference).ok
 
@@ -378,7 +380,7 @@ class TradeData(AbstractDataStorage):
         return Frequency.MINUTE
 
     @classmethod
-    def _write_partition(
+    def write_partition(
         cls,
         symbol: Symbol,
         timestamp_from: datetime.datetime,
@@ -388,9 +390,29 @@ class TradeData(AbstractDataStorage):
         trades: TradePartition,
         *,
         assert_lease_owned: Callable[[], None] | None = None,
+        source_uid: str | None = None,
+        compacted: bool = False,
     ) -> "TradeData":
+        """Replace one complete partition, including dependent candle invalidation.
+
+        A repair supplies the first source ID separately because stored Parquet
+        has no UID column. Retain the compactor's extra summary fields when used.
+        """
         prepared = trades.prepare(symbol, timestamp_from, timestamp_to)
-        obj = cls(symbol=symbol, timestamp=timestamp_from, frequency=frequency)
+        obj = cls(
+            symbol=symbol,
+            timestamp=timestamp_from,
+            frequency=frequency,
+            uid=prepared.uid if source_uid is None else source_uid,
+        )
+        frame = prepared.validation_frame
+        if len(frame):
+            exponent = 1 if compacted else None
+            obj.json_data = {
+                "candle": aggregate_candle(
+                    frame, min_volume_exponent=exponent, min_notional_exponent=exponent
+                )
+            }
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
                 # Evaluate adaptive warmups before replacing the original history.
@@ -430,9 +452,6 @@ class TradeData(AbstractDataStorage):
         self.raw_data = prepare_file(enabled.raw)
         self.aggregated_data = prepare_file(enabled.aggregated)
         self.filtered_data = prepare_file(enabled.filtered)
-        self.uid = prepared.uid
-        frame = prepared.validation_frame
-        self.json_data = {"candle": aggregate_candle(frame)} if len(frame) else None
         self.ok = self._validate_partition(
             self.symbol, self.timestamp, timestamp_to, candles, prepared
         )

@@ -190,6 +190,33 @@ def _infer_resolution_minutes(index: pd.DatetimeIndex) -> int | None:
     return int(positive.min().total_seconds() // 60)
 
 
+def validation_minutes(frame: DataFrame) -> DataFrame:
+    """Sum validation quantities and counts without scanning a day for each minute."""
+    if frame.empty:
+        return DataFrame()
+    minutes = frame.timestamp.dt.floor("min")
+    groups = frame.groupby(minutes)
+    if has_column_group(frame, _TOTAL_FIELDS):
+        return (
+            groups[["totalVolume", "totalNotional", "totalTicks"]]
+            .sum()
+            .rename(
+                columns={
+                    "totalVolume": "volume",
+                    "totalNotional": "notional",
+                    "totalTicks": "ticks",
+                }
+            )
+        )
+    totals = groups[["volume", "notional"]].sum()
+    totals["ticks"] = (
+        frame.ticks.fillna(1).groupby(minutes).sum()
+        if "ticks" in frame
+        else groups.size()
+    )
+    return totals
+
+
 def aggregate_candles(
     data_frame: DataFrame,
     timestamp_from: datetime,
@@ -278,6 +305,16 @@ def _aggregate_ohlc(df: DataFrame) -> dict:
     }
 
 
+_TOTAL_FIELDS = (
+    "totalBuyVolume",
+    "totalVolume",
+    "totalBuyNotional",
+    "totalNotional",
+    "totalBuyTicks",
+    "totalTicks",
+)
+
+
 def _aggregate_totals(
     df: DataFrame,
     min_volume_exponent: int | None = None,
@@ -285,19 +322,7 @@ def _aggregate_totals(
 ) -> dict:
     """Use all six totals together so filtered trades still count toward the candle."""
     data = {}
-    has_totals = has_column_group(
-        df,
-        (
-            "totalBuyVolume",
-            "totalVolume",
-            "totalBuyNotional",
-            "totalNotional",
-            "totalBuyTicks",
-            "totalTicks",
-        ),
-    )
-
-    if has_totals:
+    if has_column_group(df, _TOTAL_FIELDS):
         data["volume"] = df.totalVolume.sum()
         data["buyVolume"] = df.totalBuyVolume.sum()
         data["notional"] = df.totalNotional.sum()

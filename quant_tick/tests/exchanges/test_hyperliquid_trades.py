@@ -327,6 +327,87 @@ class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(stored.ok)
         self.assertEqual(stored.uid, "native-0")
 
+    def test_hourly_retry_uses_validation_totals_and_only_fetches_missing_fills(self):
+        end = self.start + timedelta(hours=1)
+        TradeData.write(
+            self.symbol,
+            self.start,
+            end,
+            self.candles,
+            raw_trades=self.get_raw(
+                self.start, price=Decimal(100), notional=Decimal(1)
+            ),
+        )
+        self.websocket_minute(1)
+        missing = self.start + timedelta(minutes=2)
+        with (
+            patch(
+                "quant_tick.exchanges.api.candles_api",
+                side_effect=AssertionError("full OHLC download"),
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.controllers.native_hyperliquid_candles",
+                return_value=self.candles.iloc[:2],
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.candles.history_start",
+                return_value=pd.Timestamp(self.start),
+            ),
+            patch(
+                "quant_tick.exchanges.hyperliquid.controllers.validation_candles",
+                return_value=self.candles.iloc[2:],
+            ) as totals,
+            patch(
+                "quant_tick.exchanges.quicknode.trades.iter_trades",
+                return_value=[self.vendor_minute(2)],
+            ) as fetch,
+        ):
+            api(self.symbol, self.start, end, retry=True)
+            totals.assert_called_once_with("BTC", missing, end)
+            fetch.assert_called_once_with("BTC", missing, self.end)
+            saved = TradeData.objects.get(symbol=self.symbol)
+            self.assertTrue(saved.ok)
+            self.assertEqual(saved.frequency, 60)
+            for field in FileData:
+                self.assertEqual(len(saved.get_data_frame(field)), 3)
+            TradeData.objects.filter(pk=saved.pk).update(ok=False)
+            api(self.symbol, self.start, end, retry=True)
+            self.assertEqual(totals.call_count, 2)
+            fetch.assert_called_once()
+            saved.refresh_from_db()
+            self.assertTrue(saved.ok)
+
+    def test_hourly_retry_preserves_file_if_provider_history_is_unavailable(self):
+        end = self.start + timedelta(hours=1)
+        original = TradeData.write(
+            self.symbol,
+            self.start,
+            end,
+            self.candles,
+            raw_trades=self.get_raw(
+                self.start, price=Decimal(100), notional=Decimal(1)
+            ),
+        )[0]
+        self.websocket_minute(1)
+        with (
+            patch.dict(os.environ, {"QUICKNODE_API_KEY": ""}),
+            patch(
+                "quant_tick.exchanges.api.candles_api",
+                side_effect=AssertionError("full OHLC download"),
+            ),
+            patch("quant_tick.exchanges.quicknode.trades.iter_trades") as fetch,
+        ):
+            api(self.symbol, self.start, end, retry=True)
+            original.refresh_from_db()
+            self.assertFalse(original.ok)
+            self.websocket_minute(2)
+            api(self.symbol, self.start, end, retry=True)
+            fetch.assert_not_called()
+        saved = TradeData.objects.get(symbol=self.symbol)
+        self.assertTrue(saved.ok)
+        self.assertEqual(saved.frequency, 60)
+        self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 3)
+
     def test_native_minute_between_gaps_is_not_replaced_by_vendor(self):
         self.websocket_minute(1)
         with patch(

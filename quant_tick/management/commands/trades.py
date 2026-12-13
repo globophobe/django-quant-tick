@@ -7,8 +7,9 @@ from quant_tick.management.base import BaseTradeDataWithRetryCommand
 
 class Command(BaseTradeDataWithRetryCommand):
     help = (
-        "Fill gaps in stored trades. When retrying compacted history, request "
-        "the full hour or day. A partial write can replace the whole partition."
+        "Fill gaps in stored trades. Request the full hour or day to revalidate "
+        "stored trades against fresh minute candles before retrying downloads. "
+        "A partial write can replace the whole partition."
     )
     retry_help = "Also retry partitions that failed validation (ok=False)."
 

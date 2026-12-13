@@ -604,6 +604,11 @@ class ExchangeREST(BaseController):
     ) -> DataFrame:
         return TradePaginator(self).fetch(timestamp_from, timestamp_to)
 
+    def retry_partitions(self, start, end, candles) -> list[TradePartition] | None:
+        """Prepare a failed range without writing. None means history is unavailable."""
+        raw = self.fetch_rest_data_frame(start, end)
+        return [TradePartition(raw=raw).prepare(self.symbol, start, end)]
+
     def get_oldest_timestamp(self, trades: list[dict]) -> datetime | None:
         if trades:
             return trades[-1]["timestamp"]
