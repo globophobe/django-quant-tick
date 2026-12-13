@@ -671,7 +671,18 @@ class IntegerPaginationMixin:
 
 
 class SequentialIntegerMixin(IntegerPaginationMixin):
-    """REST APIs with sequential integer IDs."""
+    """Walk backwards through forward pages of sequential trade IDs."""
+
+    first_trade_id: int
+    trade_page_size: int
+
+    def get_pagination_id(self, timestamp_to: datetime) -> int | None:
+        next_id = super().get_pagination_id(timestamp_to)
+        if next_id is None:
+            return None
+        # Inclusive fromId reads forward. Starting at next_id can return a
+        # short final page containing only trades after the requested window.
+        return max(self.first_trade_id, int(next_id) - self.trade_page_size)
 
     def assert_data_frame(
         self,

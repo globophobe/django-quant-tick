@@ -8,14 +8,19 @@ from quant_tick.controllers import SequentialIntegerMixin
 from quant_tick.lib import set_type_decimal
 
 from .candles import binance_candles
-from .constants import S3_URL
+from .constants import S3_URL, TRADE_MAX_RESULTS
 from .trades import get_binance_trades_timestamp, get_trades
 
 
 class BinanceMixin(SequentialIntegerMixin):
     """Binance mixin."""
 
-    def iter_api(self, timestamp_from: datetime.datetime, pagination_id: str) -> tuple:
+    first_trade_id = 1
+    trade_page_size = TRADE_MAX_RESULTS
+
+    def iter_api(
+        self, timestamp_from: datetime.datetime, pagination_id: int | None
+    ) -> tuple:
         return get_trades(
             self.symbol.api_symbol,
             timestamp_from,
