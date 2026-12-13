@@ -25,29 +25,6 @@ A database, preferably PostgreSQL, is required. Data is saved to the database af
 
 Candles are aggregated at 1 minute intervals, and validated with the exchange's historical candle API.
 
-Collection and candle generation are best effort. Failed or unavailable trade
-validation remains recorded for diagnostics and later retries; it does not block
-candle generation or rebuilding from the available trades. Later trade corrections
-rebuild those candles again. Failed trade writes roll back their cache invalidation; explicit candle retries
-prepare their replacement before deleting saved output.
-
-Trade inserts and replacements directly discard affected candle output and cached
-progress in the same database transaction. The preceding usable checkpoint remains;
-the next command or callback resumes normal generation from there using stored
-trades. If the first checkpoint is affected, an empty initial checkpoint preserves
-the series start. There is no persistent rebuild request or separate repair mode.
-
-Recent automatic trade retries keep their existing one-hour fetch window. Historical
-commands use their requested dates; invalidation adds no historical venue requests.
-Adaptive candles retain their configured moving-average lookback. Yearly
-`cache_reset` starts a fresh running candle on January 1 without rebuilding the
-previous year. Adaptive thresholds can still use preceding-year summaries within
-that existing lookback.
-
-Use the trade collector for repairs. Editing stored files or database rows directly
-requires an explicit candle retry. User-configured symbol and candle settings stay
-fixed after creation in the supported workflow.
-
 [Notes](https://github.com/globophobe/django-quant-tick/blob/main/NOTES.md).
 
 Supported exchanges
@@ -67,13 +44,8 @@ Supported exchanges
 
 ✅ Phoenix perpetuals REST API, and optional QuickNode history
 
-QuickNode supplies historical trades and perpetual statistics for Hyperliquid,
-and portfolio reconstruction for Phoenix.
-
 Installation
 ------------
-
-Requires Python 3.12 or later.
 
 For convenience, `django-quant-tick` can be installed from PyPI:
 
