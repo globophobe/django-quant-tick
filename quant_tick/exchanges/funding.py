@@ -21,7 +21,7 @@ def funding_integer(value: object, *, field: str = "Funding timestamp") -> int:
 
 
 def funding_page_times(
-    page: list[dict], field: str, start_ms: int, end_ms: int
+    page: list, field: str | int, start_ms: int, end_ms: int
 ) -> list[int]:
     """Validate inclusive page bounds before normalization can hide stale rates."""
     times = [funding_integer(row[field]) for row in page]

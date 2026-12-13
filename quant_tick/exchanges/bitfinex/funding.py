@@ -4,7 +4,11 @@ from decimal import Decimal, InvalidOperation
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import (
+    ExchangeFunding,
+    funding_integer,
+    funding_page_times,
+)
 
 from .api import format_bitfinex_api_timestamp, get_bitfinex_api_response
 from .constants import API_URL, FUNDING_MAX_RESULTS
@@ -63,63 +67,53 @@ def get_bitfinex_funding_rows(
     timestamp_from: datetime,
     timestamp_to: datetime,
 ) -> list[list]:
-    from_ts = pd.to_datetime(timestamp_from, utc=True)
-    fetch_from = (from_ts - FUNDING_LOOKBACK).to_pydatetime()
-    cursor = pd.to_datetime(timestamp_to, utc=True).to_pydatetime()
+    # Bitfinex selects by minute open but stamps each status near the minute end.
+    # Request whole minutes so the returned timestamps stay inside the page.
+    start = pd.to_datetime(timestamp_from, utc=True).floor("min") - FUNDING_LOOKBACK
+    end = pd.to_datetime(timestamp_to, utc=True).ceil("min")
+    start_ms = format_bitfinex_api_timestamp(start)
+    cursor = format_bitfinex_api_timestamp(end) - 1
     rows = []
-    while cursor > fetch_from:
+    while cursor >= start_ms:
         url = (
             f"{API_URL}/status/deriv/{str(api_symbol).strip()}/hist"
-            f"?limit={FUNDING_MAX_RESULTS}"
-            "&sort=-1"
-            f"&start={format_bitfinex_api_timestamp(fetch_from)}"
-            f"&end={format_bitfinex_api_timestamp(cursor)}"
+            f"?limit={FUNDING_MAX_RESULTS}&sort=-1&start={start_ms}&end={cursor}"
         )
         data = get_bitfinex_funding_response(url)
+        if not isinstance(data, list) or any(
+            not isinstance(row, list) or len(row) <= CURRENT_FUNDING for row in data
+        ):
+            raise ValueError("Invalid Bitfinex funding status page")
         if not data:
             break
+        times = funding_page_times(data, STATUS_MTS, start_ms, cursor)
         rows.extend(data)
-        timestamps = pd.to_datetime(
-            [int(get_status_value(item, STATUS_MTS)) for item in data],
-            unit="ms",
-            utc=True,
-        )
-        oldest = timestamps.min()
-        if oldest <= pd.Timestamp(fetch_from):
-            break
-        next_cursor = (oldest - pd.Timedelta("1ms")).to_pydatetime()
-        if next_cursor >= cursor:
-            break
-        cursor = next_cursor
         if len(data) < FUNDING_MAX_RESULTS:
             break
+        oldest = min(times)
+        cursor = oldest - oldest % 60_000 - 1
     return rows
 
 
 def get_bitfinex_event_rows(rows: list[list]) -> list[dict]:
     event_rows = []
     for row in rows:
-        status_ms = get_status_value(row, STATUS_MTS)
-        event_ms = get_status_value(row, NEXT_FUNDING_EVT_MTS)
-        next_funding_accrued = parse_optional_decimal(
-            get_status_value(row, NEXT_FUNDING_ACCRUED)
-        )
-        current_funding = parse_optional_decimal(
-            get_status_value(row, CURRENT_FUNDING)
-        )
-        if status_ms is None or event_ms is None or current_funding is None:
-            continue
-        status_timestamp = pd.to_datetime(int(status_ms), unit="ms", utc=True)
-        event_timestamp = pd.to_datetime(int(event_ms), unit="ms", utc=True)
-        if status_timestamp >= event_timestamp:
-            continue
+        status_ms = funding_integer(row[STATUS_MTS])
+        event_ms = funding_integer(row[NEXT_FUNDING_EVT_MTS])
+        current_funding = parse_optional_decimal(row[CURRENT_FUNDING])
+        if current_funding is None or not current_funding.is_finite():
+            raise ValueError("Invalid Bitfinex funding rate")
+        if status_ms >= event_ms:
+            raise ValueError("Bitfinex next funding event must follow its status")
         event_rows.append(
             {
-                "timestamp": event_timestamp,
+                "timestamp": pd.to_datetime(event_ms, unit="ms", utc=True),
                 "funding_rate": current_funding,
-                "status_timestamp": status_timestamp,
-                "next_funding_accrued": next_funding_accrued,
-                "next_funding_step": get_status_value(row, NEXT_FUNDING_STEP),
+                "status_timestamp": pd.to_datetime(status_ms, unit="ms", utc=True),
+                "next_funding_accrued": parse_optional_decimal(
+                    row[NEXT_FUNDING_ACCRUED]
+                ),
+                "next_funding_step": row[NEXT_FUNDING_STEP],
                 "current_funding": current_funding,
                 "mark_price": parse_optional_decimal(get_status_value(row, MARK_PRICE)),
                 "open_interest": parse_optional_decimal(

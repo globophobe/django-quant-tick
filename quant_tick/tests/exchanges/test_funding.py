@@ -26,6 +26,25 @@ from quant_tick.models import FundingData
 from ..base import BaseSymbolTest
 
 
+def bitfinex_status(
+    status_timestamp,
+    event_timestamp,
+    accrued=None,
+    current_funding="0.00001",
+):
+    row = [None] * 23
+    row[0] = int(status_timestamp.timestamp() * 1000)
+    row[7] = int(event_timestamp.timestamp() * 1000)
+    row[8] = accrued
+    row[9] = 9234
+    row[11] = current_funding
+    row[14] = "79846.619"
+    row[17] = "8687.0615269"
+    row[21] = "-0.0005"
+    row[22] = "0.0025"
+    return row
+
+
 class FundingAdapterTest(SimpleTestCase):
     def test_binance_funding_interval_uses_adjusted_symbol_metadata(self):
         with patch(
@@ -113,37 +132,19 @@ class FundingAdapterTest(SimpleTestCase):
         timestamp_from = datetime(2026, 5, 5, tzinfo=UTC)
         timestamp_to = datetime(2026, 5, 5, 8, tzinfo=UTC)
 
-        def status_row(
-            status_timestamp,
-            event_timestamp,
-            accrued,
-            current_funding="0.00001",
-        ):
-            row = [None] * 23
-            row[0] = int(status_timestamp.timestamp() * 1000)
-            row[7] = int(event_timestamp.timestamp() * 1000)
-            row[8] = accrued
-            row[9] = 9234
-            row[11] = current_funding
-            row[14] = "79846.619"
-            row[17] = "8687.0615269"
-            row[21] = "-0.0005"
-            row[22] = "0.0025"
-            return row
-
         data = [
-            status_row(
+            bitfinex_status(
                 timestamp_from + timedelta(minutes=1),
                 timestamp_to,
                 "0.000001",
                 current_funding="0",
             ),
-            status_row(
+            bitfinex_status(
                 timestamp_from - timedelta(seconds=2),
                 timestamp_from,
                 "0.00044342",
             ),
-            status_row(
+            bitfinex_status(
                 timestamp_from - timedelta(minutes=2),
                 timestamp_from,
                 "0.00044063",
@@ -378,6 +379,56 @@ class FundingFetchTest(BaseSymbolTest, TestCase):
                 timestamp_to,
             ),
         )
+
+    def test_bitfinex_retry_rejects_bad_status_pages_before_replacing_rates(self):
+        symbol = self.get_symbol(
+            exchange=Exchange.BITFINEX,
+            api_symbol="tBTCF0:USTF0",
+            symbol_type=SymbolType.PERPETUAL,
+        )
+        start = datetime(2026, 5, 5, 8, tzinfo=UTC)
+        end = start + timedelta(hours=1)
+        self.write_existing_rows(symbol, start)
+        saved = FundingData.objects.get(symbol=symbol)
+        before = start - timedelta(seconds=2)
+        later = bitfinex_status(
+            start + timedelta(seconds=57), start + timedelta(hours=8)
+        )
+        missing_event = bitfinex_status(before, start)
+        missing_event[7] = None
+        with (
+            patch("quant_tick.exchanges.bitfinex.funding.FUNDING_MAX_RESULTS", 1),
+            patch(
+                "quant_tick.exchanges.bitfinex.funding.get_bitfinex_funding_response"
+            ) as fetch,
+        ):
+            for page in (
+                {},
+                [missing_event[:1]],
+                [missing_event],
+                [bitfinex_status(before, before)],
+                [bitfinex_status(start - timedelta(days=1), start)],
+                [later],
+                [bitfinex_status(before, start, current_funding="bad")],
+                [bitfinex_status(before, start, current_funding="NaN")],
+            ):
+                with self.subTest(page=page):
+                    fetch.side_effect = [[later], page, []]
+                    with self.assertRaises((TypeError, ValueError)):
+                        funding(symbol, start, end, retry=True)
+                    self.assertEqual(FundingData.objects.get(symbol=symbol), saved)
+
+            fetch.reset_mock()
+            valid = bitfinex_status(before, start, current_funding=0)
+            fetch.side_effect = [[later], [valid], []]
+            funding(symbol, start, end, retry=True)
+
+        self.assertEqual(FundingData.objects.get(symbol=symbol).funding_rate, 0)
+        for request, boundary in zip(
+            fetch.call_args_list[:2], (end, start), strict=True
+        ):
+            last_ms = int(boundary.timestamp() * 1000) - 1
+            self.assertIn(f"&end={last_ms}", request.args[0])
 
     def test_retry_refetches_requested_window(self):
         symbol = self.get_binance_futures_symbol()
