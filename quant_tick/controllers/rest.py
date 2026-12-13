@@ -67,6 +67,7 @@ def iter_api(
     """
     results = []
     last_data = []
+    seen_cursors = set()
     stop_iteration = False
     while not stop_iteration:
         start = time.time()
@@ -81,15 +82,19 @@ def iter_api(
             pagination_id = get_api_pagination_id(
                 timestamp, last_data=last_data, data=data
             )
-            # Some venues repeat the boundary trade across pages.
-            last_data = data
-            results += data
             is_terminal = (
                 is_terminal_page(data)
                 if is_terminal_page is not None
                 else len(data) < max_results
             )
             is_last_iteration = pagination_id is None or is_terminal
+            # Inclusive pages can share a trade, but must lead to a new cursor.
+            if not is_last_iteration:
+                if pagination_id in seen_cursors:
+                    raise ValueError("REST pagination cursor did not advance")
+                seen_cursors.add(pagination_id)
+            last_data = data
+            results.extend(data)
             is_within_partition = timestamp_from and timestamp > timestamp_from
             if is_last_iteration or not is_within_partition:
                 stop_iteration = True

@@ -6,9 +6,10 @@ from unittest.mock import Mock, patch
 import httpx2
 import pandas as pd
 import time_machine
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
-from quant_tick.constants import RETRY_INDETERMINATE, SymbolType
+from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
+from quant_tick.exchanges.api import api
 from quant_tick.exchanges.binance.api import get_binance_api_response
 from quant_tick.exchanges.binance_futures.controllers import (
     BinanceFuturesTradesREST,
@@ -21,6 +22,30 @@ from quant_tick.exchanges.binance_futures.trades import (
     get_binance_futures_trades,
 )
 from quant_tick.lib import volume_filter_with_time_window
+from quant_tick.models import TradeData
+
+from ..base import BaseWriteTradeDataTest
+
+TRADE_URL = "https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000"
+
+
+def trade_page(first_id, timestamp):
+    return httpx2.Response(
+        200,
+        request=httpx2.Request("GET", TRADE_URL),
+        json=[
+            {
+                "a": first_id + index,
+                "p": "100",
+                "q": "1",
+                "f": first_id + index,
+                "l": first_id + index,
+                "T": int(timestamp.timestamp() * 1000) + index,
+                "m": False,
+            }
+            for index in range(1000)
+        ],
+    )
 
 
 class BinanceFuturesTradesTest(SimpleTestCase):
@@ -43,7 +68,7 @@ class BinanceFuturesTradesTest(SimpleTestCase):
 
         self.assertEqual(
             mocked.call_args.args[0],
-            "https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000",
+            TRADE_URL,
         )
         self.assertEqual(mocked.call_args.kwargs["pagination_id"], 123)
         self.assertEqual(
@@ -70,42 +95,22 @@ class BinanceFuturesTradesTest(SimpleTestCase):
             (start + timedelta(hours=hour), start + timedelta(hours=hour + 1))
             for hour in (3, 1, 0)
         ]
-        url = "https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000"
-
-        def page(first_id, timestamp):
-            return httpx2.Response(
-                200,
-                request=httpx2.Request("GET", url),
-                json=[
-                    {
-                        "a": first_id + index,
-                        "p": "100",
-                        "q": "1",
-                        "f": first_id + index,
-                        "l": first_id + index,
-                        "T": int(timestamp.timestamp() * 1000) + index,
-                        "m": False,
-                    }
-                    for index in range(1000)
-                ],
-            )
-
         for retry in (False, True, RETRY_INDETERMINATE):
             for partial in (False, True):
                 with self.subTest(retry=retry, partial=partial):
                     # Read past the first window's inclusive start before saving it.
                     responses = [
-                        page(3000, windows[0][0]),
-                        page(2000, windows[0][0] - timedelta(seconds=1)),
+                        trade_page(3000, windows[0][0]),
+                        trade_page(2000, windows[0][0] - timedelta(seconds=1)),
                     ]
                     if partial:
                         responses.append(
-                            page(1000, windows[1][0] + timedelta(minutes=30))
+                            trade_page(1000, windows[1][0] + timedelta(minutes=30))
                         )
                     responses.append(
                         httpx2.Response(
                             400,
-                            request=httpx2.Request("GET", url),
+                            request=httpx2.Request("GET", TRADE_URL),
                             json={
                                 "code": -4166,
                                 "msg": "Search window is restricted to recent 2 days only.",
@@ -447,3 +452,39 @@ class BinanceFuturesTradesTest(SimpleTestCase):
                     candles,
                     aggregated_trades=data_frame,
                 )
+
+
+class BinanceFuturesRetryTest(BaseWriteTradeDataTest, TestCase):
+    @time_machine.travel(datetime(2026, 7, 28, 12, 2, tzinfo=UTC), tick=False)
+    def test_repeated_full_page_preserves_stored_trades(self):
+        start = datetime(2026, 7, 28, 12, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = self.get_symbol(
+            exchange=Exchange.BINANCE_FUTURES,
+            api_symbol="BTCUSDT",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=False,
+            save_aggregated=True,
+        )
+        latest = trade_page(1000, start + timedelta(seconds=1))
+        with (
+            patch.object(
+                BinanceFuturesTradesS3, "get_data_frame_chunks", return_value=None
+            ),
+            patch.object(
+                BinanceFuturesTradesREST, "get_candles", return_value=pd.DataFrame()
+            ),
+            patch("quant_tick.controllers.rest.time.sleep"),
+            patch("quant_tick.exchanges.binance.api.httpx2.get") as fetch,
+        ):
+            fetch.side_effect = [latest, trade_page(0, start)]
+            api(symbol, start, end)
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertIsNone(saved.ok)
+
+            fetch.side_effect = [latest, latest]
+            with self.assertRaisesRegex(ValueError, "cursor did not advance"):
+                api(symbol, start, end, retry=RETRY_INDETERMINATE)
+
+        saved.refresh_from_db()
+        self.assertEqual(len(saved.get_data_frame(FileData.AGGREGATED)), 2000)

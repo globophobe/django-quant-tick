@@ -59,9 +59,13 @@ class CoinbaseTradesTest(SimpleTestCase):
             self.assertEqual(newer.uid.tolist(), ["2", "3", "4"])
             self.assertEqual(older.uid.tolist(), ["1"])
 
-            fetch.side_effect = [first, first]
-            with self.assertRaisesRegex(ValueError, "cursor did not advance"):
-                controller.fetch_rest_data_frame(boundary, boundary + minute)
+            for start in (boundary, boundary - minute):
+                fetch.side_effect = [first, first]
+                with (
+                    self.subTest(start=start),
+                    self.assertRaisesRegex(ValueError, "cursor did not advance"),
+                ):
+                    controller.fetch_rest_data_frame(start, boundary + minute)
 
     def test_sequence_gap_reports_sentry_error(self):
         ts_from = datetime(2026, 4, 29, tzinfo=UTC)
