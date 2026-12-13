@@ -32,6 +32,26 @@ from ..base import BaseSymbolTest
 
 
 class BinanceTradesTest(SimpleTestCase):
+    def test_spot_archive_timestamp_already_contains_all_microseconds(self):
+        controller = BinanceTradesS3.__new__(BinanceTradesS3)
+        for value in ("1767571215446860", "1767571215446"):
+            with self.subTest(value=value):
+                frame = pd.DataFrame(
+                    [
+                        {
+                            "id": "280921108",
+                            "time": value,
+                            "qty": "1",
+                            "isBuyerMaker": False,
+                            "price": "100",
+                        }
+                    ]
+                )
+                exact = controller.get_archive_timestamp_nanoseconds(frame).iloc[0]
+                parsed = controller.parse_dtypes_and_strip_columns(frame).iloc[0]
+                self.assertEqual(parsed.timestamp.value, exact)
+                self.assertEqual(parsed.nanoseconds, 0)
+
     def test_get_trades_uses_spot_raw_trade_api(self):
         with patch(
             "quant_tick.exchanges.binance.trades.iter_api",

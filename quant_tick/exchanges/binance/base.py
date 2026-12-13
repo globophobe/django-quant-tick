@@ -141,8 +141,6 @@ class BinanceS3Mixin(BinanceMixin):
         unit = self.get_archive_timestamp_unit(times)
         df["timestamp"] = pd.to_datetime(times, unit=unit, utc=True)
         df["nanoseconds"] = 0
-        if unit == "us":
-            df["nanoseconds"] = (times % 1000) * 1000
         df = df.rename(columns={"id": "uid", "qty": "notional"})
         df["volume"] = df["price"] * df["notional"]
         df["tickRule"] = 1

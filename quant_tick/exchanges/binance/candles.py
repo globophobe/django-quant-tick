@@ -12,6 +12,7 @@ from quant_tick.lib import (
     get_interval_inclusive_end,
     parse_datetime,
     parse_fixed_resolution_minutes,
+    parse_trade_count,
 )
 
 from .api import format_binance_api_timestamp, get_binance_api_response
@@ -146,18 +147,22 @@ def fetch_binance_format_candles(
         pagination_id=format_binance_api_timestamp(ts_to),
         log_format=log_format,
     )
-    candles = [
-        {
-            "timestamp": get_binance_candle_timestamp(result),
+    candles = []
+    for result in results:
+        timestamp = get_binance_candle_timestamp(result)
+        if timestamp < timestamp_from:
+            continue
+        candle = {
+            "timestamp": timestamp,
             "open": Decimal(str(result[1])),
             "high": Decimal(str(result[2])),
             "low": Decimal(str(result[3])),
             "close": Decimal(str(result[4])),
             "notional": Decimal(str(result[5])),
         }
-        for result in results
-        if get_binance_candle_timestamp(result) >= timestamp_from
-    ]
+        if symbol_type == SymbolType.PERPETUAL and len(result) > 8:
+            candle["trades"] = parse_trade_count(result[8], venue="Binance Futures")
+        candles.append(candle)
     if any(candle["timestamp"] > ts_to for candle in candles):
         raise ValueError("Binance candle response exceeds its requested window")
     venue = (

@@ -562,9 +562,11 @@ class ExchangeREST(BaseController):
         )
         self._on_trade_frames(timestamp_from, timestamp_to, candles, frames.combine())
 
+    def _rest_partition(self, start, end) -> TradePartition:
+        return TradePartition(raw=self.fetch_rest_data_frame(start, end))
+
     def _fetch_rest_frames(self, start, end) -> TradePartition:
-        raw = self.fetch_rest_data_frame(start, end)
-        prepared = TradePartition(raw=raw).prepare(self.symbol, start, end)
+        prepared = self._rest_partition(start, end).prepare(self.symbol, start, end)
         return prepared.enabled_for(self.symbol)
 
     def get_invalid_websocket_ranges(
@@ -633,8 +635,7 @@ class ExchangeREST(BaseController):
 
     def retry_partitions(self, start, end, candles) -> list[TradePartition] | None:
         """Prepare a failed range without writing. None means history is unavailable."""
-        raw = self.fetch_rest_data_frame(start, end)
-        return [TradePartition(raw=raw).prepare(self.symbol, start, end)]
+        return [self._rest_partition(start, end).prepare(self.symbol, start, end)]
 
     def get_oldest_timestamp(self, trades: list[dict]) -> datetime | None:
         if trades:

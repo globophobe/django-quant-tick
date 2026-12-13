@@ -9,6 +9,7 @@ from quant_tick.controllers import ChunkedExchangeS3, ExchangeREST
 from quant_tick.controllers.s3 import collect_archive_trades
 from quant_tick.exchanges.binance.api import BinanceTradeHistoryExhausted
 from quant_tick.lib import zip_chunk_downloader
+from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.models import Symbol
 
 from .base import BinanceFuturesMixin, BinanceFuturesS3Mixin
@@ -65,6 +66,11 @@ class BinanceFuturesTradesREST(BinanceFuturesMixin, ExchangeREST):
     The venue response, not a fixed age cutoff, ends collection. An unfinished
     partition is never persisted as empty or complete, including during retries.
     """
+
+    def _rest_partition(self, start, end) -> TradePartition:
+        # Spliced windows are prepared before the final callback. A second
+        # aggregation here would count aggregate rows instead of fills.
+        return TradePartition(aggregated=self.fetch_rest_data_frame(start, end))
 
     def main(self, *, websocket_rows=None) -> None:
         try:

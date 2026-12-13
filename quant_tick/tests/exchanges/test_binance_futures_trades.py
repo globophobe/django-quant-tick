@@ -11,6 +11,7 @@ from django.test import SimpleTestCase, TestCase
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
 from quant_tick.exchanges.binance.api import get_binance_api_response
+from quant_tick.exchanges.binance.candles import fetch_binance_format_candles
 from quant_tick.exchanges.binance_futures.controllers import (
     BinanceFuturesTradesREST,
     BinanceFuturesTradesS3,
@@ -22,7 +23,7 @@ from quant_tick.exchanges.binance_futures.trades import (
     get_binance_futures_trades,
 )
 from quant_tick.lib import volume_filter_with_time_window
-from quant_tick.models import TradeData
+from quant_tick.models import TradeData, WebSocketData
 
 from ..base import BaseWriteTradeDataTest
 
@@ -455,6 +456,101 @@ class BinanceFuturesTradesTest(SimpleTestCase):
 
 
 class BinanceFuturesRetryTest(BaseWriteTradeDataTest, TestCase):
+    @time_machine.travel(datetime(2026, 7, 28, 12, 3, tzinfo=UTC), tick=False)
+    def test_late_websocket_minute_preserves_rest_aggregate_counts(self):
+        start = datetime(2026, 7, 28, 12, tzinfo=UTC)
+        middle = start + timedelta(minutes=1)
+        end = middle + timedelta(minutes=1)
+        rows = [
+            {
+                "a": uid,
+                "p": "100",
+                "q": "1",
+                "m": False,
+                "f": first,
+                "l": last,
+                "T": int(at.timestamp() * 1000),
+            }
+            for uid, at, first, last in (
+                (102, middle, 219, 222),
+                (101, start, 200, 218),
+            )
+        ]
+        klines = [
+            [row["T"], "100", "100", "100", "100", "1", row["T"] + 59999, "100", count]
+            for row, count in zip(rows, (4, 19), strict=True)
+        ]
+        candles = fetch_binance_format_candles(
+            "BTCUSDT",
+            start,
+            end,
+            interval="1m",
+            symbol_type=SymbolType.PERPETUAL,
+            get_response=lambda *args, **kwargs: klines,
+        )
+        self.assertEqual(candles.trades.tolist(), [19, 4])
+        for mixed in (False, True):
+            symbol = self.get_symbol(
+                exchange=Exchange.BINANCE_FUTURES,
+                api_symbol="BTCUSDT",
+                symbol_type=SymbolType.PERPETUAL,
+                save_raw=False,
+                save_aggregated=True,
+                significant_trade_filter=1000,
+            )
+
+            def download(date, mixed=mixed, symbol=symbol):
+                if mixed:
+                    WebSocketData.objects.create(
+                        exchange=symbol.exchange,
+                        api_symbol=symbol.api_symbol,
+                        timestamp=middle,
+                        significant_trade_filter=1000,
+                        aggregated_trades=[
+                            {
+                                "uid": "102",
+                                "timestamp": middle.isoformat(),
+                                "nanoseconds": 0,
+                                "price": "100",
+                                "volume": "100",
+                                "notional": "1",
+                                "ticks": 4,
+                                "tickRule": 1,
+                            }
+                        ],
+                    )
+
+            with (
+                self.subTest(mixed=mixed),
+                patch.object(
+                    BinanceFuturesTradesS3,
+                    "get_data_frame_chunks",
+                    side_effect=download,
+                ),
+                patch.object(
+                    BinanceFuturesTradesREST, "get_candles", return_value=candles
+                ),
+                patch.object(
+                    BinanceFuturesTradesREST,
+                    "iter_api",
+                    return_value=(rows[-1:] if mixed else rows, True, None),
+                ),
+            ):
+                api(symbol, start, end)
+                saved = list(TradeData.objects.filter(symbol=symbol))
+                self.assertEqual([row.ok for row in saved], [True, True])
+                self.assertEqual(
+                    [row.json_data["candle"]["ticks"] for row in saved], [19, 4]
+                )
+                for field, column in (
+                    (FileData.AGGREGATED, "ticks"),
+                    (FileData.FILTERED, "totalTicks"),
+                ):
+                    self.assertEqual(
+                        [row.get_data_frame(field)[column].sum() for row in saved],
+                        [19, 4],
+                    )
+
     @time_machine.travel(datetime(2026, 7, 28, 12, 2, tzinfo=UTC), tick=False)
     def test_repeated_full_page_preserves_stored_trades(self):
         start = datetime(2026, 7, 28, 12, tzinfo=UTC)
