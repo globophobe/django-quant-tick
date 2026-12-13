@@ -80,7 +80,8 @@ class DailyReplacement:
 
     def stage(self, part):
         previous = self.pending.get(part.timestamp)
-        if previous is None or previous.ok is not True:
+        # Only a verified follow-up can displace an archive candidate.
+        if previous is None or (previous.ok is not True and part.ok is True):
             self.pending[part.timestamp] = part
 
     def _covers_day(self, start, end):
@@ -139,11 +140,7 @@ def _retry(symbol, row, end, get_source, assert_lease_owned):
         failed.update(conflicting_tick_minutes(totals))
     if symbol.exchange == Exchange.PHOENIX:
         # An extra zero-quantity fill is invisible even in an active minute.
-        failed.update(
-            candles.index[candles.trades.isna()]
-            if "trades" in candles
-            else candles.index
-        )
+        failed.update(TradeData.minutes_without_trade_count(candles))
     mismatches = [
         frame
         for frame in totals

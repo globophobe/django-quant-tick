@@ -353,7 +353,8 @@ class TradeData(AbstractDataStorage):
         trades.require_frames()
         cls._get_write_frequency(start, end)
         prepared = trades.prepare(symbol, start, end)
-        return prepared, cls._validate_partition(symbol, start, end, candles, prepared)
+        totals = cls._validation_totals(symbol, prepared)
+        return prepared, cls._validate_minutes(symbol, start, end, candles, totals)
 
     @staticmethod
     def reference_covers(symbol, start, end, candles) -> bool:
@@ -367,16 +368,17 @@ class TradeData(AbstractDataStorage):
         if symbol.exchange in (
             Exchange.BINANCE,
             Exchange.BINANCE_FUTURES,
+            Exchange.BYBIT,
+            Exchange.BYBIT_LINEAR,
+            Exchange.BYBIT_INVERSE,
+            Exchange.DERIBIT,
             Exchange.PHOENIX,
         ):
             return has_timestamps(start, end, candles.index)
         return True
 
-    @classmethod
-    def _validate_partition(
-        cls, symbol, start, end, candles, prepared: TradePartition
-    ) -> bool | None:
-        reference = filter_by_timestamp(candles, start, end)
+    @staticmethod
+    def _validation_totals(symbol, prepared: TradePartition) -> list[DataFrame]:
         frames = (prepared.validation_frame,)
         if symbol.exchange == Exchange.HYPERLIQUID and symbol.trade_data_fields:
             # Separate WebSocket payloads can agree on quantity but disagree
@@ -388,9 +390,15 @@ class TradeData(AbstractDataStorage):
             )
             if supplied:
                 if len(supplied) != len(symbol.trade_data_fields):
-                    return None
+                    return []
                 frames = supplied
-        totals = [validation_minutes(frame) for frame in frames]
+        return [validation_minutes(frame) for frame in frames]
+
+    @classmethod
+    def _validate_minutes(cls, symbol, start, end, candles, totals) -> bool | None:
+        if not totals:
+            return None
+        reference = filter_by_timestamp(candles, start, end)
         if conflicting_tick_minutes(totals):
             return False
         verdicts = {
@@ -400,7 +408,30 @@ class TradeData(AbstractDataStorage):
             return False
         if None in verdicts or not cls.reference_covers(symbol, start, end, reference):
             return None
+        if symbol.exchange == Exchange.PHOENIX:
+            # A quiet minute needs a reported zero. A freshly fetched fill
+            # can itself establish activity even if its quantities are zero.
+            unknown = cls.minutes_without_trade_count(reference)
+            if len(unknown.difference(totals[0].index)):
+                return None
         return True
+
+    @staticmethod
+    def minutes_without_trade_count(candles):
+        """Return candle timestamps for which the venue supplied no fill count."""
+        if "trades" not in candles:
+            return candles.index
+        return candles.index[candles.trades.isna()]
+
+    def revalidate_staged(self, candles: DataFrame) -> bool:
+        """Recheck an unsaved archive window before downloading any REST trades."""
+        end = self.timestamp + datetime.timedelta(minutes=self.frequency)
+        verdict = self._validate_minutes(
+            self.symbol, self.timestamp, end, candles, self._staged_totals
+        )
+        if verdict is not None:
+            self.ok = verdict
+        return self.ok is True
 
     @classmethod
     def _get_write_frequency(
@@ -439,13 +470,17 @@ class TradeData(AbstractDataStorage):
     def _can_store_empty(cls, symbol, start, end, frequency, candles):
         existing = cls.objects.overlapping(
             symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
-        ).exclude(
-            json_data__isnull=True,
-            raw_data="",
-            aggregated_data="",
-            filtered_data="",
-            uid="",
         )
+        # Phoenix may report zero-quantity fills. Preserve an existing failed
+        # empty minute until an explicit zero count resolves it.
+        if symbol.exchange != Exchange.PHOENIX:
+            existing = existing.exclude(
+                json_data__isnull=True,
+                raw_data="",
+                aggregated_data="",
+                filtered_data="",
+                uid="",
+            )
         widest = existing.aggregate(widest=models.Max("frequency"))["widest"]
         if widest is None:
             return True
@@ -492,7 +527,9 @@ class TradeData(AbstractDataStorage):
                 symbol, timestamp_from, timestamp_to, candles
             ):
                 return None
-            obj._prepare_trade_data(timestamp_to, candles, prepared)
+            totals = obj._prepare_trade_data(timestamp_to, candles, prepared)
+            if obj.ok is not True:
+                obj._staged_totals = totals
             stage(obj)
             return None
         try:
@@ -542,7 +579,7 @@ class TradeData(AbstractDataStorage):
         timestamp_to: datetime.datetime,
         candles: DataFrame,
         prepared: TradePartition,
-    ) -> None:
+    ) -> list[DataFrame]:
         def prepare_file(frame):
             if frame is None or not len(frame):
                 return None
@@ -552,9 +589,11 @@ class TradeData(AbstractDataStorage):
         self.raw_data = prepare_file(enabled.raw)
         self.aggregated_data = prepare_file(enabled.aggregated)
         self.filtered_data = prepare_file(enabled.filtered)
-        self.ok = self._validate_partition(
-            self.symbol, self.timestamp, timestamp_to, candles, prepared
+        totals = self._validation_totals(self.symbol, prepared)
+        self.ok = self._validate_minutes(
+            self.symbol, self.timestamp, timestamp_to, candles, totals
         )
+        return totals
 
     @staticmethod
     def compare_candles(

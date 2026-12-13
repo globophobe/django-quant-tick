@@ -505,6 +505,119 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
                     self.assertEqual(recheck.call_count, 2)
                     archive.assert_called_once()
 
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_rest_rechecks_staged_archive_hours_before_replacing_fills(self):
+        minutes = list(range(0, 24 * 60, 60))
+        full = self.reference(*minutes, 1380, span=DAY).drop(columns="trades")
+        partial = full.drop(START + 1381 * MINUTE)
+        self.candles.return_value = full
+        last = START + 23 * HOUR
+        for archived, returned, expected, ok in (
+            (2, 1, 2, True),  # the new reference confirms both archived fills
+            (1, 2, 2, True),  # only REST has both fills
+            (3, 1, 3, False),  # neither source matches the reference
+        ):
+            with self.subTest(archived=archived, returned=returned):
+                symbol = self.get_symbol(exchange=Exchange.BINANCE)
+                self.store(self.trades(*minutes), DAY, candles=full, symbol=symbol)
+                archive = [
+                    self._binance_row(min(i, 23), i + 1) for i in range(23 + archived)
+                ]
+                page = [
+                    self._binance_row(23, 24 + i, archive=False)
+                    for i in reversed(range(returned))
+                ]
+                with (
+                    patch.object(BinanceTradesS3, "get_candles", return_value=partial),
+                    patch.object(
+                        BinanceTradesS3,
+                        "get_data_frame_chunks",
+                        return_value=[pd.DataFrame(archive)],
+                    ),
+                    patch.object(
+                        BinanceTradesREST, "get_candles", return_value=full.loc[last:]
+                    ) as candles,
+                    patch.object(
+                        BinanceTradesREST, "iter_api", return_value=(page, True, None)
+                    ) as trades,
+                ):
+                    api(symbol, START, START + DAY, retry=True)
+                candles.assert_called_once_with(last, START + DAY)
+                saved = list(TradeData.objects.filter(symbol=symbol))
+                self.assertEqual(len(saved), 24)
+                self.assertEqual(
+                    sum(r.json_data["candle"]["ticks"] for r in saved), 23 + expected
+                )
+                self.assertEqual(len(saved[-1].get_data_frame(FileData.RAW)), expected)
+                self.assertIs(saved[-1].ok, ok)
+                self.assertEqual(trades.call_count, int(archived != 2))
+
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_hourly_archive_uses_complete_reference_before_rest_followup(self):
+        symbol = self.get_symbol(exchange=Exchange.BINANCE)
+        full = self.reference(0, 0).drop(columns="trades")
+        self.candles.return_value = full
+        self.store(self.trades(0), candles=full, symbol=symbol)
+        archive = pd.DataFrame([self._binance_row(0, i) for i in (1, 2)])
+        with (
+            patch.object(
+                BinanceTradesS3, "get_candles", return_value=full.drop(START + MINUTE)
+            ),
+            patch.object(
+                BinanceTradesS3, "get_data_frame_chunks", return_value=[archive]
+            ),
+            patch.object(
+                BinanceTradesREST, "get_candles", return_value=full
+            ) as candles,
+            patch.object(
+                BinanceTradesREST,
+                "iter_api",
+                return_value=([self._binance_row(0, 1, archive=False)], True, None),
+            ) as trades,
+        ):
+            api(symbol, START, START + HOUR, retry=RETRY_INDETERMINATE)
+        saved = TradeData.objects.get(symbol=symbol)
+        self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 2)
+        self.assertTrue(saved.ok)
+        candles.assert_called_once_with(START, START + HOUR)
+        trades.assert_not_called()
+
+    def test_bybit_and_deribit_need_complete_minute_coverage(self):
+        full = self.reference(0, 15).drop(columns="trades")
+        full["volume"] = full.notional * Decimal(100)
+        partial = full.drop(START + 15 * MINUTE)
+        for exchange in (
+            Exchange.BYBIT,
+            Exchange.BYBIT_LINEAR,
+            Exchange.BYBIT_INVERSE,
+            Exchange.DERIBIT,
+        ):
+            with self.subTest(exchange=exchange):
+                symbol = self.get_symbol(
+                    exchange=exchange,
+                    symbol_type=SymbolType.SPOT
+                    if exchange == Exchange.BYBIT
+                    else SymbolType.PERPETUAL,
+                )
+                original = self.store(self.trades(0), candles=full, symbol=symbol)
+                self.assertIs(original.ok, False)
+                self.candles.return_value = partial
+                with patch("quant_tick.exchanges.api.trades_api") as collect:
+                    api(symbol, START, START + HOUR, retry=True)
+                    original.refresh_from_db()
+                    self.assertIs(original.ok, False)
+                    saved = self.store(self.trades(0), candles=partial, symbol=symbol)
+                    self.assertIsNone(saved.ok)
+                    api(symbol, START, START + HOUR, retry=RETRY_INDETERMINATE)
+                    saved.refresh_from_db()
+                    self.assertIsNone(saved.ok)
+                    self.candles.return_value = full.copy()
+                    self.candles.return_value.loc[START + 15 * MINUTE] = Decimal(0)
+                    api(symbol, START, START + HOUR, retry=RETRY_INDETERMINATE)
+                    saved.refresh_from_db()
+                    self.assertTrue(saved.ok)
+                    collect.assert_not_called()
+
     def test_initial_binance_write_requires_complete_reference_minutes(self):
         partial = self.reference(0).drop(START + 15 * MINUTE)
         for exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):

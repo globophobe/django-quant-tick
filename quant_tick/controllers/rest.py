@@ -290,13 +290,16 @@ class ExchangeREST(BaseController):
         for start, end in TradeDataIterator(self.symbol).iter_all(
             self.timestamp_from, self.timestamp_to, retry=self.retry
         ):
-            # During a daily retry the database still contains the original
-            # day. Treat verified archive hours as covered in the REST pass.
-            if self.staged:
-                row = self.staged.get(start)
-                if row and row.ok is True and row.frequency == Frequency.HOUR:
-                    continue
-            yield start, end, self.get_candles(start, end)
+            # The archive's candles can be incomplete even when its fills
+            # are correct. Try the fresh reference before requesting trades.
+            row = self.staged.get(start) if self.staged else None
+            if row is not None and end - start != timedelta(minutes=row.frequency):
+                row = None
+            if row is not None and row.ok is True:
+                continue
+            candles = self.get_candles(start, end)
+            if row is None or not row.revalidate_staged(candles):
+                yield start, end, candles
 
     def main(self, *, websocket_rows=None) -> None:
         """Collect newest first. Only ordinary backfills probe for older history."""

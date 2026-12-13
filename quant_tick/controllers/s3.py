@@ -57,7 +57,7 @@ def collect_archive_trades(
     timestamp_to: datetime.datetime,
     on_data_frame: Callable,
     *,
-    archive: type["ExchangeS3"],
+    archive: type["ChunkedExchangeS3"],
     followup: type[ExchangeREST],
     retry: TradeDataRetry = False,
     verbose: bool = False,
@@ -66,7 +66,8 @@ def collect_archive_trades(
     """Collect archives over the requested range and revisit recent gaps.
 
     Unless retry is True, save verified WebSocket minutes before downloading
-    archives so later passes can skip those minutes.
+    archives so later passes can skip those minutes. On retries, check for
+    missing reference candles before writing standalone archive windows.
     """
     options = {
         "timestamp_to": timestamp_to,
@@ -86,7 +87,10 @@ def collect_archive_trades(
             websocket_rows = recent.get_websocket_rows(recent_start, timestamp_to)
             recent.collect_websocket(websocket_rows=websocket_rows)
 
-    archive(symbol, timestamp_from=timestamp_from, **options).main()
+    history = archive(symbol, timestamp_from=timestamp_from, **options)
+    if retry and staged is None:
+        history.reference_reader = recent
+    history.main()
     if recent is not None:
         recent.main(websocket_rows=websocket_rows)
 
@@ -243,6 +247,7 @@ class ChunkedExchangeS3(ExchangeS3):
 
     archive_chunksize = 200_000
     allow_descending_archive = False
+    reference_reader: ExchangeREST | None = None
 
     def get_data_frame_chunks(
         self,
@@ -391,6 +396,21 @@ class ChunkedExchangeS3(ExchangeS3):
             timestamp_from,
             timestamp_to,
         )
+        # Standalone hours are written before the REST pass. Resolve a gap
+        # in the daily reference while the archive trades are still available.
+        reader = self.reference_reader
+        if (
+            reader is not None
+            and timestamp_from >= reader.timestamp_from
+            and not TradeData.reference_covers(
+                self.symbol, timestamp_from, timestamp_to, window_candles
+            )
+        ):
+            fresh = reader.get_candles(timestamp_from, timestamp_to)
+            if TradeData.reference_covers(
+                self.symbol, timestamp_from, timestamp_to, fresh
+            ):
+                window_candles = fresh
         self.on_data_frame(
             self.symbol,
             timestamp_from,
