@@ -131,6 +131,17 @@ class ExchangeS3(BaseController):
             date = timestamp_from.date()
             data_frame = self._load_archive(date, self.get_data_frame)
             if data_frame is not None:
+                if data_frame.empty:
+                    continue
+                times = pd.to_datetime(data_frame.timestamp, utc=True)
+                if (
+                    times.isna().any()
+                    or times.min().date() != date
+                    or times.max().date() != date
+                ):
+                    raise ValueError(
+                        f"Daily archive contains trades outside UTC date {date}"
+                    )
                 is_full_day = (
                     timestamp_from.time() == datetime.time.min
                     and timestamp_to == timestamp_from + pd.Timedelta("1d")
@@ -295,11 +306,10 @@ class ChunkedExchangeS3(ExchangeS3):
             self.timestamp_to,
             retry=self.retry,
         ):
-            chunks = self._load_archive(
-                timestamp_from.date(), self.get_data_frame_chunks
-            )
+            date = timestamp_from.date()
+            chunks = self._load_archive(date, self.get_data_frame_chunks)
             if chunks is None:
-                if self._should_stop_after_missing_archive(timestamp_from.date()):
+                if self._should_stop_after_missing_archive(date):
                     break
                 continue
             windows = sorted(
@@ -310,9 +320,15 @@ class ChunkedExchangeS3(ExchangeS3):
             for window_from, window_to in windows:
                 hour = get_min_time(window_from, "1h")
                 windows_by_hour.setdefault(hour, []).append((window_from, window_to))
+            saw_hour = False
             try:
                 candles = self.get_candles(timestamp_from, timestamp_to)
                 for hour, raw_data in self.iter_archive_hours(chunks):
+                    if hour.date() != date:
+                        raise ValueError(
+                            f"Daily archive contains trades outside UTC date {date}"
+                        )
+                    saw_hour = True
                     hour_windows = windows_by_hour.pop(hour, ())
                     if not hour_windows:
                         del raw_data
@@ -331,6 +347,8 @@ class ChunkedExchangeS3(ExchangeS3):
                 if close is not None:
                     close()
 
+            if not saw_hour:
+                continue
             empty = pd.DataFrame(columns=self.columns)
             for hour_windows in windows_by_hour.values():
                 for window_from, window_to in hour_windows:

@@ -21,6 +21,7 @@ from quant_tick.lib import (
     get_existing,
     get_min_time,
     has_timestamps,
+    has_zero_trade_candle,
     iter_window,
     parse_datetime,
 )
@@ -272,6 +273,7 @@ class TradeData(AbstractDataStorage):
         raw_trades: DataFrame | None = None,
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
+        protect_empty: bool = False,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
         """Replace trade coverage and invalidate dependent candles per partition.
@@ -284,7 +286,8 @@ class TradeData(AbstractDataStorage):
         survive a later failure.
 
         A write removes whole overlapping partitions. When retrying compacted
-        history, request the entire affected hour or day.
+        history, request the entire affected hour or day. Collectors set
+        protect_empty to skip empty replacements without evidence of inactivity.
         """
         trades = TradePartition(raw_trades, aggregated_trades, filtered_trades)
         trades.require_frames()
@@ -296,18 +299,21 @@ class TradeData(AbstractDataStorage):
             if frequency == Frequency.MINUTE
             else [(start, end)]
         )
-        return [
-            cls.write_partition(
+        written = []
+        for lower, upper in windows:
+            row = cls.write_partition(
                 symbol,
                 lower,
                 upper,
                 frequency,
                 candles,
                 trades,
+                protect_empty=protect_empty,
                 assert_lease_owned=assert_lease_owned,
             )
-            for lower, upper in windows
-        ]
+            if row is not None:
+                written.append(row)
+        return written
 
     @classmethod
     def validate(
@@ -380,6 +386,29 @@ class TradeData(AbstractDataStorage):
         return Frequency.MINUTE
 
     @classmethod
+    def _can_store_empty(cls, symbol, start, end, frequency, candles):
+        existing = cls.objects.overlapping(
+            symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
+        ).exclude(
+            json_data__isnull=True,
+            raw_data="",
+            aggregated_data="",
+            filtered_data="",
+            uid="",
+        )
+        widest = existing.aggregate(widest=models.Max("frequency"))["widest"]
+        if widest is None:
+            return True
+        return (
+            widest <= frequency
+            and has_zero_trade_candle(symbol.exchange, candles, start, end)
+            and (
+                symbol.exchange == Exchange.BITFINEX
+                or has_timestamps(start, end, candles.index)
+            )
+        )
+
+    @classmethod
     def write_partition(
         cls,
         symbol: Symbol,
@@ -392,7 +421,8 @@ class TradeData(AbstractDataStorage):
         assert_lease_owned: Callable[[], None] | None = None,
         source_uid: str | None = None,
         compacted: bool = False,
-    ) -> "TradeData":
+        protect_empty: bool = False,
+    ) -> "TradeData | None":
         """Replace one complete partition, including dependent candle invalidation.
 
         A repair supplies the first source ID separately because stored Parquet
@@ -415,6 +445,19 @@ class TradeData(AbstractDataStorage):
             }
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
+                if (
+                    protect_empty
+                    and frame.empty
+                    and not cls._can_store_empty(
+                        symbol, timestamp_from, timestamp_to, frequency, candles
+                    )
+                ):
+                    logger.warning(
+                        "Keeping saved trades after empty fetch for %s at %s",
+                        symbol,
+                        timestamp_from,
+                    )
+                    return None
                 # Evaluate adaptive warmups before replacing the original history.
                 apps.get_model("quant_tick", "Candle").invalidate_from(
                     symbol, timestamp_from, timestamp_to

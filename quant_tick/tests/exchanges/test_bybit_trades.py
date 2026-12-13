@@ -153,8 +153,8 @@ class BybitTradesTest(SimpleTestCase):
         with patch(
             "quant_tick.controllers.rest.TradeData.objects.overlapping"
         ) as overlapping:
-            overlapping.return_value.filter.return_value.values.return_value = []
-            overlapping.return_value.exists.return_value = False
+            overlapping.return_value.exclude.return_value.values.return_value = []
+            overlapping.return_value.values_list.return_value = []
             controller.main()
 
         on_data_frame.assert_called_once_with(
@@ -200,8 +200,8 @@ class BybitTradesTest(SimpleTestCase):
         with patch(
             "quant_tick.controllers.rest.TradeData.objects.overlapping"
         ) as overlapping:
-            overlapping.return_value.filter.return_value.values.return_value = []
-            overlapping.return_value.exists.return_value = False
+            overlapping.return_value.exclude.return_value.values.return_value = []
+            overlapping.return_value.values_list.return_value = []
             controller.main()
 
         self.assertEqual(
@@ -241,7 +241,7 @@ class BybitTradesTest(SimpleTestCase):
         with patch(
             "quant_tick.controllers.rest.TradeData.objects.overlapping"
         ) as overlapping:
-            overlapping.return_value.filter.return_value.values.return_value = [
+            overlapping.return_value.exclude.return_value.values.return_value = [
                 {
                     "timestamp": timestamp_from.replace(hour=0),
                     "frequency": Frequency.DAY,

@@ -204,6 +204,7 @@ def api(
             raw_trades=raw_trades,
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
+            protect_empty=True,
             assert_lease_owned=assert_lease_owned,
         )
 

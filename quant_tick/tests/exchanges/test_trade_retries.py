@@ -4,14 +4,23 @@ from unittest.mock import call, patch
 
 import httpx2
 import pandas as pd
+import time_machine
 from django.test import TestCase
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
+from quant_tick.exchanges.binance.controllers import BinanceTradesS3
+from quant_tick.exchanges.bitfinex.controllers import BitfinexTrades
+from quant_tick.exchanges.bybit.controllers import (
+    BybitSpotTradesS3,
+    BybitTradesWebSocket,
+)
+from quant_tick.exchanges.coinbase.controllers import CoinbaseTrades
 from quant_tick.exchanges.deribit.controllers import DeribitTrades
+from quant_tick.exchanges.hyperliquid.controllers import HyperliquidTradesWebSocket
 from quant_tick.exchanges.phoenix.controllers import PhoenixTrades
 from quant_tick.lib import aggregate_candle
-from quant_tick.models import CandleData, TimeBasedCandle, TradeData
+from quant_tick.models import CandleData, TimeBasedCandle, TradeData, WebSocketData
 from quant_tick.storage import convert_trade_data
 
 from ..base import BaseWriteTradeDataTest
@@ -71,6 +80,164 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             self.reference(span=span) if candles is None else candles,
             raw_trades=frame,
         )[0]
+
+    def test_malformed_trade_responses_never_replace_saved_history(self):
+        for exchange, controller, payload in (
+            (Exchange.COINBASE, CoinbaseTrades, {}),
+            (Exchange.BITFINEX, BitfinexTrades, {}),
+            (Exchange.DERIBIT, DeribitTrades, {"result": {}}),
+            (Exchange.DERIBIT, DeribitTrades, {"result": {"trades": []}}),
+            (
+                Exchange.DERIBIT,
+                DeribitTrades,
+                {"result": {"trades": {}, "has_more": False}},
+            ),
+            (
+                Exchange.DERIBIT,
+                DeribitTrades,
+                {"result": {"trades": [], "has_more": 0}},
+            ),
+        ):
+            with self.subTest(exchange=exchange, payload=payload):
+                symbol = self.get_symbol(exchange=exchange)
+                symbol.date_from = START.date()
+                original = self.store(self.trades(0), MINUTE, symbol=symbol)
+                response = httpx2.Response(
+                    200,
+                    json=payload,
+                    request=httpx2.Request("GET", "https://example.test/trades"),
+                )
+                with (
+                    patch.object(
+                        controller,
+                        "get_candles",
+                        return_value=self.reference(0, 0, span=MINUTE),
+                    ),
+                    patch("httpx2.get", return_value=response),
+                    self.assertRaisesRegex(TypeError, "page"),
+                ):
+                    api(symbol, START, START + MINUTE, retry=True)
+                self.assertEqual(TradeData.objects.get(symbol=symbol), original)
+
+    def test_empty_rest_retry_needs_evidence_of_a_quiet_minute(self):
+        symbol = self.get_symbol()
+        original = self.store(self.trades(0), MINUTE, symbol=symbol)
+        response = httpx2.Response(
+            200, json=[], request=httpx2.Request("GET", "https://example.test/trades")
+        )
+        with (
+            patch.object(CoinbaseTrades, "get_candles") as candles,
+            patch("httpx2.get", return_value=response),
+        ):
+            for reference in (self.reference(0, 0, span=MINUTE), pd.DataFrame()):
+                candles.return_value = reference
+                api(symbol, START, START + MINUTE, retry=True)
+                self.assertEqual(TradeData.objects.get(symbol=symbol), original)
+            candles.return_value = self.reference(span=MINUTE)
+            api(symbol, START, START + MINUTE, retry=True)
+        saved = TradeData.objects.get(symbol=symbol)
+        self.assertTrue(saved.ok)
+        self.assertFalse(saved.raw_data)
+
+    def test_daily_archives_must_cover_the_requested_date_before_replacing_history(
+        self,
+    ):
+        for exchange, controller in (
+            (Exchange.BINANCE, BinanceTradesS3),
+            (Exchange.BYBIT, BybitSpotTradesS3),
+        ):
+            symbol = self.get_symbol(exchange=exchange)
+            original = self.store(self.trades(0), symbol=symbol)
+            self.candles.return_value = self.reference(0, 0)
+            with (
+                patch.object(
+                    controller, "get_candles", return_value=self.candles.return_value
+                ),
+                patch.object(controller, "get_data_frame_chunks") as download,
+            ):
+                for offset in (DAY, HOUR, None):
+                    with self.subTest(exchange=exchange, offset=offset):
+                        at = START + (offset or HOUR)
+                        row = (
+                            {
+                                "id": 42,
+                                "time": at.value // 1000,
+                                "qty": "1.0",
+                                "isBuyerMaker": False,
+                                "price": "321.1",
+                            }
+                            if exchange == Exchange.BINANCE
+                            else {
+                                "id": "42",
+                                "timestamp": str(at.value // 1_000_000),
+                                "price": "321.1",
+                                "volume": "1.0",
+                                "side": "buy",
+                            }
+                        )
+                        download.return_value = iter(
+                            [pd.DataFrame([row])] if offset else []
+                        )
+                        if offset == DAY:
+                            with self.assertRaisesRegex(ValueError, "archive"):
+                                api(symbol, START, START + HOUR, retry=True)
+                        else:
+                            api(symbol, START, START + HOUR, retry=True)
+                        self.assertEqual(TradeData.objects.get(symbol=symbol), original)
+
+    @time_machine.travel(START + 12 * MINUTE, tick=False)
+    def test_ordinary_websocket_collection_keeps_saved_minutes(self):
+        for exchange, controller in (
+            (Exchange.HYPERLIQUID, HyperliquidTradesWebSocket),
+            (Exchange.BYBIT, BybitTradesWebSocket),
+        ):
+            for verdict in (False, None):
+                with self.subTest(exchange=exchange, verdict=verdict):
+                    symbol = self.get_symbol(
+                        exchange=exchange, api_symbol=f"BTC{verdict}"
+                    )
+                    original = self.store(
+                        self.trades(0, 0, 0),
+                        MINUTE,
+                        candles=pd.DataFrame()
+                        if verdict is None
+                        else self.reference(0, span=MINUTE),
+                        symbol=symbol,
+                    )
+                    self.assertIs(original.ok, verdict)
+                    WebSocketData.objects.create(
+                        exchange=exchange,
+                        api_symbol=symbol.api_symbol,
+                        timestamp=START,
+                        raw_trades=[
+                            {
+                                "uid": "1",
+                                "timestamp": START.isoformat(),
+                                "nanoseconds": 0,
+                                "price": "100",
+                                "volume": "100",
+                                "notional": "1",
+                                "tickRule": 1,
+                            }
+                        ],
+                    )
+                    with (
+                        patch.object(
+                            controller,
+                            "get_candles",
+                            return_value=self.reference(0, span=MINUTE),
+                        ) as fetch,
+                        patch.object(
+                            BybitSpotTradesS3,
+                            "get_data_frame_chunks",
+                            return_value=None,
+                        ),
+                    ):
+                        api(symbol, START, START + MINUTE)
+                    fetch.assert_not_called()
+                    saved = TradeData.objects.get(symbol=symbol)
+                    self.assertEqual(saved, original)
+                    self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 3)
 
     def test_corrected_reference_only_changes_verdict(self):
         original = self.store(self.trades(0, 5, 59))

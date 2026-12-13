@@ -74,7 +74,9 @@ def iter_api(
         data = get_api_response(
             url, timestamp_from=timestamp_from, pagination_id=pagination_id
         )
-        if not len(data):
+        if not isinstance(data, list):
+            raise TypeError("REST page must be a list")
+        if not data:
             is_last_iteration = stop_iteration = True
         else:
             last_trade = data[-1]
@@ -338,12 +340,14 @@ class ExchangeREST(BaseController):
         return True
 
     def get_websocket_rows(self, timestamp_from, timestamp_to):
-        validated = TradeData.objects.overlapping(
+        covered = TradeData.objects.overlapping(
             self.symbol,
             OuterRef("timestamp"),
             OuterRef("timestamp") + timedelta(minutes=1),
             (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-        ).filter(ok=True)
+        )
+        if self.retry:
+            covered = covered.filter(ok=True)
         fields = ["timestamp"]
         if self.symbol.save_raw:
             fields.append("raw_trades")
@@ -356,7 +360,7 @@ class ExchangeREST(BaseController):
             for row in (
                 WebSocketData.objects.for_symbol(self.symbol)
                 .filter(timestamp__gte=timestamp_from, timestamp__lt=timestamp_to)
-                .filter(~Exists(validated))
+                .filter(~Exists(covered))
                 .only(*fields)
             )
         }
@@ -365,6 +369,9 @@ class ExchangeREST(BaseController):
         """Save native minutes; archive prepasses require successful validation."""
         if self.retry is True:
             return
+        # An archive follow-up may still have a snapshot of a minute that was
+        # missing at collection start. Only verified data may improve that write.
+        captured = set(websocket_rows or ()) if not validated_only else set()
         if websocket_rows is None:
             websocket_rows = self.get_websocket_rows(
                 self.timestamp_from, self.timestamp_to
@@ -381,7 +388,11 @@ class ExchangeREST(BaseController):
             timestamp_from,
             timestamp_to,
             (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-        ).filter(Q(ok=True) | Q(frequency__in=(Frequency.HOUR, Frequency.DAY)))
+        )
+        reopen = Q(frequency=Frequency.MINUTE) & ~Q(ok=True)
+        if not self.retry:
+            reopen &= Q(timestamp__in=captured)
+        stored = stored.exclude(reopen)
         covered = set(get_existing(stored.values("timestamp", "frequency")))
         pending = [
             (start, end)
@@ -402,12 +413,28 @@ class ExchangeREST(BaseController):
             validated_only=validated_only,
         )
         for ts_from, ts_to in pending:
-            # Compaction can finish while validation candles are in flight.
-            if TradeData.objects.overlapping(
-                self.symbol, ts_from, ts_to, (Frequency.HOUR, Frequency.DAY)
-            ).exists():
+            # Recheck coverage after fetching candles, including new compactions.
+            current = list(
+                TradeData.objects.overlapping(
+                    self.symbol,
+                    ts_from,
+                    ts_to,
+                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+                ).values_list("frequency", "ok")
+            )
+            if any(freq != Frequency.MINUTE or ok is True for freq, ok in current):
                 continue
             frames = partitions.get(ts_from)
+            if current and not self.retry:
+                if ts_from not in captured or frames is None:
+                    continue
+                if (
+                    TradeData.validate(
+                        self.symbol, ts_from, ts_to, candles, **frames.as_kwargs()
+                    )
+                    is not True
+                ):
+                    continue
             if frames is None:
                 if not has_zero_trade_candle(
                     self.symbol.exchange,

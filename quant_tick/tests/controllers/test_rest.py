@@ -656,7 +656,7 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                         True,
                     )
 
-    def test_websocket_snapshot_only_loads_unvalidated_enabled_payloads(self):
+    def test_websocket_retry_snapshot_only_loads_unvalidated_enabled_payloads(self):
         self.symbol.save_raw = False
         self.symbol.significant_trade_filter = 1000
         self.symbol.save()
@@ -699,7 +699,11 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                     window_from = start + first * self.one_minute
                     window_to = start + (frequency + 2) * self.one_minute
                     controller = DummyExchangeREST(
-                        self.symbol, window_from, window_to, api_results=[]
+                        self.symbol,
+                        window_from,
+                        window_to,
+                        retry=RETRY_INDETERMINATE,
+                        api_results=[],
                     )
                     with self.assertNumQueries(1):
                         rows = controller.get_websocket_rows(window_from, window_to)
@@ -722,7 +726,7 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                         self.assertIsNone(partition.aggregated)
                         self.assertEqual(len(partition.filtered), 1)
 
-    def test_websocket_main_skips_validated_minutes_and_compacted_history(self):
+    def test_websocket_main_only_reopens_failed_and_unknown_minutes_on_retry(self):
         start = self.timestamp_from
         for minute in (59, 60, 61, 62, 64):
             self.create_websocket_data(minute, minute)
@@ -748,6 +752,16 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
                 for minute in range(59, 65)
             }
         )
+        with patch.object(controller, "get_candles", return_value=candles) as fetch:
+            controller.main()
+        fetch.assert_called_once_with(
+            start + 63 * self.one_minute, start + 64 * self.one_minute
+        )
+        self.assertEqual(
+            [frame[0] for frame in controller.frames], [start + 63 * self.one_minute]
+        )
+        controller.frames.clear()
+        controller.retry = RETRY_INDETERMINATE
         with patch.object(controller, "get_candles", return_value=candles) as fetch:
             controller.main()
         fetch.assert_called_once_with(
@@ -792,7 +806,9 @@ class ExchangeRESTTest(BaseSymbolTest, TestCase):
         TradeData.objects.filter(symbol=self.symbol).update(ok=None)
         self.create_websocket_data(10, 10)
         lower, upper = start + 10 * self.one_minute, start + 11 * self.one_minute
-        controller = DummyExchangeWebSocket(self.symbol, lower, upper, api_results=[])
+        controller = DummyExchangeWebSocket(
+            self.symbol, lower, upper, retry=RETRY_INDETERMINATE, api_results=[]
+        )
         retained = controller.get_websocket_rows(lower, upper)
         WebSocketData.objects.all().delete()
 

@@ -83,8 +83,18 @@ def _fetch_trade_window(
         end_timestamp,
         history=history,
     )
-    trades = list(result.get("trades", []))
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("trades"), list)
+        or not isinstance(result.get("has_more"), bool)
+    ):
+        raise TypeError(
+            "Deribit trade page requires a trades list and Boolean has_more"
+        )
+    trades = result["trades"]
     for trade in trades:
+        if not isinstance(trade, dict):
+            raise TypeError("Deribit trade page contains an invalid trade")
         timestamp = int(trade["timestamp"])
         if trade["instrument_name"] != api_symbol:
             raise ValueError(
@@ -94,7 +104,7 @@ def _fetch_trade_window(
             raise ValueError(
                 f"Deribit {api_symbol} returned trade outside requested window"
             )
-    if not result.get("has_more", False):
+    if not result["has_more"]:
         return trades
     if not trades:
         raise ValueError(f"Deribit {api_symbol} returned has_more without trades")
