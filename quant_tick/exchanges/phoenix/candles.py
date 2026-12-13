@@ -7,6 +7,7 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
+    get_complete_interval_end,
     iter_chunks,
     parse_fixed_resolution_minutes,
     parse_trade_count,
@@ -47,14 +48,22 @@ def phoenix_candles(
         "mark_close": "markClose",
     }
     rows = []
-    for start, end in iter_chunks(
-        timestamp_from, timestamp_to, value=interval * (CANDLE_MAX_RESULTS - 1)
+    # Phoenix counts partial buckets toward its limit. Align pages while
+    # retaining the original bounds for shifted native opens.
+    first_bucket = get_complete_interval_end(timestamp_from, source)
+    for page_start, end in iter_chunks(
+        first_bucket, timestamp_to, value=interval * (CANDLE_MAX_RESULTS - 1)
     ):
+        start = max(page_start, timestamp_from)
+        if start >= end:
+            break
+        # The first candle on a page lacks the prior close for its OHLC.
+        request_start = page_start - interval
         data = get_phoenix_response(
             f"/v1/candles/{api_symbol.strip().upper()}",
             {
                 "timeframe": timeframe,
-                "startTime": to_millis(start),
+                "startTime": to_millis(request_start),
                 "endTime": to_millis(end) - 1,
                 "enableExternalSource": "false",
             },
@@ -65,7 +74,7 @@ def phoenix_candles(
             if isinstance(candle["time"], bool):
                 raise TypeError("Phoenix candle timestamp must be numeric, not Boolean")
             timestamp = datetime.fromtimestamp(candle["time"] / 1000, tz=UTC)
-            if timestamp >= end or timestamp + interval <= start:
+            if timestamp >= end or timestamp + interval <= request_start:
                 raise ValueError("Phoenix candle response exceeds its requested window")
             if not start <= timestamp < end or timestamp + interval > timestamp_to:
                 continue
