@@ -1,10 +1,14 @@
 """Compare saved trade observations and summaries before replacing partitions."""
 
+from __future__ import annotations
+
+from datetime import timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from quant_tick.constants import FileData
+from quant_tick.constants import FileData, Frequency
 from quant_tick.lib import (
     aggregate_candle,
     get_existing,
@@ -12,23 +16,72 @@ from quant_tick.lib import (
     has_timestamps,
     is_decimal_close,
 )
-from quant_tick.models import TradeData
+
+if TYPE_CHECKING:
+    from quant_tick.models import TradeData
 
 
 def source_snapshot(rows):
+    """Compare immutable file names and metadata without opening any files.
+
+    An unused FileField can be None on a new instance and "" after reload.
+    """
     return {
         row.pk: (
             row.timestamp,
             row.frequency,
             row.uid,
-            row.raw_data.name,
-            row.aggregated_data.name,
-            row.filtered_data.name,
+            row.raw_data.name or "",
+            row.aggregated_data.name or "",
+            row.filtered_data.name or "",
             row.json_data,
             row.ok,
         )
         for row in rows
     }
+
+
+class TradeWritePlan:
+    """Track the only rows a collection may replace, before any venue requests.
+
+    Ordinary collection starts with gaps only. Retries include eligible rows
+    from the planner's existing query. Index minutes by hour so looking up a
+    callback never scans the full lookback or reads a trade file.
+    """
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self._days = {}
+        self._hours = {}
+
+    def include(self, row: TradeData):
+        if row.frequency == Frequency.DAY:
+            self._days[row.timestamp.date()] = row
+        else:
+            hour = row.timestamp.replace(minute=0)
+            self._hours.setdefault(hour, {})[row.pk] = row
+
+    def originals(self, start, end) -> list[TradeData]:
+        """Collector windows are bounded by the UTC hour."""
+        day = self._days.get(start.date())
+        rows = self._hours.get(start.replace(minute=0), {})
+        return ([day] if day else []) + [
+            row
+            for row in rows.values()
+            if row.timestamp < end
+            and row.timestamp + timedelta(minutes=row.frequency) > start
+        ]
+
+    def written(self, row: TradeData, originals: list[TradeData]):
+        for old in originals:
+            if old.frequency == Frequency.DAY:
+                self._days.pop(old.timestamp.date())
+            else:
+                self._hours[old.timestamp.replace(minute=0)].pop(old.pk)
+        # A retained WebSocket minute can improve this call's own preliminary
+        # archive write. Never grant that permission to another writer's row.
+        if row.frequency == Frequency.MINUTE and row.ok is not True:
+            self.include(row)
 
 
 def validate_compaction_frames(partitions, field, frames):

@@ -31,7 +31,7 @@ from quant_tick.lib.candles import conflicting_tick_minutes, validation_minutes
 from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.models import Candle, TradeData
 from quant_tick.models.task_state import close_old_task_connections
-from quant_tick.services.trade_coverage import source_snapshot
+from quant_tick.services.trade_coverage import TradeWritePlan
 
 logger = logging.getLogger(__name__)
 
@@ -58,33 +58,40 @@ def report_empty_retries(symbol):
 
 
 def retry_windows(
-    symbol, start, end, retry, *, get_source, archive, assert_lease_owned, empty_retries
+    writes: TradeWritePlan,
+    start,
+    end,
+    retry,
+    *,
+    get_source,
+    archive,
+    assert_lease_owned,
+    empty_retries,
 ):
     """Handle whole stored partitions and yield remaining collection ranges."""
+    symbol = writes.symbol
     bounds = symbol.clamp_timestamp_range(start, end)
     if not bounds:
         return
     start, end = bounds
     closed = min(end, get_current_time())
-    if closed - start < timedelta(hours=1):
-        yield from _collection_windows(symbol, start, end, assert_lease_owned)
-        return
-
-    rows = TradeData.objects.filter(
-        symbol=symbol,
-        timestamp__gte=start,
-        timestamp__lt=closed,
-        frequency__in=(Frequency.HOUR, Frequency.DAY),
+    rows = TradeData.objects.overlapping(
+        symbol, start, closed, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
     ).order_by("-timestamp")
     rows = (
         rows.exclude(ok=True) if retry == RETRY_INDETERMINATE else rows.filter(ok=False)
     )
-    for _, group in groupby(rows, key=lambda row: row.timestamp.date()):
-        complete = [
-            row
-            for row in group
-            if row.timestamp + timedelta(minutes=row.frequency) <= closed
-        ]
+    partitions = []
+    for row in rows:
+        writes.include(row)
+        if (
+            row.frequency != Frequency.MINUTE
+            and start <= row.timestamp
+            and row.timestamp + timedelta(minutes=row.frequency) <= closed
+        ):
+            partitions.append(row)
+    for _, group in groupby(partitions, key=lambda row: row.timestamp.date()):
+        complete = list(group)
         if archive is not None:
             selected = [row for row in complete if _can_repair(symbol, row)]
             if selected:
@@ -93,10 +100,10 @@ def retry_windows(
                 upper = min(day + timedelta(days=1), end)
                 if upper < end:
                     yield from _collection_windows(
-                        symbol, upper, end, assert_lease_owned
+                        writes, upper, end, assert_lease_owned
                     )
                 yield from _retry_archive_day(
-                    symbol,
+                    writes,
                     lower,
                     upper,
                     retry,
@@ -119,19 +126,19 @@ def retry_windows(
                 if plan is not None:
                     _repair(symbol, plan, assert_lease_owned, empty_retries)
             elif row.frequency == Frequency.DAY:
-                replacement = DailyReplacement(symbol, row, assert_lease_owned)
+                replacement = DailyReplacement(writes, row, assert_lease_owned)
             else:
                 continue
             if upper < end:
-                yield from _collection_windows(symbol, upper, end, assert_lease_owned)
+                yield from _collection_windows(writes, upper, end, assert_lease_owned)
             if replacement is not None:
                 yield row.timestamp, upper, replacement, None
             end = row.timestamp
-    yield from _collection_windows(symbol, start, end, assert_lease_owned)
+    yield from _collection_windows(writes, start, end, assert_lease_owned)
 
 
 def _retry_archive_day(
-    symbol,
+    writes,
     start,
     end,
     retry,
@@ -142,6 +149,7 @@ def _retry_archive_day(
     empty_retries,
 ):
     """Plan every requested hour before reading the day's archive once."""
+    symbol = writes.symbol
     hours = frozenset(row.timestamp for row in rows)
     gaps = []
     covered = timedelta(minutes=sum(row.frequency for row in rows))
@@ -168,7 +176,7 @@ def _retry_archive_day(
     repairs = ArchiveRetry(hours, gaps, candles, minutes)
     if gaps:
         yield from _collection_windows(
-            symbol, gaps[-1][0], gaps[0][1], assert_lease_owned, repairs
+            writes, gaps[-1][0], gaps[0][1], assert_lease_owned, repairs
         )
     elif pending:
         archive(symbol, lower, upper, None, retry=True).collect_repairs(repairs)
@@ -176,17 +184,17 @@ def _retry_archive_day(
         _repair(symbol, plan, assert_lease_owned, empty_retries, repairs.frames)
 
 
-def _collection_windows(symbol, start, end, assert_lease_owned, repairs=None):
+def _collection_windows(writes, start, end, assert_lease_owned, repairs=None):
     # Only recent Binance archives have a second trade source. Bound the
     # staged files to one UTC day, including hours collected into gaps.
-    if symbol.exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+    if writes.symbol.exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
         recent = get_archive_followup_start(start)
         if recent < end:
             for lower, upper in iter_timeframe(recent, end, reverse=True):
                 yield (
                     lower,
                     upper,
-                    DailyReplacement(symbol, None, assert_lease_owned),
+                    DailyReplacement(writes, None, assert_lease_owned),
                     repairs,
                 )
             end = recent
@@ -197,34 +205,21 @@ def _collection_windows(symbol, start, end, assert_lease_owned, repairs=None):
 class DailyReplacement:
     """Stage a UTC day's replacements, committing each original partition atomically."""
 
-    def __init__(self, symbol, row, assert_lease_owned):
-        self.symbol = symbol
+    def __init__(self, writes, row, assert_lease_owned):
+        self.writes = writes
+        self.symbol = writes.symbol
         self.day = row
-        self.originals = None
+        self.archive_started = False
         self.assert_lease_owned = assert_lease_owned
         self.pending = {}
-
-    def begin_archive(self, start, end):
-        """Snapshot eligible rows after the verified WebSocket prepass."""
-        originals = {}
-        rows = TradeData.objects.overlapping(
-            self.symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
-        ).exclude(ok=True)
-        for row in rows:
-            if row.frequency == Frequency.DAY:
-                # A partial request inside a compacted day uses the regular writer.
-                return
-            hour = get_min_time(row.timestamp, "1h")
-            originals.setdefault(hour, []).append(row)
-        self.originals = originals
 
     def stage_for(self, start, end):
         """Stage every partition in a fetch, including consecutive minutes."""
         if self.day is not None:
             return self.stage
-        if self.originals is None:
+        if not self.archive_started:
             return None
-        originals = self.originals.get(get_min_time(start, "1h"), ())
+        originals = self.writes.originals(start, end)
         if any(timedelta(minutes=row.frequency) > end - start for row in originals):
             return None
         return self.stage
@@ -248,7 +243,7 @@ class DailyReplacement:
             cursor += timedelta(minutes=row.frequency)
         return cursor == end and (populated or not self.day.has_trades)
 
-    def commit(self, empty_retries, retry):
+    def commit(self, empty_retries):
         """Replace each partition only after collection finishes successfully."""
         if self.day is not None:
             start = self.day.timestamp
@@ -264,8 +259,7 @@ class DailyReplacement:
         else:
             for start, part in self.pending.items():
                 end = start + timedelta(minutes=part.frequency)
-                rows = self.originals.get(get_min_time(start, "1h"), ())
-                originals = [r for r in rows if start <= r.timestamp < end]
+                originals = self.writes.originals(start, end)
                 if part.json_data is None and (
                     not TradeData.can_store_empty(
                         originals, part.frequency, empty_retries
@@ -273,11 +267,11 @@ class DailyReplacement:
                     or part.ok is not True
                 ):
                     continue
-                if self._replace(start, end, originals, [part], gap_retry=retry):
+                if self._replace(start, end, originals, [part]):
                     part.resolve_empty_retry(empty_retries)
         self.pending.clear()
 
-    def _replace(self, start, end, originals, parts, *, gap_retry=False):
+    def _replace(self, start, end, originals, parts):
         try:
             with _locked_originals(
                 self.symbol,
@@ -285,7 +279,6 @@ class DailyReplacement:
                 end,
                 originals,
                 self.assert_lease_owned,
-                gap_retry=gap_retry,
             ) as locked:
                 if locked is None:
                     return False
@@ -501,9 +494,7 @@ def _merge(row, saved, replacements, failed):
 
 
 @contextmanager
-def _locked_originals(
-    symbol, start, end, originals, assert_lease_owned, *, gap_retry=False
-):
+def _locked_originals(symbol, start, end, originals, assert_lease_owned):
     close_old_task_connections()
     with TradeData.storage_transaction(symbol, assert_lease_owned):
         locked = TradeData.objects.select_for_update().overlapping(
@@ -512,16 +503,15 @@ def _locked_originals(
             end,
             (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
         )
-        if gap_retry and locked.blocks_retry(gap_retry):
-            yield None
-            return
-        if source_snapshot(locked) != source_snapshot(originals):
-            raise RuntimeError("TradeData changed during retry.")
-        yield locked
+        yield locked if locked.matches_plan(originals) else None
 
 
 def _commit(symbol, row, end, candles, assert_lease_owned, merged=None, uid=None):
-    with _locked_originals(symbol, row.timestamp, end, [row], assert_lease_owned):
+    with _locked_originals(
+        symbol, row.timestamp, end, [row], assert_lease_owned
+    ) as locked:
+        if locked is None:
+            return
         if merged is None:
             row.ok = True
             row.save(update_fields=["ok"])

@@ -409,10 +409,9 @@ class ChunkedExchangeS3(ExchangeS3):
                 for start, end in sorted(windows):
                     hour = get_min_time(start, "1h")
                     windows_by_hour.setdefault(hour, []).append((start, end))
-                # Capture coverage after verified WebSocket writes, and only
-                # when an archive is available to compete with the REST pass.
+                # Only stage when an archive can compete with the REST pass.
                 if self.replacement is not None:
-                    self.replacement.begin_archive(timestamp_from, timestamp_to)
+                    self.replacement.archive_started = True
                 candles = (
                     repairs.candles
                     if repairs

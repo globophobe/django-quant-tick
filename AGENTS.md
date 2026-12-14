@@ -91,9 +91,19 @@ The [trade iterator](quant_tick/controllers/iterators.py) fills gaps in every mo
 | `--retry` | Failed validation (`ok=False`) |
 | `--retry-indeterminate` | Failed or unverified (`ok=False` or `ok=None`) |
 
-The [scheduled collector](quant_tick/views/aggregate_trades.py) retries failed
-and unverified partitions in the latest hour, then fills gaps over the wider
-lookback. Keep the two-hour compaction delay to protect this retry window.
+Use the [GCP workflow](demo/tasks.py) as the supported scheduling model.
+It fans out by market. The [scheduled collector](quant_tick/views/aggregate_trades.py)
+processes configurations for one exchange and API symbol sequentially under
+one task lease. For each configuration it retries failed and unverified
+partitions in the latest hour, then fills gaps over the seven-day lookback
+starting at UTC midnight. Compaction runs later with a two-hour delay.
+Distinguish independent writer stress tests from overlap reachable in this workflow.
+
+For every collector, a planned gap must still be empty and a planned replacement
+must still match its original rows under the symbol storage lock. Skip a
+conflicting write before invalidating candles or touching files, regardless of
+validation status. Keep unrelated work moving. Use database metadata for this
+check. A later pass in the same call may improve its own unverified minute.
 
 Manual historical retries are optional. **For compacted history, request the
 entire affected hour or day.** [Trade retries](quant_tick/services/trade_retries.py)
@@ -109,8 +119,6 @@ For Binance and Bybit retries, share the fresh candle range and one streamed
 archive per symbol and UTC date across gaps and compacted repairs. Keep
 compacted hours under selective repair out of the gap and follow-up passes,
 even when the reference is incomplete. Recheck gaps after a WebSocket write.
-Recheck retry eligibility under the symbol lock before replacing a gap.
-Keep coverage that became protected while fetching data.
 Finish reading and closing the archive before committing any of its trades.
 
 Never replace a populated minute with an empty retry, even if exchange candles

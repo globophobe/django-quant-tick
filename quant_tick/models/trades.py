@@ -14,7 +14,7 @@ from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
-from quant_tick.constants import Exchange, FileData, Frequency, TradeDataRetry
+from quant_tick.constants import Exchange, FileData, Frequency
 from quant_tick.lib import (
     aggregate_candle,
     filter_by_timestamp,
@@ -32,6 +32,7 @@ from quant_tick.lib.candles import (
     validation_minutes,
 )
 from quant_tick.lib.trade_partition import TradePartition
+from quant_tick.services.trade_coverage import TradeWritePlan, source_snapshot
 from quant_tick.testing import is_test
 
 from .base import AbstractDataStorage, JSONField
@@ -191,13 +192,13 @@ class TradeDataQuerySet(QuerySet):
                     )
         return len(objs)
 
-    def blocks_retry(self, retry: TradeDataRetry) -> bool:
-        """Check the rows selected for deletion while holding the symbol lock.
+    def matches_plan(self, originals) -> bool:
+        """Under the storage lock, compare the exact rows about to be deleted.
 
-        A gap can be filled during a fetch. Reuse the queryset cache so checking
-        the current verdicts and deleting eligible rows share one read.
+        An empty plan requires a gap, even if an intervening write failed
+        validation. Reuse this queryset's cached rows for deletion.
         """
-        return any(row.ok is True or (retry is True and row.ok is None) for row in self)
+        return source_snapshot(self) == source_snapshot(originals)
 
 
 class TradeData(AbstractDataStorage):
@@ -292,7 +293,7 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
         protect_empty: bool = False,
         preserve_minutes: bool = False,
-        retry: TradeDataRetry = False,
+        plan: TradeWritePlan | None = None,
         empty_retries: set[datetime.datetime] | None = None,
         stage: Callable[["TradeData"], None] | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
@@ -301,9 +302,8 @@ class TradeData(AbstractDataStorage):
 
         Use whole minutes and at most one day per call. A single aligned UTC
         hour or day forms one partition. Other ranges split into minutes.
-        On retry or with preserve_minutes, a full hour containing minute rows
-        keeps independent validation and replacement decisions for each minute.
-        Retries recheck eligibility under the storage lock before replacing a gap.
+        A collection plan keeps retryable minutes independent and skips writes
+        where the original coverage has changed since planning.
         Collectors can record missing populated minutes in empty_retries.
 
         Each partition write and its invalidation share a transaction. Unless
@@ -321,12 +321,18 @@ class TradeData(AbstractDataStorage):
         start = parse_datetime(timestamp_from)
         end = parse_datetime(timestamp_to)
         frequency = cls._get_write_frequency(start, end)
-        if (
-            (retry or preserve_minutes)
-            and frequency == Frequency.HOUR
-            and cls.objects.overlapping(symbol, start, end, Frequency.MINUTE).exists()
-        ):
-            frequency = Frequency.MINUTE
+        if frequency == Frequency.HOUR:
+            if plan is not None:
+                preserve_minutes = any(
+                    row.frequency == Frequency.MINUTE
+                    for row in plan.originals(start, end)
+                )
+            elif preserve_minutes:
+                preserve_minutes = cls.objects.overlapping(
+                    symbol, start, end, Frequency.MINUTE
+                ).exists()
+            if preserve_minutes:
+                frequency = Frequency.MINUTE
         windows = (
             iter_window(start, end, value="1min")
             if frequency == Frequency.MINUTE
@@ -342,7 +348,7 @@ class TradeData(AbstractDataStorage):
                 candles,
                 trades,
                 protect_empty=protect_empty,
-                retry=retry,
+                plan=plan,
                 empty_retries=empty_retries,
                 stage=stage,
                 assert_lease_owned=assert_lease_owned,
@@ -524,7 +530,7 @@ class TradeData(AbstractDataStorage):
         source_uid: str | None = None,
         compacted: bool = False,
         protect_empty: bool = False,
-        retry: TradeDataRetry = False,
+        plan: TradeWritePlan | None = None,
         empty_retries: set[datetime.datetime] | None = None,
         stage: Callable[["TradeData"], None] | None = None,
     ) -> "TradeData | None":
@@ -579,8 +585,10 @@ class TradeData(AbstractDataStorage):
                     timestamp_to,
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
-                if retry and existing.blocks_retry(retry):
-                    return None
+                if plan is not None:
+                    originals = plan.originals(timestamp_from, timestamp_to)
+                    if not existing.matches_plan(originals):
+                        return None
                 if (protect_empty and frame.empty) or unverified_phoenix:
                     if frame.empty and not cls.can_store_empty(
                         existing, frequency, empty_retries
@@ -600,6 +608,8 @@ class TradeData(AbstractDataStorage):
                 existing._delete_locked()
                 obj._prepare_trade_data(prepared)
                 obj.save()
+                if plan is not None:
+                    plan.written(obj, originals)
                 return obj
         except Exception:
             obj.discard_uploads()

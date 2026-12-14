@@ -9,8 +9,15 @@ import sentry_sdk
 import time_machine
 from django.test import TestCase
 from sentry_sdk.integrations.logging import LoggingIntegration
+from tasks import get_workflow
 
-from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
+from quant_tick.constants import (
+    RETRY_INDETERMINATE,
+    Exchange,
+    FileData,
+    Frequency,
+    SymbolType,
+)
 from quant_tick.exchanges.api import RETRY_ARCHIVES, api
 from quant_tick.exchanges.binance.controllers import BinanceTradesREST, BinanceTradesS3
 from quant_tick.exchanges.binance_futures.controllers import (
@@ -27,7 +34,13 @@ from quant_tick.exchanges.deribit.controllers import DeribitTrades
 from quant_tick.exchanges.hyperliquid.controllers import HyperliquidTradesWebSocket
 from quant_tick.exchanges.phoenix.controllers import PhoenixTrades
 from quant_tick.lib import aggregate_candle
-from quant_tick.models import CandleData, TimeBasedCandle, TradeData, WebSocketData
+from quant_tick.models import (
+    Candle,
+    CandleData,
+    TimeBasedCandle,
+    TradeData,
+    WebSocketData,
+)
 from quant_tick.storage import convert_trade_data
 
 from ..base import BaseWriteTradeDataTest
@@ -690,44 +703,161 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(len(current.get_data_frame(symbol.trade_data_fields[0])), 2)
 
     @time_machine.travel(START + 10 * DAY, tick=False)
-    def test_new_minute_is_checked_at_write_time_under_each_retry_flag(self):
-        for retry, verdict in product((True, RETRY_INDETERMINATE), (True, None)):
-            with self.subTest(retry=retry, verdict=verdict):
-                symbol = self.archive_symbol(Exchange.BYBIT)
-                current = self.reference(0, span=MINUTE) if verdict else pd.DataFrame()
+    def test_planned_gap_skips_new_coverage_regardless_of_verdict(self):
+        for retry, verdict, window, span in product(
+            (False, True, RETRY_INDETERMINATE),
+            (True, False, None),
+            (MINUTE, HOUR),
+            (MINUTE, HOUR),
+        ):
+            with self.subTest(retry=retry, verdict=verdict, window=window, span=span):
+                self.check_new_coverage(retry, verdict, window, span)
+
+    def check_new_coverage(self, retry, verdict, window, span):
+        symbol = self.archive_symbol(Exchange.BYBIT)
+        lower = START + MINUTE if window == MINUTE else START
+        minutes = (1,) if window == MINUTE else (0, 2)
+        archive = pd.DataFrame([self.archive_row(symbol, i) for i in minutes])
+        saved = []
+
+        def fill_before_lock():
+            start = START + MINUTE if span == MINUTE else START
+            candles = self.reference(1, 1) if verdict else self.reference(1)
+            saved.extend(
+                TradeData.write(
+                    symbol,
+                    start,
+                    start + span,
+                    pd.DataFrame() if verdict is None else candles,
+                    raw_trades=self.trades(1, 1),
+                )
+            )
+
+        storage = TradeData._meta.get_field(FileData.RAW).storage
+        with (
+            patch.object(
+                BybitSpotTradesS3, "get_data_frame_chunks", return_value=[archive]
+            ),
+            patch.object(
+                BybitSpotTradesS3, "get_candles", return_value=self.reference(0, 1, 2)
+            ),
+            patch.object(
+                Candle, "invalidate_from", wraps=Candle.invalidate_from
+            ) as invalidate,
+            patch.object(storage, "open", wraps=storage.open) as reads,
+            patch.object(storage, "save", wraps=storage.save) as writes,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            api(
+                symbol,
+                lower,
+                lower + window,
+                retry=retry,
+                assert_lease_owned=fill_before_lock,
+            )
+        invalidate.assert_called_once()
+        reads.assert_not_called()
+        writes.assert_called_once()
+        current = TradeData.objects.get(symbol=symbol)
+        self.assertEqual(current, saved[0])
+        self.assertIs(current.ok, verdict)
+        self.assertEqual(
+            current.get_data_frame(FileData.RAW).price.tolist(), [101, 101]
+        )
+
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_retry_does_not_adopt_another_failed_minute_during_download(self):
+        for exchange in (Exchange.BINANCE, Exchange.BYBIT):
+            with self.subTest(exchange=exchange):
+                symbol = self.archive_symbol(exchange)
+                source = RETRY_ARCHIVES[exchange]
+                original = self.store(self.trades(0), MINUTE, symbol=symbol)
                 saved = []
 
-                def fill_before_lock(symbol=symbol, current=current, saved=saved):
-                    saved.append(
-                        self.store(
-                            self.trades(0), MINUTE, candles=current, symbol=symbol
-                        )
-                    )
+                def download(date, symbol=symbol, saved=saved):
+                    saved.append(self.store(self.trades(0, 0), MINUTE, symbol=symbol))
+                    return [pd.DataFrame([self.archive_row(symbol, i) for i in (0, 1)])]
 
                 with (
+                    patch.object(source, "get_data_frame_chunks", side_effect=download),
                     patch.object(
-                        BybitSpotTradesS3,
-                        "get_data_frame_chunks",
-                        return_value=[pd.DataFrame([self.archive_row(symbol, 0)])],
+                        source, "get_candles", return_value=self.reference(0, 1)
                     ),
-                    patch.object(
-                        BybitSpotTradesS3, "get_candles", return_value=self.reference(0)
-                    ),
+                    self.captureOnCommitCallbacks(execute=True),
                 ):
-                    api(
-                        symbol,
-                        START,
-                        START + MINUTE,
-                        retry=retry,
-                        assert_lease_owned=fill_before_lock,
-                    )
-                self.assertIs(saved[0].ok, verdict)
-                final = TradeData.objects.get(symbol=symbol)
-                if retry == RETRY_INDETERMINATE and verdict is None:
-                    self.assertNotEqual(final, saved[0])
-                    self.assertTrue(final.ok)
-                else:
-                    self.assertEqual(final, saved[0])
+                    api(symbol, START, START + 2 * MINUTE, retry=True)
+                current, gap = TradeData.objects.filter(symbol=symbol)
+                self.assertIs(original.ok, False)
+                self.assertEqual(current, saved[0])
+                self.assertIs(current.ok, False)
+                self.assertEqual(len(current.get_data_frame(FileData.RAW)), 2)
+                self.assertTrue(gap.ok)
+
+    @time_machine.travel(START + HOUR + 2 * MINUTE, tick=False)
+    def test_workflow_retries_latest_hour_then_only_fills_older_gaps(self):
+        symbol = self.archive_symbol(Exchange.BYBIT)
+        market = {"exchange": symbol.exchange, "api_symbol": symbol.api_symbol}
+        workflow = get_workflow("http://testserver/", [market])
+        trade_step = workflow["main"]["steps"][0]["getTradeData"]
+        (request,) = trade_step["parallel"]["for"]["in"]
+        reference = self.reference(0, 1, 2, 3, 4, 5, span=HOUR + 2 * MINUTE)
+        old = self.store(self.trades(0, 0), MINUTE, symbol=symbol)
+        # The latest hour starts at 00:02. Retained WebSocket fills are
+        # available for both gaps and all three original validation states.
+        for i in range(6):
+            WebSocketData.objects.create(
+                **market,
+                timestamp=START + i * MINUTE,
+                raw_trades=self.trades(i).to_dict("records"),
+            )
+        for i in (2, 3, 4):
+            start = START + i * MINUTE
+            TradeData.write(
+                symbol,
+                start,
+                start + MINUTE,
+                pd.DataFrame() if i == 3 else reference,
+                raw_trades=self.trades(i, i) if i != 4 else self.trades(i),
+            )
+        TradeData.objects.bulk_create(
+            [
+                TradeData(
+                    symbol=symbol,
+                    timestamp=START - i * DAY,
+                    frequency=Frequency.DAY,
+                    ok=True,
+                )
+                for i in range(1, 8)
+            ]
+            + [
+                TradeData(
+                    symbol=symbol,
+                    timestamp=START + i * MINUTE,
+                    frequency=Frequency.MINUTE,
+                    ok=True,
+                )
+                for i in range(6, 62)
+            ]
+        )
+        storage = TradeData._meta.get_field(FileData.RAW).storage
+        with (
+            patch.object(BybitSpotTradesS3, "get_data_frame_chunks") as download,
+            patch.object(BybitTradesWebSocket, "get_candles", return_value=reference),
+            patch.object(storage, "open", wraps=storage.open) as reads,
+            patch.object(storage, "save", wraps=storage.save) as writes,
+        ):
+            response = self.client.get(request["url"])
+        self.assertEqual(response.json(), {"ok": True})
+        download.assert_not_called()
+        reads.assert_not_called()
+        self.assertEqual(writes.call_count, 4)
+        rows = list(TradeData.objects.filter(symbol=symbol, timestamp__gte=START)[:6])
+        self.assertEqual(rows[0], old)
+        self.assertEqual([row.ok for row in rows], [False] + [True] * 5)
+        self.assertEqual(
+            [row.get_data_frame(FileData.RAW).price.tolist() for row in rows],
+            [[100, 100], [101], [102], [103], [104], [105]],
+        )
 
     @time_machine.travel(START + 10 * DAY, tick=False)
     def test_verified_hours_do_not_widen_the_reference_or_trigger_a_download(self):
@@ -1837,7 +1967,7 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         )
         self.assertTrue(TradeData.objects.get().ok)
 
-    def test_recheck_under_lock_rejects_concurrent_change(self):
+    def test_recheck_under_lock_skips_concurrent_change(self):
         saved = self.store(self.trades(0))
         self.candles.return_value = self.reference(0, 1)
 
@@ -1846,8 +1976,7 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             return self.trades(1)
 
         self.fetch.side_effect = change_source
-        with self.assertRaisesRegex(RuntimeError, "changed during retry"):
-            api(self.symbol, START, START + HOUR, retry=True)
+        api(self.symbol, START, START + HOUR, retry=True)
         self.assertEqual(TradeData.objects.get().pk, saved.pk)
         self.assertTrue(TradeData.objects.get().ok)
 

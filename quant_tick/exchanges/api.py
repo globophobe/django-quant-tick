@@ -15,6 +15,7 @@ from quant_tick.lib import (
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
 from quant_tick.services.exchange_candles import ExchangeCandlePlanner
+from quant_tick.services.trade_coverage import TradeWritePlan
 from quant_tick.services.trade_retries import (
     DailyReplacement,
     report_empty_retries,
@@ -193,6 +194,7 @@ def api(
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
     """Collect trades and revalidate fully requested hours and days on retry."""
+    writes = TradeWritePlan(symbol)
 
     def on_data_frame(
         symbol: Symbol,
@@ -208,10 +210,11 @@ def api(
     ) -> None:
         """Treat trades as raw only when the adapter supplies no named frames."""
         if report_only:
-            rows = TradeData.objects.overlapping(
-                symbol, timestamp_from, timestamp_to, Frequency.MINUTE
+            empty_retries.update(
+                row.timestamp
+                for row in writes.originals(timestamp_from, timestamp_to)
+                if row.frequency == Frequency.MINUTE and row.has_trades
             )
-            empty_retries.update(row.timestamp for row in rows if row.has_trades)
             return
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raw_trades = trades
@@ -224,7 +227,7 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
-            retry=retry,
+            plan=writes,
             empty_retries=empty_retries if retry else None,
             stage=replacement.stage_for(timestamp_from, timestamp_to)
             if replacement
@@ -235,7 +238,7 @@ def api(
     with report_empty_retries(symbol) as empty_retries:
         windows = (
             retry_windows(
-                symbol,
+                writes,
                 timestamp_from,
                 timestamp_to,
                 retry,
@@ -259,7 +262,7 @@ def api(
                 repairs=repairs,
             )
             if replacement is not None:
-                replacement.commit(empty_retries, retry)
+                replacement.commit(empty_retries)
 
 
 def trades_api(
