@@ -86,6 +86,12 @@ and retain the saved observations. Hyperliquid prefers retained WebSocket
 minutes and uses QuickNode for remaining gaps when configured. Summary-only
 history and incomplete storage layouts still require the regular collector.
 
+Never replace a populated minute with an empty retry, even if exchange candles
+report zero trades. Keep the original data and verdict. Report missing populated
+minutes to Sentry once per symbol per collection call, including the affected
+count and an example UTC minute. Reporting failures must not interrupt collection.
+Gaps, previously empty minutes and unavailable downloads do not trigger this alert.
+
 Keep partial requests within the caller's bounds. A narrow write or an
 interrupted full refetch can still leave gaps because writes replace entire
 overlapping partitions. Compaction does not require every source row to have

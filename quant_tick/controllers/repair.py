@@ -44,6 +44,16 @@ class ExchangeRepair(ExchangeREST):
         if frame.empty and not self.has_zero_trade_candles(
             candles, timestamp_from, timestamp_to
         ):
+            if self.retry:
+                # Leave unknown gaps open, but report previously saved fills.
+                self.on_data_frame(
+                    self.symbol,
+                    timestamp_from,
+                    timestamp_to,
+                    frame,
+                    candles,
+                    report_only=True,
+                )
             return frame
         self.on_data_frame(self.symbol, timestamp_from, timestamp_to, frame, candles)
         return frame

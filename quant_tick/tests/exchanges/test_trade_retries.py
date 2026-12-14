@@ -5,8 +5,10 @@ from unittest.mock import call, patch
 
 import httpx2
 import pandas as pd
+import sentry_sdk
 import time_machine
 from django.test import TestCase
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
@@ -125,7 +127,7 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
                     api(symbol, START, START + MINUTE, retry=True)
                 self.assertEqual(TradeData.objects.get(symbol=symbol), original)
 
-    def test_empty_rest_retry_needs_evidence_of_a_quiet_minute(self):
+    def test_empty_rest_retry_never_removes_saved_trades(self):
         symbol = self.get_symbol()
         original = self.store(self.trades(0), MINUTE, symbol=symbol)
         response = httpx2.Response(
@@ -135,15 +137,65 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             patch.object(CoinbaseTrades, "get_candles") as candles,
             patch("httpx2.get", return_value=response),
         ):
-            for reference in (self.reference(0, 0, span=MINUTE), pd.DataFrame()):
+            for reference in (
+                self.reference(0, 0, span=MINUTE),
+                pd.DataFrame(),
+                self.reference(span=MINUTE),
+            ):
                 candles.return_value = reference
-                api(symbol, START, START + MINUTE, retry=True)
+                with self.assertLogs("quant_tick", level="ERROR") as reports:
+                    api(symbol, START, START + MINUTE, retry=True)
+                self.assertEqual(len(reports.records), 1)
                 self.assertEqual(TradeData.objects.get(symbol=symbol), original)
-            candles.return_value = self.reference(span=MINUTE)
-            api(symbol, START, START + MINUTE, retry=True)
-        saved = TradeData.objects.get(symbol=symbol)
-        self.assertTrue(saved.ok)
-        self.assertFalse(saved.raw_data)
+
+    def test_missing_fills_reach_sentry_once_and_do_not_block_gap_collection(self):
+        symbol = self.get_symbol(exchange=Exchange.COINBASE, api_symbol="BTC-USD")
+        first, second, quiet = TradeData.write(
+            symbol,
+            START,
+            START + 3 * MINUTE,
+            self.reference(2),
+            raw_trades=self.trades(0, 1),
+        )
+        page = [
+            {
+                "trade_id": 3,
+                "time": (START + 3 * MINUTE).isoformat(),
+                "price": "102",
+                "size": "1",
+                "side": "sell",
+            }
+        ]
+        events = []
+        with (
+            self.assertLogs("quant_tick", level="ERROR"),
+            sentry_sdk.init(
+                dsn="https://public@example.invalid/1",
+                transport=events.append,
+                default_integrations=False,
+                integrations=[LoggingIntegration(level=None)],
+            ),
+            patch.object(CoinbaseTrades, "get_candles", return_value=self.reference(3)),
+            patch.object(CoinbaseTrades, "iter_api", return_value=(page, True, None)),
+            patch.object(
+                first.raw_data.storage, "open", side_effect=AssertionError("file read")
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            api(symbol, START, START + HOUR, retry=RETRY_INDETERMINATE)
+        saved = list(TradeData.objects.filter(symbol=symbol))
+        self.assertEqual(saved[:2], [first, second])
+        self.assertEqual(len(saved), 60)
+        self.assertTrue(all(row.ok for row in saved[2:]))
+        self.assertNotEqual(saved[2], quiet)
+        self.assertIsNone(saved[2].json_data)
+        self.assertEqual(saved[3].get_data_frame(FileData.RAW).price.tolist(), [102])
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["level"], "error")
+        self.assertIn("coinbase BTC-USD", event["logentry"]["formatted"])
+        self.assertEqual(event["extra"]["affected_minutes"], 2)
+        self.assertEqual(event["extra"]["example_minute"], START.isoformat())
 
     def test_daily_archives_must_cover_the_requested_date_before_replacing_history(
         self,
@@ -201,8 +253,15 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
                             self.assertTrue(
                                 original.raw_data.storage.exists(original.raw_data.name)
                             )
+                        elif offset == HOUR:
+                            with self.assertLogs(
+                                "quant_tick", level="ERROR"
+                            ) as reports:
+                                api(symbol, START, START + HOUR, retry=True)
+                            self.assertEqual(reports.records[0].affected_minutes, 1)
                         else:
-                            api(symbol, START, START + HOUR, retry=True)
+                            with self.assertNoLogs("quant_tick", level="ERROR"):
+                                api(symbol, START, START + HOUR, retry=True)
                         self.assertEqual(TradeData.objects.get(symbol=symbol), original)
 
     @time_machine.travel(START + 12 * MINUTE, tick=False)
@@ -392,29 +451,43 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         return original, candle, pages
 
     @time_machine.travel(START + 2 * DAY, tick=False)
-    def test_daily_binance_retry_keeps_verified_quiet_hours_and_removes_stale_candles(
-        self,
-    ):
+    def test_daily_binance_retry_keeps_populated_minutes_despite_zero_candles(self):
         original, candle, _ = self._binance_day_with_stale_last_hour()
         symbol, end = original.symbol, START + DAY
         api(symbol, end - HOUR, end, retry=True)
         self.assertEqual(TradeData.objects.get(symbol=symbol), original)
-        with self.captureOnCommitCallbacks(execute=True):
+        with (
+            self.captureOnCommitCallbacks(execute=True),
+            self.assertLogs("quant_tick", level="ERROR") as reports,
+        ):
             api(symbol, START, end, retry=True)
-        self.assertFalse(original.raw_data.storage.exists(original.raw_data.name))
+        self.assertEqual(len(reports.records), 1)
+        self.assertEqual(reports.records[0].example_minute, (end - HOUR).isoformat())
+        self.assertTrue(original.raw_data.storage.exists(original.raw_data.name))
         saved = TradeData.objects.get(symbol=symbol)
-        self.assertTrue(saved.ok)
-        self.assertEqual(saved.frequency, 1440)
-        self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 23)
-        candle.candles(START, end)
-        self.assertEqual(
-            list(
-                CandleData.objects.filter(candle=candle)
-                .order_by("timestamp")
-                .values_list("timestamp", flat=True)
-            ),
-            [START + i * HOUR for i in range(23)],
+        self.assertEqual(saved, original)
+        self.assertFalse(saved.ok)
+        self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 24)
+        self.assertEqual(CandleData.objects.filter(candle=candle).count(), 24)
+
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_summary_only_day_survives_empty_retry_without_guessing_a_minute(self):
+        symbol = self.get_symbol(
+            exchange=Exchange.PHOENIX, symbol_type=SymbolType.PERPETUAL, save_raw=False
         )
+        original = self.store(
+            self.trades(15), DAY, candles=self.reference(span=DAY), symbol=symbol
+        )
+        self.fetch.return_value = pd.DataFrame()
+        with (
+            self.assertNoLogs("quant_tick", level="ERROR"),
+            patch.object(
+                PhoenixTrades, "get_candles", return_value=self.reference(span=DAY)
+            ),
+        ):
+            api(symbol, START, START + DAY, retry=True)
+        self.assertEqual(self.fetch.call_count, 24)
+        self.assertEqual(TradeData.objects.get(symbol=symbol), original)
 
     @time_machine.travel(START + 2 * DAY, tick=False)
     def test_failed_full_day_retry_preserves_original_files_and_candles(self):
@@ -439,7 +512,12 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             api(original.symbol, START, end, retry=True)
         assert_preserved()
 
-        self.candles.return_value = complete
+        self.candles.return_value = self.reference(*range(0, 1440, 60), 1380, span=DAY)
+        pages.return_value = (
+            [self._binance_row(23, uid, archive=False) for uid in (25, 24)],
+            True,
+            None,
+        )
         with (
             self.captureOnCommitCallbacks(execute=True),
             patch.object(storage, "save", side_effect=OSError("upload failed")),
@@ -1002,7 +1080,7 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         )
 
     @time_machine.travel(START + 2 * DAY, tick=False)
-    def test_empty_archive_minutes_need_independent_confirmation(self):
+    def test_empty_archive_and_rest_retries_report_once_and_keep_both_minutes(self):
         symbol = self.get_symbol(exchange=Exchange.BINANCE)
         failed, stale = TradeData.write(
             symbol,
@@ -1011,8 +1089,8 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             self.reference(),
             raw_trades=self.trades(0, 1).assign(uid=[1, 2]),
         )
-        # The archive has no fills in the requested minutes. Only the second
-        # minute is confirmed quiet by the last reference refresh.
+        # The archive has no fills in the requested minutes. Even a later
+        # zero candle for the second minute cannot displace saved fills.
         archive = pd.DataFrame([self._binance_row(1, 3)])
         with (
             patch.object(
@@ -1027,16 +1105,14 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             patch.object(
                 BinanceTradesREST, "iter_api", return_value=([], True, None)
             ) as fetch,
+            self.assertLogs("quant_tick", level="ERROR") as reports,
         ):
             api(symbol, START, START + 2 * MINUTE, retry=True)
+        self.assertEqual(len(reports.records), 1)
+        self.assertEqual(reports.records[0].affected_minutes, 2)
         fetch.assert_called_once()
         self.assertEqual(fetch.call_args.args[0], START)
-        kept, quiet = TradeData.objects.filter(symbol=symbol)
-        self.assertEqual(kept, failed)
-        self.assertIs(kept.ok, False)
-        self.assertNotEqual(quiet, stale)
-        self.assertIs(quiet.ok, True)
-        self.assertIsNone(quiet.json_data)
+        self.assertEqual(list(TradeData.objects.filter(symbol=symbol)), [failed, stale])
 
     @time_machine.travel(START + 2 * DAY, tick=False)
     def test_phoenix_keeps_failed_fills_and_writes_all_uncovered_minutes(self):
@@ -1253,7 +1329,7 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(saved.ok)
         self.assertEqual(saved.get_data_frame(FileData.RAW).price.tolist(), [101, 102])
 
-    def test_bitfinex_checks_omitted_active_minutes_before_removing_fills(self):
+    def test_bitfinex_keeps_fills_when_both_candles_and_trades_omit_a_minute(self):
         symbol = self.get_symbol(exchange=Exchange.BITFINEX, api_symbol="tBTCUSD")
         original = self.store(self.trades(0, 1, 2), symbol=symbol)
         ref = self.reference(0, 2, 2).drop(columns="trades")
@@ -1263,16 +1339,22 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             "fetch_rest_data_frame",
             side_effect=[self.trades(1, 2, 2), self.trades(2, 2)],
         ) as fetch:
-            api(symbol, START, START + HOUR, retry=True)
+            with self.assertNoLogs("quant_tick", level="ERROR"):
+                api(symbol, START, START + HOUR, retry=True)
             self.assertEqual(TradeData.objects.get(symbol=symbol), original)
-            api(symbol, START, START + HOUR, retry=True)
+            with self.assertLogs("quant_tick", level="ERROR") as reports:
+                api(symbol, START, START + HOUR, retry=True)
+        self.assertEqual(
+            reports.records[0].example_minute, (START + MINUTE).isoformat()
+        )
         self.assertEqual(
             fetch.call_args_list, [call(START + MINUTE, START + 3 * MINUTE)] * 2
         )
         saved = TradeData.objects.get(symbol=symbol)
-        self.assertTrue(saved.ok)
+        self.assertEqual(saved, original)
+        self.assertFalse(saved.ok)
         self.assertEqual(
-            saved.get_data_frame(FileData.RAW).price.tolist(), [100, 102, 102]
+            saved.get_data_frame(FileData.RAW).price.tolist(), [100, 101, 102]
         )
 
     def test_deribit_replaces_the_same_minutes_in_all_enabled_files(self):
@@ -1401,18 +1483,25 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         self.assertTrue(saved.ok)
         self.assertEqual(saved.uid, self.fetch.return_value.uid.iloc[0])
 
-    def test_empty_phoenix_reply_needs_an_explicit_zero_count(self):
-        saved = self.store(self.trades(0))
+    def test_empty_phoenix_reply_preserves_trades_if_reporting_fails(self):
+        fill = self.trades(0).assign(volume=Decimal(0), notional=Decimal(0))
+        saved = self.store(fill)
         self.fetch.return_value = pd.DataFrame()
         self.candles.return_value = self.reference().drop(columns="trades")
-        api(self.symbol, START, START + HOUR, retry=True)
+        with self.assertNoLogs("quant_tick", level="ERROR"):
+            api(self.symbol, START, START + HOUR, retry=True)
+        self.fetch.assert_not_called()
         self.assertEqual(TradeData.objects.get().pk, saved.pk)
         self.candles.return_value = self.reference()
-        api(self.symbol, START, START + HOUR, retry=True)
+        with patch(
+            "quant_tick.services.trade_retries.logger.error",
+            side_effect=RuntimeError("offline"),
+        ) as report:
+            api(self.symbol, START, START + HOUR, retry=True)
+        report.assert_called_once()
         current = TradeData.objects.get()
-        self.assertTrue(current.ok)
-        self.assertFalse(current.raw_data)
-        self.assertEqual(current.uid, "")
+        self.assertEqual(current, saved)
+        self.assertIs(current.ok, False)
 
     def test_phoenix_rechecks_missing_count_even_when_both_quantities_are_zero(self):
         minute = START + 15 * MINUTE

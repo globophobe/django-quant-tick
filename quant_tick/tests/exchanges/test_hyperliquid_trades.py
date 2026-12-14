@@ -620,13 +620,27 @@ class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
 
     def test_empty_vendor_response_leaves_missing_history_available_for_next_pass(self):
         with patch(
-            "quant_tick.exchanges.quicknode.trades.iter_trades",
-            return_value=[],
+            "quant_tick.exchanges.quicknode.trades.iter_trades", return_value=[]
         ) as request:
-            api(self.symbol, self.start, self.end)
+            with self.assertNoLogs("quant_tick", level="ERROR"):
+                api(self.symbol, self.start, self.end)
+                api(self.symbol, self.start, self.end, retry=True)
             self.assertFalse(TradeData.objects.filter(symbol=self.symbol).exists())
-            api(self.symbol, self.start, self.end)
-        self.assertEqual(request.call_count, 2)
+            (original,) = TradeData.write(
+                self.symbol,
+                self.start,
+                self.start + timedelta(minutes=1),
+                self.candles,
+                raw_trades=self.get_raw(
+                    self.start, price=Decimal(100), notional=Decimal(2)
+                ),
+            )
+            with self.assertLogs("quant_tick", level="ERROR") as reports:
+                api(self.symbol, self.start, self.end, retry=True)
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(len(reports.records), 1)
+        self.assertEqual(reports.records[0].affected_minutes, 1)
+        self.assertEqual(TradeData.objects.get(symbol=self.symbol), original)
 
     def test_provider_failure_preserves_native_progress_and_leaves_gap_retryable(self):
         self.websocket_minute(0)

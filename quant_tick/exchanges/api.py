@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from django.db import transaction
 from pandas import DataFrame
 
-from quant_tick.constants import Exchange, SymbolType, TradeDataRetry
+from quant_tick.constants import Exchange, Frequency, SymbolType, TradeDataRetry
 from quant_tick.controllers.s3 import get_archive_followup_start
 from quant_tick.lib import (
     get_complete_interval_end,
@@ -15,7 +15,11 @@ from quant_tick.lib import (
 )
 from quant_tick.models import ExchangeCandleData, FundingData, Symbol, TradeData
 from quant_tick.services.exchange_candles import ExchangeCandlePlanner
-from quant_tick.services.trade_retries import DailyReplacement, retry_windows
+from quant_tick.services.trade_retries import (
+    DailyReplacement,
+    report_empty_retries,
+    retry_windows,
+)
 
 from .binance import binance_candles, binance_trades
 from .binance.controllers import BinanceTradesREST, BinanceTradesS3
@@ -189,9 +193,6 @@ def api(
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
     """Collect trades and revalidate fully requested hours and days on retry."""
-    preserve_minutes = bool(retry) and (
-        symbol.exchange in RETRY_ARCHIVES or symbol.exchange == Exchange.PHOENIX
-    )
 
     def on_data_frame(
         symbol: Symbol,
@@ -203,8 +204,15 @@ def api(
         raw_trades: DataFrame | None = None,
         aggregated_trades: DataFrame | None = None,
         filtered_trades: DataFrame | None = None,
+        report_only: bool = False,
     ) -> None:
         """Treat trades as raw only when the adapter supplies no named frames."""
+        if report_only:
+            rows = TradeData.objects.overlapping(
+                symbol, timestamp_from, timestamp_to, Frequency.MINUTE
+            )
+            empty_retries.update(row.timestamp for row in rows if row.has_trades)
+            return
         if raw_trades is None and aggregated_trades is None and filtered_trades is None:
             raw_trades = trades
         TradeData.write(
@@ -216,38 +224,41 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
-            preserve_minutes=preserve_minutes,
+            preserve_minutes=bool(retry),
+            empty_retries=empty_retries if retry else None,
             stage=replacement.stage_for(timestamp_from, timestamp_to)
             if replacement
             else None,
             assert_lease_owned=assert_lease_owned,
         )
 
-    windows = (
-        retry_windows(
-            symbol,
-            timestamp_from,
-            timestamp_to,
-            retry,
-            get_source=_retry_source,
-            archive=RETRY_ARCHIVES.get(symbol.exchange),
-            assert_lease_owned=assert_lease_owned,
+    with report_empty_retries(symbol) as empty_retries:
+        windows = (
+            retry_windows(
+                symbol,
+                timestamp_from,
+                timestamp_to,
+                retry,
+                get_source=_retry_source,
+                archive=RETRY_ARCHIVES.get(symbol.exchange),
+                assert_lease_owned=assert_lease_owned,
+                empty_retries=empty_retries,
+            )
+            if retry
+            else [(timestamp_from, timestamp_to, None)]
         )
-        if retry
-        else [(timestamp_from, timestamp_to, None)]
-    )
-    for start, end, replacement in windows:
-        trades_api(
-            symbol=symbol,
-            timestamp_from=start,
-            timestamp_to=end,
-            on_data_frame=on_data_frame,
-            retry=retry,
-            verbose=verbose,
-            staged=replacement,
-        )
-        if replacement is not None:
-            replacement.commit()
+        for start, end, replacement in windows:
+            trades_api(
+                symbol=symbol,
+                timestamp_from=start,
+                timestamp_to=end,
+                on_data_frame=on_data_frame,
+                retry=retry,
+                verbose=verbose,
+                staged=replacement,
+            )
+            if replacement is not None:
+                replacement.commit(empty_retries)
 
 
 def trades_api(

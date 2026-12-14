@@ -263,6 +263,11 @@ class TradeData(AbstractDataStorage):
                 return file_data
         return None
 
+    @property
+    def has_trades(self) -> bool:
+        """Stored observations include zero-quantity fills and summary-only rows."""
+        return bool(self.json_data or self.uid or self.get_candle_source_data())
+
     @classmethod
     def write(
         cls,
@@ -276,6 +281,7 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
         protect_empty: bool = False,
         preserve_minutes: bool = False,
+        empty_retries: set[datetime.datetime] | None = None,
         stage: Callable[["TradeData"], None] | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
     ) -> list["TradeData"]:
@@ -285,6 +291,7 @@ class TradeData(AbstractDataStorage):
         hour or day forms one partition. Other ranges split into minutes.
         With preserve_minutes, a full hour containing minute rows keeps
         independent validation and replacement decisions for each minute.
+        Collectors can record missing populated minutes in empty_retries.
 
         Each partition write and its invalidation share a transaction. Unless
         the caller wraps the range in a transaction, earlier writes can
@@ -292,7 +299,7 @@ class TradeData(AbstractDataStorage):
 
         A write removes whole overlapping partitions. When retrying compacted
         history, request the entire affected hour or day. Collectors set
-        protect_empty to skip empty replacements without evidence of inactivity.
+        protect_empty to keep saved observations on empty responses.
         Unverified Phoenix fills cannot displace existing observations.
         Retries can stage encoded rows for atomic replacement.
         """
@@ -322,6 +329,7 @@ class TradeData(AbstractDataStorage):
                 candles,
                 trades,
                 protect_empty=protect_empty,
+                empty_retries=empty_retries,
                 stage=stage,
                 assert_lease_owned=assert_lease_owned,
             )
@@ -469,25 +477,18 @@ class TradeData(AbstractDataStorage):
             or has_timestamps(start, end, candles.index)
         )
 
-    @classmethod
-    def _can_store_empty(cls, symbol, start, end, frequency, candles):
-        existing = cls.objects.overlapping(
-            symbol, start, end, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
-        )
-        # Phoenix may report zero-quantity fills. Preserve an existing failed
-        # empty minute until an explicit zero count resolves it.
-        if symbol.exchange != Exchange.PHOENIX:
-            existing = existing.exclude(
-                json_data__isnull=True,
-                raw_data="",
-                aggregated_data="",
-                filtered_data="",
-                uid="",
-            )
-        widest = existing.aggregate(widest=models.Max("frequency"))["widest"]
-        if widest is None:
-            return True
-        return widest <= frequency and cls._verified_empty(symbol, start, end, candles)
+    @staticmethod
+    def can_store_empty(existing, frequency, empty_retries):
+        """Keep populated rows, even when a new candle also reports zero trades."""
+        allowed = True
+        for row in existing:
+            if row.has_trades:
+                if empty_retries is not None and row.frequency == Frequency.MINUTE:
+                    empty_retries.add(row.timestamp)
+                allowed = False
+            elif row.frequency > frequency:
+                allowed = False
+        return allowed
 
     @classmethod
     def write_partition(
@@ -503,6 +504,7 @@ class TradeData(AbstractDataStorage):
         source_uid: str | None = None,
         compacted: bool = False,
         protect_empty: bool = False,
+        empty_retries: set[datetime.datetime] | None = None,
         stage: Callable[["TradeData"], None] | None = None,
     ) -> "TradeData | None":
         """Replace one complete partition, including dependent candle invalidation.
@@ -550,36 +552,24 @@ class TradeData(AbstractDataStorage):
             return None
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
-                # Minute retries and summary-only history bypass selective
-                # repair. Keep the old partition until the new fills verify.
-                if (
-                    unverified_phoenix
-                    and cls.objects.overlapping(
+                if (protect_empty and frame.empty) or unverified_phoenix:
+                    existing = cls.objects.overlapping(
                         symbol,
                         timestamp_from,
                         timestamp_to,
                         (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-                    ).exists()
-                ):
-                    logger.warning(
-                        "Keeping saved Phoenix trades for %s at %s",
-                        symbol,
-                        timestamp_from,
                     )
-                    return None
-                if (
-                    protect_empty
-                    and frame.empty
-                    and not cls._can_store_empty(
-                        symbol, timestamp_from, timestamp_to, frequency, candles
-                    )
-                ):
-                    logger.warning(
-                        "Keeping saved trades after empty fetch for %s at %s",
-                        symbol,
-                        timestamp_from,
-                    )
-                    return None
+                    if frame.empty and not cls.can_store_empty(
+                        existing, frequency, empty_retries
+                    ):
+                        return None
+                    if unverified_phoenix and existing.exists():
+                        logger.warning(
+                            "Keeping saved Phoenix trades for %s at %s",
+                            symbol,
+                            timestamp_from,
+                        )
+                        return None
                 # Evaluate adaptive warmups before replacing the original history.
                 apps.get_model("quant_tick", "Candle").invalidate_from(
                     symbol, timestamp_from, timestamp_to
