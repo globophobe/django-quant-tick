@@ -46,6 +46,25 @@ live in `demo/`.
   compaction, cleanup and retries must preserve the observations and coverage
   they claim to replace.
 
+### WebSocket collection
+
+Apply the same rules to live messages and reconnect recovery. Preserve unusual
+venue values through normalization. Check for decoding errors, missing fields,
+gaps and duplicate events separately.
+
+Trace a disputed fill from the venue message through the `go-quant-tick`
+exchange adapter, `quanttick/pipeline.go`, `quanttick/websocket_data_merge.go`
+and `quanttick/websocket_data_store.go` into Django's
+[WebSocketData](quant_tick/models/websocket.py) and
+[trade collector](quant_tick/controllers/rest.py). The Go writer rebuilds
+filtered trades from aggregates before saving the minute. When both are
+available, compare the sum of aggregate `ticks` with the sum of filtered
+`totalTicks`. Both can agree even if the collector missed a venue event.
+
+A hand-built database row tests Django's response to that input. Before
+classifying a mismatch as a production bug, show how a supported collection
+path can produce it, using code, a replay or a captured example.
+
 ## Configuration
 
 User-configured `Symbol` and `Candle` settings stay fixed after creation. These
