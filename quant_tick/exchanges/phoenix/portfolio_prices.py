@@ -44,8 +44,6 @@ def market_prices(hour, replay, assets, *, assert_lease_owned=None):
                 asset = event.get("asset_id")
                 if event["kind"] != "PricesUpdated" or asset not in assets:
                     continue
-                if event["mark"] <= 0:
-                    raise ValueError("Invalid Phoenix historical mark price")
                 row = result.setdefault(
                     asset,
                     {"ticks": event["mark"], "timestamp": clock, "slot": tx["slot"]},

@@ -159,7 +159,12 @@ class QuickNodePricesTest(SimpleTestCase):
                 prices.price_scale("BTC")
 
     def test_native_prices_share_one_observation_time_and_keep_an_absent_mid(self):
-        for mid in ("62002.5", None):
+        for mark, oracle, mid in (
+            ("62001", "62010", "62002.5"),
+            ("62001", "62010", None),
+            ("0", "-1", "0"),
+            ("-1", "0", "-2"),
+        ):
             with (
                 patch.object(native_prices, "get_current_time", return_value=START),
                 patch.object(
@@ -167,13 +172,13 @@ class QuickNodePricesTest(SimpleTestCase):
                     "post_hyperliquid_info",
                     return_value=[
                         {"universe": [{"name": "BTC"}]},
-                        [{"markPx": "62001", "oraclePx": "62010", "midPx": mid}],
+                        [{"markPx": mark, "oraclePx": oracle, "midPx": mid}],
                     ],
                 ),
             ):
                 observation = native_prices.price_context("BTC")
-            self.assertEqual(observation["mark_price"], Decimal(62001))
-            self.assertEqual(observation["oracle_price"], Decimal(62010))
+            self.assertEqual(observation["mark_price"], Decimal(mark))
+            self.assertEqual(observation["oracle_price"], Decimal(oracle))
             self.assertEqual(observation["mid_price"], Decimal(mid) if mid else None)
             self.assertEqual(observation["price_timestamp"], START)
 
@@ -697,7 +702,7 @@ class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
         self.assertEqual(stored["price_block"], mark["price_block"])
         self.assertIsNone(stored["oracle_price"])
 
-    def test_older_live_context_cannot_replace_a_newer_observation(self):
+    def test_latest_live_context_replaces_all_price_fields_together(self):
         fresh = {
             "timestamp": START,
             "mark_price": Decimal(62001),
@@ -713,17 +718,21 @@ class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
             "mid_price": Decimal(61002),
             "price_timestamp": START + pd.Timedelta(minutes=40),
         }
-        for observation in (fresh, older):
-            PerpetualStatsData.write(
-                self.symbol, 60, START, END, pd.DataFrame([observation])
-            )
-        stored = PerpetualStatsData.objects.get(timestamp=START).to_row()
-        self.assertEqual(stored["mark_price"], fresh["mark_price"])
-        self.assertEqual(stored["oracle_price"], fresh["oracle_price"])
-        self.assertIsNone(stored["mid_price"])
-        self.assertEqual(
-            pd.Timestamp(stored["price_timestamp"]), fresh["price_timestamp"]
-        )
+        for observations in ((fresh, older), (older, fresh)):
+            with self.subTest(newer_first=observations[0] is fresh):
+                PerpetualStatsData.objects.filter(symbol=self.symbol).delete()
+                for observation in observations:
+                    PerpetualStatsData.write(
+                        self.symbol, 60, START, END, pd.DataFrame([observation])
+                    )
+                stored = PerpetualStatsData.objects.get(timestamp=START).to_row()
+                self.assertEqual(stored["mark_price"], fresh["mark_price"])
+                self.assertEqual(stored["oracle_price"], fresh["oracle_price"])
+                self.assertIsNone(stored["mid_price"])
+                self.assertIsNone(stored["price_block"])
+                self.assertEqual(
+                    pd.Timestamp(stored["price_timestamp"]), fresh["price_timestamp"]
+                )
 
     def test_older_data_is_preserved_and_new_metadata_survives_export(self):
         row = collect()[0]

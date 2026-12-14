@@ -7,6 +7,7 @@ import time_machine
 from django.test import TestCase
 
 from quant_tick.constants import FileData, Frequency, SampleType
+from quant_tick.lib import aggregate_candle
 from quant_tick.models import (
     AdaptiveCandle,
     CandleCache,
@@ -63,6 +64,15 @@ class CandleGapBoundaryTest(BaseWriteTradeDataTest, TestCase):
             for exponent in (1, 2)
         ]
         next_partition = TradeData.objects.get(symbol=symbol, timestamp=next_day)
+        self.assertIsNone(candles[0].get_trade_candle(next_day, until, next_partition))
+        next_partition.json_data = {
+            "candle": aggregate_candle(
+                next_partition.get_data_frame(FileData.RAW),
+                min_volume_exponent=1,
+                min_notional_exponent=1,
+            )
+        }
+        next_partition.save(update_fields=["json_data"])
         self.assertIsNotNone(
             candles[0].get_trade_candle(next_day, until, next_partition)
         )

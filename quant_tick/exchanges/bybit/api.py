@@ -49,6 +49,8 @@ def get_bybit_result(path: str, params: dict, retry: int = 30) -> dict:
             )
             response.raise_for_status()
             payload = response.json()
+            if not isinstance(payload, dict) or type(payload.get("retCode")) is not int:
+                raise TypeError("Bybit response requires an integer retCode")
             if payload.get("retCode") == 10006 and attempt < retry:
                 try:
                     reset_ms = int(response.headers["X-Bapi-Limit-Reset-Timestamp"])
@@ -62,6 +64,8 @@ def get_bybit_result(path: str, params: dict, retry: int = 30) -> dict:
                     f"Bybit {path} error {payload.get('retCode')}: "
                     f"{payload.get('retMsg')}"
                 )
+            if not isinstance(payload.get("result"), dict):
+                raise TypeError("Bybit result must be an object")
             return payload["result"]
         except HTTPX_ERRORS:
             if attempt == retry:

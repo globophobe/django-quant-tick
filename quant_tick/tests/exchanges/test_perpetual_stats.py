@@ -253,21 +253,28 @@ class PerpetualStatsCollectionTest(BaseSymbolTest, TestCase):
             12,
         )
 
-        legacy_partial_timestamp = expected_timestamps[1]
+        missing_taker_ratio_at = expected_timestamps[1]
         PerpetualStatsData.objects.filter(
             symbol=symbol,
-            timestamp=legacy_partial_timestamp,
+            timestamp=missing_taker_ratio_at,
         ).update(taker_long_short_volume_ratio=None)
         with patch(
             "quant_tick.exchanges.perpetual_stats.perpetual_stats_api",
-            return_value=frame.loc[[legacy_partial_timestamp]],
+            return_value=frame.loc[[missing_taker_ratio_at]],
         ) as mocked:
             perpetual_stats(symbol, timestamp_from, timestamp_to)
 
         mocked.assert_called_once_with(
             symbol,
-            legacy_partial_timestamp,
-            legacy_partial_timestamp + timedelta(minutes=5),
+            missing_taker_ratio_at,
+            missing_taker_ratio_at + timedelta(minutes=5),
+        )
+        repaired = PerpetualStatsData.objects.get(
+            symbol=symbol, timestamp=missing_taker_ratio_at
+        )
+        self.assertEqual(
+            repaired.taker_long_short_volume_ratio,
+            frame.at[missing_taker_ratio_at, "taker_long_short_volume_ratio"],
         )
         self.assertEqual(
             PerpetualStatsData.objects.complete_for_exchange(

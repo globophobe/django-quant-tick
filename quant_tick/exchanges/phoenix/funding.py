@@ -22,13 +22,12 @@ def phoenix_funding(
     """Convert hourly funding percentages to fractional rates at the hourly boundary.
 
     Response timestamps are seconds; request bounds are milliseconds. Preserve
-    the raw timestamp when the hourly snapshot lands slightly after the hour.
+    the raw timestamp when the hourly snapshot lands before or after the hour.
     """
     symbol = api_symbol.strip().upper()
     rows = []
     for start, end in iter_chunks(
-        timestamp_from,
-        timestamp_to,
+        *PhoenixFunding.fetch_window(timestamp_from, timestamp_to),
         value=PhoenixFunding.interval * (FUNDING_MAX_RESULTS - 1),
     ):
         result = get_phoenix_response(
@@ -39,11 +38,20 @@ def phoenix_funding(
                 "limit": FUNDING_MAX_RESULTS,
             },
         )
-        if result["symbol"] != symbol:
+        if not isinstance(result, dict) or not isinstance(result.get("rates"), list):
+            raise TypeError("Phoenix funding must contain a rates list")
+        if result.get("symbol") != symbol:
             raise ValueError("Phoenix funding returned an unexpected market")
         if len(result["rates"]) >= FUNDING_MAX_RESULTS:
             raise ValueError("Phoenix funding window reached the response limit")
         for row in result["rates"]:
+            if any(
+                isinstance(row[key], bool)
+                for key in ("timestamp", "fundingRatePercentage")
+            ):
+                raise TypeError(
+                    "Phoenix funding timestamp and rate must be numeric, not Boolean"
+                )
             timestamp = datetime.fromtimestamp(int(row["timestamp"]), tz=UTC)
             if not start <= timestamp < end:
                 raise ValueError("Phoenix funding is outside the requested window")

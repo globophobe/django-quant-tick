@@ -1,14 +1,17 @@
+from datetime import timedelta
 from decimal import Decimal
-from typing import Literal, TypeAlias
+from enum import Enum, auto
+from typing import Literal
 
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
+MAX_CALLBACK_CANDLE_GAP = timedelta(hours=1)
 
 RETRY_INDETERMINATE = "indeterminate"
-TradeDataRetry: TypeAlias = bool | Literal["indeterminate"]
+type TradeDataRetry = bool | Literal["indeterminate"]
 
 
 # Similar to BigQuery BigNumeric
@@ -54,6 +57,12 @@ class CheckpointType(models.TextChoices):
     PHOENIX_SNAPSHOT = "phoenix_snapshot", "Phoenix snapshot"
     LIQUIDATION_EXPOSURE = "liquidation_exposure", "Liquidation exposure"
     PHOENIX_RISK_PARAMETERS = "phoenix_risk_parameters", "Phoenix risk parameters"
+
+
+class PartitionAction(Enum):
+    AGGREGATE = auto()
+    CHECKPOINT = auto()
+    SKIP = auto()
 
 
 class SampleType(models.TextChoices):

@@ -9,22 +9,17 @@ from pandas import Timestamp
 
 
 def parse_datetime(value: str, unit: str = "ns") -> datetime:
-    """Parse datetime with pandas for nanosecond accuracy."""
-    return pd.to_datetime(value, unit=unit).replace(tzinfo=UTC)
+    """Parse as UTC, preserving the instant and nanosecond precision."""
+    return pd.to_datetime(value, unit=unit, utc=True)
 
 
 def to_pydatetime(timestamp: Timestamp) -> datetime:
-    return timestamp.replace(nanosecond=0).to_pydatetime().replace(tzinfo=UTC)
+    return parse_datetime(timestamp).replace(nanosecond=0).to_pydatetime()
 
 
 def to_utc_datetime(value: object) -> datetime:
     """Normalize pandas/native timestamp values to UTC datetime."""
-    timestamp = pd.Timestamp(value)
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.tz_localize(UTC)
-    else:
-        timestamp = timestamp.tz_convert(UTC)
-    return to_pydatetime(timestamp)
+    return to_pydatetime(pd.Timestamp(value))
 
 
 def get_current_time(tzinfo: datetime_tzinfo = UTC) -> datetime:
@@ -35,7 +30,7 @@ def get_min_time(timestamp: datetime, value: str) -> datetime:
     """Floor a timestamp to the requested interval."""
     match = re.match(r"\d+(\w+)", value)
     step = match.group(1)
-    ts = pd.to_datetime(timestamp).floor(f"1{step}")
+    ts = parse_datetime(timestamp).floor(f"1{step}")
     return to_pydatetime(ts)
 
 
@@ -50,16 +45,38 @@ def get_previous_time(timestamp: datetime, value: str) -> datetime:
 def has_timestamps(
     timestamp_from: datetime, timestamp_to: datetime, existing: list[datetime]
 ) -> bool:
-    delta = timestamp_to - timestamp_from
-    expected = int(delta.total_seconds() / 60)
-    actual = len(
-        {
-            timestamp
-            for timestamp in existing
-            if timestamp_from <= timestamp < timestamp_to
-        }
+    timestamp_from = parse_datetime(timestamp_from)
+    timestamp_to = parse_datetime(timestamp_to)
+    if timestamp_from >= timestamp_to:
+        return True
+    timestamps = (
+        pd.DatetimeIndex(pd.to_datetime(existing, utc=True))
+        .as_unit("ns")
+        .unique()
+        .sort_values()
     )
-    return actual == expected
+    if timestamps.empty:
+        return False
+    start = timestamps.searchsorted(timestamp_from, side="right") - 1
+    if start < 0:
+        return False
+    timestamps = timestamps[start : timestamps.searchsorted(timestamp_to)]
+    minute = pd.Timedelta(minutes=1)
+    return bool(
+        len(timestamps)
+        and timestamps[-1] + minute >= timestamp_to
+        and (timestamps[1:] - timestamps[:-1] <= minute).all()
+    )
+
+
+def get_overlapping_opens(opening, closing, frequency):
+    """Yield aligned bucket opens overlapping an exclusive native interval."""
+    duration = frequency * 60_000_000_000
+    start = pd.Timestamp(opening).value // duration * duration
+    return (
+        pd.Timestamp(value, tz="UTC")
+        for value in range(start, pd.Timestamp(closing).value, duration)
+    )
 
 
 def timestamp_to_inclusive(
@@ -143,10 +160,15 @@ def get_interval_inclusive_end(
     return ts_to if timestamp_from <= ts_to else timestamp_to
 
 
-def get_complete_interval_end(timestamp_to: datetime, value: str | int) -> datetime:
-    """Floor an end timestamp to the last complete fixed interval boundary."""
+def get_complete_interval_end(
+    timestamp_to: datetime, value: str | int, *, offset_minutes: int = 0
+) -> datetime:
+    """Floor the end on a fixed grid, with an optional offset from the Unix epoch."""
     minutes = parse_fixed_resolution_minutes(value)
-    return to_pydatetime(pd.Timestamp(timestamp_to).floor(f"{minutes}min"))
+    offset = pd.Timedelta(minutes=offset_minutes)
+    return to_pydatetime(
+        (parse_datetime(timestamp_to) - offset).floor(f"{minutes}min") + offset
+    )
 
 
 def get_interval_limit(
@@ -188,8 +210,8 @@ def parse_period_from_to(
         date_to = tomorrow
     time_to = time.fromisoformat(time_to) if time_to else time.min
     # UTC, please.
-    timestamp_from = datetime.combine(date_from, time_from).replace(tzinfo=UTC)
-    timestamp_to = datetime.combine(date_to, time_to).replace(tzinfo=UTC)
+    timestamp_from = to_utc_datetime(datetime.combine(date_from, time_from))
+    timestamp_to = to_utc_datetime(datetime.combine(date_to, time_to))
     # Sane defaults.
     timestamp_to = get_min_time(now, "1min") if timestamp_to >= now else timestamp_to
     timestamp_from = min(timestamp_from, timestamp_to)
@@ -215,9 +237,10 @@ def get_existing(values: list) -> list[datetime]:
     for item in values:
         timestamp = item["timestamp"]
         frequency = item["frequency"]
-        result += [
-            timestamp + pd.Timedelta(f"{index}min") for index in range(frequency)
-        ]
+        if frequency == 1:
+            result.append(timestamp)
+        else:
+            result.extend(pd.date_range(timestamp, periods=frequency, freq="min"))
     return sorted(result)
 
 

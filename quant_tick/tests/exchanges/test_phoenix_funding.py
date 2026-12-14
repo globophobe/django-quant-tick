@@ -57,7 +57,14 @@ class PhoenixFundingTest(SimpleTestCase):
         self.assertFalse(result.iloc[1].timestamp_anomaly)
         params = [item.args[1] for item in response.call_args_list]
         self.assertEqual(params[0]["endTime"] + 1, params[1]["startTime"])
-        self.assertEqual(params[1]["endTime"], int(end.timestamp() * 1000) - 1)
+        self.assertEqual(
+            params[0]["startTime"],
+            int((start - timedelta(minutes=30)).timestamp() * 1000),
+        )
+        self.assertEqual(
+            params[1]["endTime"],
+            int((end - timedelta(minutes=30)).timestamp() * 1000) - 1,
+        )
 
     def test_saturated_window_is_not_silently_truncated(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)

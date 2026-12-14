@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+import pandas as pd
 from django.test import SimpleTestCase, TestCase
 
 from quant_tick.constants import Exchange, SymbolType
@@ -63,6 +64,45 @@ class PhoenixCandleTest(SimpleTestCase):
             self.assertEqual(row.volume, Decimal("20.2"))
             self.assertEqual(row.trades, 4)
 
+    def test_resampling_preserves_unknown_metrics_and_endpoint_prices(self):
+        rows = [candle(self.start + timedelta(minutes=i), i) for i in range(2)]
+        for row in rows:
+            row.pop("volumeQuote")
+        rows[0].pop("volume")
+        rows[0].pop("markOpen")
+        rows[0].pop("markHigh")
+        rows[1].pop("markClose")
+        with patch(
+            "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+            return_value=rows,
+        ):
+            result = phoenix_candles(
+                "BTC", self.start, self.start + timedelta(minutes=2), "2m"
+            )
+        for field in ("volume", "notional", "mark_open", "mark_high", "mark_close"):
+            self.assertTrue(pd.isna(result.iloc[0][field]), (field, result))
+        self.assertEqual(result.iloc[0].mark_low, 199)
+        self.assertEqual(result.iloc[0].open, 100)
+
+    def test_large_text_count_remains_exact_next_to_missing_count(self):
+        rows = [candle(self.start + timedelta(minutes=i)) for i in range(2)]
+        count = 9007199254740993
+        rows[0]["tradeCount"] = str(count)
+        rows[1].pop("tradeCount")
+        with patch(
+            "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+            return_value=rows,
+        ):
+            native = phoenix_candles(
+                "BTC", self.start, self.start + timedelta(minutes=2)
+            )
+            aggregated = phoenix_candles(
+                "BTC", self.start, self.start + timedelta(minutes=2), "2m"
+            )
+        self.assertEqual(int(native.iloc[0].trades), count)
+        self.assertTrue(pd.isna(native.iloc[1].trades))
+        self.assertTrue(pd.isna(aggregated.iloc[0].trades))
+
     def test_chunks_respect_inclusive_api_end_and_discard_unfinished_tail(self):
         end = self.start + timedelta(minutes=3, seconds=30)
         with (
@@ -72,19 +112,25 @@ class PhoenixCandleTest(SimpleTestCase):
                 side_effect=[
                     [
                         candle(self.start + timedelta(minutes=minute))
-                        for minute in (0, 1)
+                        for minute in (-1, 0, 1)
                     ],
                     [
                         candle(self.start + timedelta(minutes=minute))
-                        for minute in (2, 3)
+                        for minute in (1, 2, 3)
                     ],
                 ],
             ) as response,
         ):
-            result = phoenix_candles("BTC", self.start, end)
-        self.assertEqual(len(result), 3)
+            result = phoenix_candles("BTC", self.start + timedelta(seconds=30), end)
+        self.assertEqual(
+            list(result.index), [self.start + timedelta(minutes=i) for i in (1, 2)]
+        )
         params = [item.args[1] for item in response.call_args_list]
-        self.assertEqual(params[0]["endTime"] + 1, params[1]["startTime"])
+        self.assertEqual(
+            params[0]["startTime"], int(self.start.timestamp() * 1000) - 60_000
+        )
+        self.assertEqual(params[0]["endTime"] + 1, params[1]["startTime"] + 60_000)
+        self.assertTrue(all(p["endTime"] - p["startTime"] < 3 * 60_000 for p in params))
         self.assertEqual(params[1]["endTime"], int(end.timestamp() * 1000) - 1)
         self.assertTrue(all(item["enableExternalSource"] == "false" for item in params))
 
@@ -100,6 +146,47 @@ class PhoenixCandleTest(SimpleTestCase):
 
 
 class PhoenixCandleCollectionTest(TestCase):
+    def test_append_and_retry_keep_closed_candles_consistent(self):
+        start = datetime(2026, 11, 1, tzinfo=UTC)
+        hour = timedelta(hours=1)
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            exchange_candle_resolution="1h",
+        )
+        history = [candle(start + i * hour, i) for i in range(-1, 3)]
+
+        def response(path, params):
+            rows = [
+                row
+                for row in history
+                if params["startTime"] <= row["time"] <= params["endTime"]
+            ]
+            # Phoenix prices the first candle differently without the prior close.
+            rows[0] = rows[0] | {"open": rows[0]["low"]}
+            return rows
+
+        def collect(first, stop, *, retry=False):
+            exchange_candles(
+                symbol, start + first * hour, start + stop * hour, retry=retry
+            )
+            return list(
+                ExchangeCandleData.objects.filter(symbol=symbol).values_list(
+                    "timestamp", "open"
+                )
+            )
+
+        expected = [(start + i * hour, 100 + i) for i in range(3)]
+        with patch(
+            "quant_tick.exchanges.phoenix.candles.get_phoenix_response",
+            side_effect=response,
+        ):
+            self.assertEqual(collect(0, 2), expected[:2])
+            self.assertEqual(collect(0, 3), expected)
+            self.assertEqual(collect(1, 2, retry=True), expected)
+            self.assertEqual(collect(0, 3, retry=True), expected)
+
     def test_dispatch_persists_units_and_mark_prices(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         symbol = Symbol.objects.create(

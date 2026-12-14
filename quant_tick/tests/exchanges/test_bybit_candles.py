@@ -98,6 +98,28 @@ class BybitCandleTest(SimpleTestCase):
     def test_8h_uses_4h_source_resolution(self):
         self.assertEqual(get_bybit_fetch_resolution("8h"), (480, 240, "240"))
 
+    def test_two_week_candles_use_daily_source_on_the_target_grid(self):
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        for category in ("spot", "linear", "inverse"):
+            with self.subTest(category=category):
+                rows = [candle(start + timedelta(days=i)) for i in range(14)]
+                with patch(
+                    "quant_tick.exchanges.bybit.candles.get_bybit_candle_response",
+                    return_value={"list": rows[::-1]},
+                ) as response:
+                    result = bybit_candles(
+                        "BTCUSDT",
+                        start,
+                        start + timedelta(days=14),
+                        "14d",
+                        category=category,
+                    )
+                self.assertEqual(response.call_args.args[3], "D")
+                self.assertEqual(list(result.index), [start])
+                self.assertEqual(
+                    result.iloc[0].notional, 1400 if category == "inverse" else 14
+                )
+
     def test_bybit_candles_passes_explicit_category(self):
         timestamp_from = datetime(2026, 7, 23, tzinfo=UTC)
         with patch("quant_tick.exchanges.bybit.candles.fetch_bybit_candles") as fetch:

@@ -6,7 +6,7 @@ from .api import normalize_coin, post_hyperliquid_info
 
 
 def price_context(api_symbol):
-    """Sample the public mark, oracle and mid together at receipt time."""
+    """Preserve reported mark, oracle and mid together at receipt time."""
     coin = normalize_coin(api_symbol)
     payload = {"type": "metaAndAssetCtxs"}
     if ":" in coin:
@@ -35,7 +35,7 @@ def price_context(api_symbol):
         if value is None:
             if key != "midPx":
                 raise ValueError("Hyperliquid omitted a reference price")
-        elif not value.is_finite() or value <= 0:
+        elif not value.is_finite():
             raise ValueError("Hyperliquid returned an invalid reference price")
         prices[name] = value
     return {**prices, "price_timestamp": observed, "price_block": None}

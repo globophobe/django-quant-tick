@@ -7,7 +7,11 @@ from quant_tick.storage import (
 
 
 class Command(BaseTradeDataCommand):
-    help = "Clean storage, and decrease storage frequency."
+    help = (
+        "Remove redundant trade partitions, rows with missing files and "
+        "files no longer referenced by stored trades. Avoid overlap with "
+        "other writers to the same data, including scheduled jobs."
+    )
 
     def handle(self, *args, **options) -> None:
         kwargs = super().handle(*args, **options)

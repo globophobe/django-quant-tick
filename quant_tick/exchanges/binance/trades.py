@@ -24,27 +24,12 @@ def get_binance_trades_pagination_id(
     last_data: list | None = None,
     data: list | None = None,
 ) -> int | None:
-    data = data or []
-    # Like bybit, binance pagination feels like an IQ test.
-    if len(data):
-        last_trade = data[-1]
-        last_id = last_trade["id"]
-        pagination_id = last_id - len(data)
-        # Is it the last_id? If so, stop_iteration
-        if last_id == 1:
-            return None
-        # Is data fetched same as previous?
-        if (
-            len(data) == TRADE_MAX_RESULTS
-            and last_data
-            and last_id == last_data[-1]["id"]
-        ):
-            return None
-        # Calculated pagination_id will be negative if remaining trades is
-        # less than TRADE_MAX_RESULTS.
-        if pagination_id <= 0:
-            return 1
-        return pagination_id
+    if not data:
+        return None
+    oldest_id = int(data[-1]["id"])
+    if oldest_id == 1:
+        return None
+    return max(1, oldest_id - len(data))
 
 
 def get_binance_trades_timestamp(trade: dict) -> datetime:

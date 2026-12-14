@@ -6,10 +6,12 @@ from unittest.mock import Mock, patch
 import httpx2
 import pandas as pd
 import time_machine
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
-from quant_tick.constants import RETRY_INDETERMINATE, SymbolType
+from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
+from quant_tick.exchanges.api import api
 from quant_tick.exchanges.binance.api import get_binance_api_response
+from quant_tick.exchanges.binance.candles import fetch_binance_format_candles
 from quant_tick.exchanges.binance_futures.controllers import (
     BinanceFuturesTradesREST,
     BinanceFuturesTradesS3,
@@ -21,6 +23,30 @@ from quant_tick.exchanges.binance_futures.trades import (
     get_binance_futures_trades,
 )
 from quant_tick.lib import volume_filter_with_time_window
+from quant_tick.models import TradeData, WebSocketData
+
+from ..base import BaseWriteTradeDataTest
+
+TRADE_URL = "https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000"
+
+
+def trade_page(first_id, timestamp):
+    return httpx2.Response(
+        200,
+        request=httpx2.Request("GET", TRADE_URL),
+        json=[
+            {
+                "a": first_id + index,
+                "p": "100",
+                "q": "1",
+                "f": first_id + index,
+                "l": first_id + index,
+                "T": int(timestamp.timestamp() * 1000) + index,
+                "m": False,
+            }
+            for index in range(1000)
+        ],
+    )
 
 
 class BinanceFuturesTradesTest(SimpleTestCase):
@@ -43,7 +69,7 @@ class BinanceFuturesTradesTest(SimpleTestCase):
 
         self.assertEqual(
             mocked.call_args.args[0],
-            "https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000",
+            TRADE_URL,
         )
         self.assertEqual(mocked.call_args.kwargs["pagination_id"], 123)
         self.assertEqual(
@@ -70,38 +96,22 @@ class BinanceFuturesTradesTest(SimpleTestCase):
             (start + timedelta(hours=hour), start + timedelta(hours=hour + 1))
             for hour in (3, 1, 0)
         ]
-        url = "https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000"
-
-        def page(first_id, timestamp):
-            return httpx2.Response(
-                200,
-                request=httpx2.Request("GET", url),
-                json=[
-                    {
-                        "a": first_id + index,
-                        "p": "100",
-                        "q": "1",
-                        "f": first_id + index,
-                        "l": first_id + index,
-                        "T": int(timestamp.timestamp() * 1000) + index,
-                        "m": False,
-                    }
-                    for index in range(1000)
-                ],
-            )
-
         for retry in (False, True, RETRY_INDETERMINATE):
             for partial in (False, True):
                 with self.subTest(retry=retry, partial=partial):
-                    responses = [page(3000, windows[0][0])]
+                    # Read past the first window's inclusive start before saving it.
+                    responses = [
+                        trade_page(3000, windows[0][0]),
+                        trade_page(2000, windows[0][0] - timedelta(seconds=1)),
+                    ]
                     if partial:
                         responses.append(
-                            page(1000, windows[1][0] + timedelta(minutes=30))
+                            trade_page(1000, windows[1][0] + timedelta(minutes=30))
                         )
                     responses.append(
                         httpx2.Response(
                             400,
-                            request=httpx2.Request("GET", url),
+                            request=httpx2.Request("GET", TRADE_URL),
                             json={
                                 "code": -4166,
                                 "msg": "Search window is restricted to recent 2 days only.",
@@ -359,6 +369,7 @@ class BinanceFuturesTradesTest(SimpleTestCase):
         cutoff = datetime(2026, 7, 21, tzinfo=UTC)
         old_start = datetime(2019, 12, 30, tzinfo=UTC)
         recent_start = timestamp_to - timedelta(days=2)
+        snapshot = {recent_start: object()}
         symbol = self.get_symbol()
         data_frame = pd.DataFrame([{"uid": "1"}])
         candles = pd.DataFrame([])
@@ -390,7 +401,7 @@ class BinanceFuturesTradesTest(SimpleTestCase):
                     calls.append("archive")
                 )
                 rest.return_value.get_websocket_rows.side_effect = (
-                    lambda *args, calls=calls: calls.append("capture") or {}
+                    lambda *args, calls=calls: calls.append("capture") or snapshot
                 )
                 rest.return_value.collect_websocket.side_effect = (
                     lambda calls=calls, **kwargs: calls.append("validate")
@@ -421,8 +432,15 @@ class BinanceFuturesTradesTest(SimpleTestCase):
                         if retry is True
                         else ["capture", "validate", "archive", "rest"],
                     )
+                    if retry is not True:
+                        rest.return_value.get_websocket_rows.assert_called_once_with(
+                            expected_start, end
+                        )
+                        rest.return_value.collect_websocket.assert_called_once_with(
+                            websocket_rows=snapshot
+                        )
                     rest.return_value.main.assert_called_once_with(
-                        websocket_rows=None if retry is True else {}
+                        websocket_rows=None if retry is True else snapshot
                     )
                     kwargs["timestamp_from"] = expected_start
                     rest.assert_called_once_with(symbol, **kwargs)
@@ -435,3 +453,134 @@ class BinanceFuturesTradesTest(SimpleTestCase):
                     candles,
                     aggregated_trades=data_frame,
                 )
+
+
+class BinanceFuturesRetryTest(BaseWriteTradeDataTest, TestCase):
+    @time_machine.travel(datetime(2026, 7, 28, 12, 3, tzinfo=UTC), tick=False)
+    def test_late_websocket_minute_preserves_rest_aggregate_counts(self):
+        start = datetime(2026, 7, 28, 12, tzinfo=UTC)
+        middle = start + timedelta(minutes=1)
+        end = middle + timedelta(minutes=1)
+        rows = [
+            {
+                "a": uid,
+                "p": "100",
+                "q": "1",
+                "m": False,
+                "f": first,
+                "l": last,
+                "T": int(at.timestamp() * 1000),
+            }
+            for uid, at, first, last in (
+                (102, middle, 219, 222),
+                (101, start, 200, 218),
+            )
+        ]
+        klines = [
+            [row["T"], "100", "100", "100", "100", "1", row["T"] + 59999, "100", count]
+            for row, count in zip(rows, (4, 19), strict=True)
+        ]
+        candles = fetch_binance_format_candles(
+            "BTCUSDT",
+            start,
+            end,
+            interval="1m",
+            symbol_type=SymbolType.PERPETUAL,
+            get_response=lambda *args, **kwargs: klines,
+        )
+        self.assertEqual(candles.trades.tolist(), [19, 4])
+        for mixed in (False, True):
+            symbol = self.get_symbol(
+                exchange=Exchange.BINANCE_FUTURES,
+                api_symbol="BTCUSDT",
+                symbol_type=SymbolType.PERPETUAL,
+                save_raw=False,
+                save_aggregated=True,
+                significant_trade_filter=1000,
+            )
+
+            def download(date, mixed=mixed, symbol=symbol):
+                if mixed:
+                    WebSocketData.objects.create(
+                        exchange=symbol.exchange,
+                        api_symbol=symbol.api_symbol,
+                        timestamp=middle,
+                        significant_trade_filter=1000,
+                        aggregated_trades=[
+                            {
+                                "uid": "102",
+                                "timestamp": middle.isoformat(),
+                                "nanoseconds": 0,
+                                "price": "100",
+                                "volume": "100",
+                                "notional": "1",
+                                "ticks": 4,
+                                "tickRule": 1,
+                            }
+                        ],
+                    )
+
+            with (
+                self.subTest(mixed=mixed),
+                patch.object(
+                    BinanceFuturesTradesS3,
+                    "get_data_frame_chunks",
+                    side_effect=download,
+                ),
+                patch.object(
+                    BinanceFuturesTradesREST, "get_candles", return_value=candles
+                ),
+                patch.object(
+                    BinanceFuturesTradesREST,
+                    "iter_api",
+                    return_value=(rows[-1:] if mixed else rows, True, None),
+                ),
+            ):
+                api(symbol, start, end)
+                saved = list(TradeData.objects.filter(symbol=symbol))
+                self.assertEqual([row.ok for row in saved], [True, True])
+                self.assertEqual(
+                    [row.json_data["candle"]["ticks"] for row in saved], [19, 4]
+                )
+                for field, column in (
+                    (FileData.AGGREGATED, "ticks"),
+                    (FileData.FILTERED, "totalTicks"),
+                ):
+                    self.assertEqual(
+                        [row.get_data_frame(field)[column].sum() for row in saved],
+                        [19, 4],
+                    )
+
+    @time_machine.travel(datetime(2026, 7, 28, 12, 2, tzinfo=UTC), tick=False)
+    def test_repeated_full_page_preserves_stored_trades(self):
+        start = datetime(2026, 7, 28, 12, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        symbol = self.get_symbol(
+            exchange=Exchange.BINANCE_FUTURES,
+            api_symbol="BTCUSDT",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=False,
+            save_aggregated=True,
+        )
+        latest = trade_page(1000, start + timedelta(seconds=1))
+        with (
+            patch.object(
+                BinanceFuturesTradesS3, "get_data_frame_chunks", return_value=None
+            ),
+            patch.object(
+                BinanceFuturesTradesREST, "get_candles", return_value=pd.DataFrame()
+            ),
+            patch("quant_tick.controllers.rest.time.sleep"),
+            patch("quant_tick.exchanges.binance.api.httpx2.get") as fetch,
+        ):
+            fetch.side_effect = [latest, trade_page(0, start)]
+            api(symbol, start, end)
+            saved = TradeData.objects.get(symbol=symbol)
+            self.assertIsNone(saved.ok)
+
+            fetch.side_effect = [latest, latest]
+            with self.assertRaisesRegex(ValueError, "cursor did not advance"):
+                api(symbol, start, end, retry=RETRY_INDETERMINATE)
+
+        saved.refresh_from_db()
+        self.assertEqual(len(saved.get_data_frame(FileData.AGGREGATED)), 2000)

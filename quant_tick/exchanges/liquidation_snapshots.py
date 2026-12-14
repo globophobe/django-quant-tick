@@ -6,6 +6,8 @@ explicitly label the earliest recorded settings as a historical assumption.
 Inputs are uploaded before replacing a checkpoint and its hourly summary.
 Hyperliquid skips hours before decoded archive coverage; explicit retries remove
 unsupported estimates in the requested range without fetching their inputs.
+Without the optional Solana endpoint, Phoenix retains saved estimates while
+native REST statistics can still be collected.
 """
 
 import gzip
@@ -161,6 +163,8 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
     if symbol.api_symbol != "BTC":
         return
     if symbol.exchange not in (Exchange.HYPERLIQUID, Exchange.PHOENIX):
+        return
+    if symbol.exchange == Exchange.PHOENIX and not solana_available():
         return
     start = pd.Timestamp(start).ceil("h")
     end = min(

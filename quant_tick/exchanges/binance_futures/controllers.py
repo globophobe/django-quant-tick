@@ -6,10 +6,12 @@ from pandas import DataFrame
 
 from quant_tick.constants import TradeDataRetry
 from quant_tick.controllers import ChunkedExchangeS3, ExchangeREST
-from quant_tick.controllers.s3 import get_archive_followup_start
+from quant_tick.controllers.s3 import ArchiveRetry, collect_archive_trades
 from quant_tick.exchanges.binance.api import BinanceTradeHistoryExhausted
 from quant_tick.lib import zip_chunk_downloader
+from quant_tick.lib.trade_partition import TradePartition
 from quant_tick.models import Symbol
+from quant_tick.services.trade_retries import DailyReplacement
 
 from .base import BinanceFuturesMixin, BinanceFuturesS3Mixin
 
@@ -45,28 +47,23 @@ def binance_futures_trades(
     on_data_frame: Callable,
     retry: TradeDataRetry = False,
     verbose: bool = False,
+    *,
+    staged: DailyReplacement | None = None,
+    repairs: ArchiveRetry | None = None,
 ) -> None:
     """Get Binance Futures trades."""
-    kwargs = {
-        "timestamp_from": timestamp_from,
-        "timestamp_to": timestamp_to,
-        "on_data_frame": _store_as_aggregated(on_data_frame),
-        "retry": retry,
-        "verbose": verbose,
-    }
-    followup_from = get_archive_followup_start(timestamp_from)
-    rest = (
-        BinanceFuturesTradesREST(symbol, **{**kwargs, "timestamp_from": followup_from})
-        if followup_from < timestamp_to
-        else None
+    collect_archive_trades(
+        symbol,
+        timestamp_from,
+        timestamp_to,
+        _store_as_aggregated(on_data_frame),
+        archive=BinanceFuturesTradesS3,
+        followup=BinanceFuturesTradesREST,
+        staged=staged,
+        repairs=repairs,
+        retry=retry,
+        verbose=verbose,
     )
-    websocket_rows = None
-    if rest is not None and retry is not True:
-        websocket_rows = rest.get_websocket_rows(followup_from, timestamp_to)
-        rest.collect_websocket(websocket_rows=websocket_rows)
-    BinanceFuturesTradesS3(symbol, **kwargs).main()
-    if rest is not None:
-        rest.main(websocket_rows=websocket_rows)
 
 
 class BinanceFuturesTradesREST(BinanceFuturesMixin, ExchangeREST):
@@ -76,11 +73,22 @@ class BinanceFuturesTradesREST(BinanceFuturesMixin, ExchangeREST):
     partition is never persisted as empty or complete, including during retries.
     """
 
+    def _rest_partition(self, start, end) -> TradePartition:
+        # Spliced windows are prepared before the final callback. A second
+        # aggregation here would count aggregate rows instead of fills.
+        return TradePartition(aggregated=self.fetch_rest_data_frame(start, end))
+
     def main(self, *, websocket_rows=None) -> None:
         try:
             super().main(websocket_rows=websocket_rows)
         except BinanceTradeHistoryExhausted:
             return
+
+    def retry_minutes(self, minutes, candles):
+        try:
+            return super().retry_minutes(minutes, candles)
+        except BinanceTradeHistoryExhausted:
+            return None
 
 
 class BinanceFuturesTradesS3(BinanceFuturesS3Mixin, ChunkedExchangeS3):

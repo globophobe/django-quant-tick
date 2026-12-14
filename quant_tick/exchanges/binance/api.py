@@ -54,6 +54,8 @@ def get_binance_api_response(
                 logger.info(f"Max requests, sleeping {sleep_duration} seconds")
                 time.sleep(sleep_duration)
             data = response.json()
+            if not isinstance(data, list):
+                raise ValueError("Binance history response must be a list")
             if reverse:
                 data.reverse()  # Descending order, please
             return data

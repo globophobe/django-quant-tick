@@ -1,3 +1,5 @@
+from .candle_invalidation import CandleInvalidator
+from .candles import CandleAggregator
 from .constants import HTTPX_ERRORS
 from .iterators import TradeDataIterator
 from .rest import (
@@ -14,6 +16,8 @@ from .s3 import ChunkedExchangeS3, ExchangeS3, use_s3
 
 __all__ = [
     "HTTPX_ERRORS",
+    "CandleAggregator",
+    "CandleInvalidator",
     "ChunkedExchangeS3",
     "ExchangeREST",
     "ExchangeS3",

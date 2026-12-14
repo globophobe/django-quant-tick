@@ -10,24 +10,18 @@ from .dataframe import has_column_group, is_decimal_close
 
 
 def aggregate_trades(data_frame: DataFrame) -> DataFrame:
-    """Aggregate trades
+    """Combine consecutive trades with matching timestamps, nanoseconds and sides.
 
-    1) in the same direction, either buy or sell
-    2) at the same timestamp, and nanoseconds
-
-    Resulting aggregation was either a single market order, or a
-    cascade of executed orders.
+    When present, the symbol must also match. Each group keeps the first
+    trade ID and last price, sums both quantities and counts the input rows.
     """
     if not len(data_frame):
         return pd.DataFrame([])
 
-    # Build samples by folding consecutive rows that describe the same execution
-    # cascade: same timestamp, nanoseconds, direction, and symbol when present.
     has_symbol = "symbol" in data_frame.columns
     samples = []
     iterator = data_frame.itertuples(index=False)
 
-    # Seed the first sample; following rows either extend this sample or close it.
     first_row = next(iterator)
     uid = first_row.uid
     timestamp = first_row.timestamp
@@ -39,7 +33,6 @@ def aggregate_trades(data_frame: DataFrame) -> DataFrame:
     ticks = 1
     symbol = first_row.symbol if has_symbol else None
     for row in iterator:
-        # Same sample: aggregate size and keep the last execution price.
         is_same_sample = (
             row.timestamp == timestamp
             and row.nanoseconds == nanoseconds
@@ -53,7 +46,6 @@ def aggregate_trades(data_frame: DataFrame) -> DataFrame:
             ticks += 1
             continue
 
-        # New sample: flush the previous aggregate and start from this row.
         data = {
             "uid": uid,
             "timestamp": timestamp,
@@ -78,7 +70,6 @@ def aggregate_trades(data_frame: DataFrame) -> DataFrame:
         if has_symbol:
             symbol = row.symbol
 
-    # Flush the final sample after iteration.
     data = {
         "uid": uid,
         "timestamp": timestamp,
@@ -92,7 +83,6 @@ def aggregate_trades(data_frame: DataFrame) -> DataFrame:
     if has_symbol:
         data["symbol"] = symbol
     samples.append(data)
-    # Assert volume equal.
     aggregated = pd.DataFrame(samples)
     is_close = is_decimal_close(data_frame.volume.sum(), aggregated.volume.sum())
     assert is_close, "Volume is not equal."
@@ -105,7 +95,7 @@ def filter_by_timestamp(
     timestamp_to: datetime,
     inclusive: bool = False,
 ) -> DataFrame:
-    """Filter by timestamp."""
+    """Select [timestamp_from, timestamp_to). Pass inclusive=True for both ends."""
     if len(data_frame):
         attr = (
             "index" if isinstance(data_frame.index, pd.DatetimeIndex) else "timestamp"
@@ -124,14 +114,17 @@ def filter_by_timestamp(
 def volume_filter_with_time_window(
     data_frame: DataFrame, min_volume: int = 1000, window: str = "1min"
 ) -> DataFrame:
-    """Volume filter, with time window."""
+    """Close a group at each trade that meets the quote-volume threshold.
+
+    Totals include the smaller trades since the last group. Flush any
+    remaining trades at the window end, even if none met the threshold.
+    """
     samples = []
     if len(data_frame):
         timestamp_from = data_frame.iloc[0].timestamp
-        # Iterator is not inclusive of timestamp_to, so increase by 1.
+        # The exclusive end must include the minute of the last trade.
         timestamp_to = data_frame.iloc[-1].timestamp + pd.Timedelta("1min")
         if window:
-            # Chunk data_frame by window.
             iterator = iter_window(timestamp_from, timestamp_to, window)
         else:
             iterator = iter_once(timestamp_from, timestamp_to)
@@ -155,7 +148,11 @@ def volume_filter_with_time_window(
 
 
 def volume_filter(df: DataFrame, is_min_volume: bool = False) -> dict:
-    """Volume filter."""
+    """Summarize one group, keeping the last price and the full group totals.
+
+    Only a trade that met the threshold contributes individual quantities,
+    direction and tick count. A trailing group leaves those fields empty.
+    """
     last_row = df.iloc[-1]
     data = {
         "uid": last_row.uid,

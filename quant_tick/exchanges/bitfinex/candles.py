@@ -1,14 +1,15 @@
-from datetime import datetime
-from decimal import Decimal
-from functools import partial
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from itertools import pairwise
 
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.controllers import iter_api, throttle_api_requests
 from quant_tick.lib import (
     candles_to_data_frame,
-    get_interval_inclusive_end,
     get_interval_limit,
+    get_interval_offset,
     parse_datetime,
     parse_fixed_resolution_minutes,
     resample_candles,
@@ -40,6 +41,8 @@ BITFINEX_TIME_FRAMES_BY_MINUTES = {
 }
 
 BITFINEX_SUPPORTED_TIME_FRAMES = set(BITFINEX_TIME_FRAMES_BY_MINUTES.values()) | {"1M"}
+# Weekly opens are Monday; 14D uses the Unix epoch's Thursday grid.
+BITFINEX_CANDLE_OFFSETS = {10080: 4 * 1440}
 
 
 def get_bitfinex_candle_url(url: str, pagination_id: int) -> str:
@@ -55,6 +58,7 @@ def get_bitfinex_candle_pagination_id(
     """Get Bitfinex candle pagination ID."""
     data = data or []
     if len(data):
+        # Re-read and verify the inclusive boundary before removing its repeat.
         return data[-1][0]
 
 
@@ -78,10 +82,35 @@ def get_bitfinex_fetch_time_frame(
     target_minutes = parse_fixed_resolution_minutes(resolution)
     if target_minutes in BITFINEX_TIME_FRAMES_BY_MINUTES:
         return target_minutes, BITFINEX_TIME_FRAMES_BY_MINUTES[target_minutes]
+    # Resampled targets use the epoch grid, which native weekly bars do not share.
     for minutes in sorted(BITFINEX_TIME_FRAMES_BY_MINUTES, reverse=True):
-        if target_minutes % minutes == 0:
+        if minutes not in BITFINEX_CANDLE_OFFSETS and target_minutes % minutes == 0:
             return target_minutes, BITFINEX_TIME_FRAMES_BY_MINUTES[minutes]
     return target_minutes, "1m"
+
+
+def _candle_decimal(value):
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        number = Decimal(str(value))
+        if not number.is_finite():
+            raise ValueError
+        return number
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Invalid Bitfinex candle number.") from exc
+
+
+def _decode_candle(row):
+    opened, closed, high, low, notional = map(_candle_decimal, row[1:])
+    return {
+        "timestamp": get_bitfinex_candle_timestamp(row),
+        "open": opened,
+        "high": high,
+        "low": low,
+        "close": closed,
+        "notional": notional,
+    }
 
 
 def fetch_bitfinex_candles(
@@ -92,13 +121,18 @@ def fetch_bitfinex_candles(
     time_frame: str,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Fetch Bitfinex candles."""
-    ts_to = get_interval_inclusive_end(timestamp_from, timestamp_to, time_frame)
-    max_results = get_interval_limit(
-        timestamp_from,
-        ts_to,
-        time_frame,
-        CANDLE_MAX_RESULTS,
+    """Preserve native observations while checking response and pagination coverage.
+
+    Inclusive pages repeat one verified boundary. Once that boundary reaches the
+    requested start, only two rows are needed to check it for conflicting duplicates.
+    Prices and timestamps remain as reported by the venue.
+    """
+    # Fetch the whole half-open window, including observations between grid opens.
+    ts_to = timestamp_to - timedelta(milliseconds=1)
+    # Two rows allow an inclusive page to advance beyond its shared boundary.
+    max_results = max(
+        2,
+        get_interval_limit(timestamp_from, ts_to, time_frame, CANDLE_MAX_RESULTS),
     )
     throttle_api_requests(
         BITFINEX_MAX_REQUESTS_RESET,
@@ -106,33 +140,76 @@ def fetch_bitfinex_candles(
         MAX_REQUESTS_RESET,
         MAX_REQUESTS,
     )
-    url = f"{API_URL}/candles/trade:{time_frame}:{api_symbol}/hist?limit={max_results}"
+    base_url = f"{API_URL}/candles/trade:{time_frame}:{api_symbol}/hist"
+    url = f"{base_url}?limit={max_results}"
+    first_open = format_bitfinex_api_timestamp(timestamp_from)
+    boundary = None
+
+    def fetch_page(url, *, timestamp_from, pagination_id):
+        nonlocal boundary
+        if boundary is not None and boundary[0] <= first_open:
+            url = f"{base_url}?limit=2"
+        page = get_bitfinex_api_response(
+            get_bitfinex_candle_url,
+            url,
+            timestamp_from=timestamp_from,
+            pagination_id=pagination_id,
+        )
+        if not isinstance(page, list) or any(
+            not isinstance(row, list) or not row for row in page
+        ):
+            raise ValueError(
+                "Invalid Bitfinex candle page: expected a list of candles."
+            )
+        for row in page:
+            observed = _candle_decimal(row[0])
+            if observed != observed.to_integral_value():
+                raise ValueError("Invalid Bitfinex candle timestamp.")
+            row[0] = int(observed)
+        # Every timestamp controls pagination, including rows outside the request.
+        if any(earlier[0] <= later[0] for earlier, later in pairwise(page)):
+            raise ValueError("Duplicate or unordered Bitfinex candle timestamps.")
+        if boundary is not None and (not page or page[0] != boundary):
+            raise ValueError("Missing or conflicting Bitfinex candle page boundary.")
+        if page and page[0][0] > pagination_id:
+            raise ValueError("Bitfinex candle page exceeds the requested end.")
+        relevant = [row for row in page if row[0] >= first_open]
+        # An initial page containing only old data still needs a valid candle
+        # before it can establish an empty requested window.
+        if not relevant and boundary is None and page:
+            relevant = page[:1]
+        if any(len(row) != 6 for row in relevant):
+            raise ValueError("Invalid Bitfinex candle page: expected six fields.")
+        if relevant and relevant[0][0] < first_open:
+            _decode_candle(relevant[0])
+        boundary = page[-1] if page else None
+        return page
+
     results, _, _ = iter_api(
         url,
         get_bitfinex_candle_pagination_id,
         get_bitfinex_candle_timestamp,
-        partial(get_bitfinex_api_response, get_bitfinex_candle_url),
+        fetch_page,
         max_results,
         MIN_ELAPSED_PER_REQUEST,
-        timestamp_from=timestamp_from,
+        # A full page ending exactly at the first open still needs a boundary check.
+        timestamp_from=timestamp_from - timedelta(milliseconds=1),
         pagination_id=format_bitfinex_api_timestamp(ts_to),
         log_format=log_format,
     )
     candles = [
-        {
-            "timestamp": get_bitfinex_candle_timestamp(result),
-            "open": Decimal(result[1]),
-            "high": Decimal(result[3]),
-            "low": Decimal(result[4]),
-            "close": Decimal(result[2]),
-            "notional": Decimal(result[5]),
-        }
-        for result in results
+        _decode_candle(result)
+        for index, result in enumerate(results)
+        # Only the verified, identical overlap between adjacent pages is repeated.
+        if (index == 0 or result[0] != results[index - 1][0])
+        and get_bitfinex_candle_timestamp(result) >= timestamp_from
     ]
-    filtered_candles = [
-        candle for candle in candles if candle["timestamp"] >= timestamp_from
-    ]
-    return candles_to_data_frame(timestamp_from, timestamp_to, filtered_candles)
+    return candles_to_data_frame(
+        timestamp_from,
+        timestamp_to,
+        candles,
+        source=(Exchange.BITFINEX, api_symbol, time_frame),
+    )
 
 
 def bitfinex_candles(
@@ -143,7 +220,7 @@ def bitfinex_candles(
     resolution: str | int | None = None,
     log_format: str | None = None,
 ) -> DataFrame:
-    """Get candles."""
+    """Keep native values; resample with omitted zero-trade source bars when needed."""
     requested = resolution if resolution is not None else time_frame
     target_minutes, fetch_time_frame = get_bitfinex_fetch_time_frame(requested)
     data_frame = fetch_bitfinex_candles(
@@ -153,14 +230,22 @@ def bitfinex_candles(
         time_frame=fetch_time_frame,
         log_format=log_format,
     )
-    if target_minutes is None:
+    if data_frame.empty:
         return data_frame
-    if parse_fixed_resolution_minutes(fetch_time_frame) == target_minutes:
-        return data_frame
+    source_minutes = (
+        None
+        if fetch_time_frame == "1M"
+        else parse_fixed_resolution_minutes(fetch_time_frame)
+    )
+    if target_minutes is None or source_minutes == target_minutes:
+        return data_frame.loc[
+            data_frame.index + get_interval_offset(fetch_time_frame) <= timestamp_to
+        ]
     return resample_candles(
         data_frame,
         timestamp_from=timestamp_from,
         timestamp_to=timestamp_to,
         resolution_minutes=target_minutes,
-        source_resolution_minutes=parse_fixed_resolution_minutes(fetch_time_frame),
+        source_resolution_minutes=source_minutes,
+        missing_candles_are_zero=True,
     )

@@ -59,27 +59,36 @@ def preserve_price_context(existing, incoming):
 
     Within the same hour, a native mark/oracle/mid observation takes precedence
     over an archive containing only marks. Otherwise keep the later observation.
+    Copy the selected set including nulls, so prices cannot inherit older values.
     """
     old_time, new_time = (
         existing.get("price_timestamp"),
         incoming.get("price_timestamp"),
     )
-    if old_time is None:
+    if old_time is None and new_time is None:
         return
     old_context = existing.get("oracle_price") is not None
     new_context = incoming.get("oracle_price") is not None
-    if (old_context and not new_context) or (
-        old_context == new_context
-        and (new_time is None or to_utc_datetime(old_time) > to_utc_datetime(new_time))
+    selected = incoming
+    if old_time is not None and (
+        (old_context and not new_context)
+        or (
+            old_context == new_context
+            and (
+                new_time is None
+                or to_utc_datetime(old_time) > to_utc_datetime(new_time)
+            )
+        )
     ):
-        for key in (
-            "mark_price",
-            "oracle_price",
-            "mid_price",
-            "price_timestamp",
-            "price_block",
-        ):
-            incoming[key] = existing.get(key)
+        selected = existing
+    for key in (
+        "mark_price",
+        "oracle_price",
+        "mid_price",
+        "price_timestamp",
+        "price_block",
+    ):
+        incoming[key] = selected.get(key)
 
 
 def perpetual_stats_required_fields(exchange: str) -> tuple[str, ...]:
@@ -187,13 +196,19 @@ class PerpetualStatsData(models.Model):
                 field: to_decimal_or_none(row.get(field))
                 for field in PERPETUAL_STATS_VALUE_FIELDS
             }
+            json_data = get_model_json_data(row, excluded)
+            if "mark_spot_basis_bps" in row:
+                # An undefined replacement basis must clear the previous value.
+                json_data["mark_spot_basis_bps"] = to_decimal_or_none(
+                    row["mark_spot_basis_bps"]
+                )
             rows.append(
                 cls(
                     symbol=symbol,
                     timestamp=timestamp,
                     frequency=frequency,
                     open_interest_unit=str(row.get("open_interest_unit") or ""),
-                    json_data=get_model_json_data(row, excluded),
+                    json_data=json_data,
                     **values,
                 )
             )

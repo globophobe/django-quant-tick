@@ -102,7 +102,13 @@ class WebSocketDataTest(TestCase):
             significant_trade_filter=1000,
             timestamp=datetime(2026, 5, 10, 10, tzinfo=UTC),
             raw_trades=[self.get_trade("6291886372")],
-            aggregated_trades=[self.get_trade("6291886372")],
+            aggregated_trades=[
+                {
+                    **self.get_trade("6291886372"),
+                    "ticks": 2,
+                    "additionalUids": ["6291886373"],
+                }
+            ],
             filtered_trades=[self.get_trade("6291886372")],
         )
         fields = ("raw_trades", "aggregated_trades", "filtered_trades")
@@ -119,6 +125,7 @@ class WebSocketDataTest(TestCase):
                         self.assertIsNone(frame)
                         continue
                     self.assertEqual(frame.iloc[0].uid, "6291886372")
+                    self.assertNotIn("additionalUids", frame)
                     self.assertEqual(
                         frame.iloc[0].timestamp.to_pydatetime(),
                         datetime(2026, 5, 10, 10, 0, 10, tzinfo=UTC),

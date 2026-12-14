@@ -1,40 +1,185 @@
-## Commands
+# Working on this project
 
-- Run tests with `cd demo && python manage.py test quant_tick`.
-- Run `ruff check .` to lint.
-- Project tasks live in `demo/tasks.py`; use `cd demo && invoke --list` to inspect them.
-- Common task shortcuts:
-  - `cd demo && invoke coverage`
-  - `cd demo && invoke makemigrations`
-  - `cd demo && invoke migrate`
-  - `cd demo && invoke format`
+## Local checks
 
-## Testing Policy
+- Run `ruff check .` at the repository root.
+- Run the Django suite with `cd demo && python manage.py test quant_tick`.
+  Use SQLite routinely. Production uses PostgreSQL, so check database-specific
+  behavior such as row locking and server-side cursors on local PostgreSQL.
+- Prefer strengthening existing tests. Cover production paths, domain rules and
+  specific regressions. Rewrite or remove misleading or redundant cases.
+- Run `cd demo && invoke --list` to see the tasks in [demo/tasks.py](demo/tasks.py),
+  including `makemigrations` and `migrate`.
 
-- Prefer strengthening or correcting existing tests over adding new ones.
-- Do not preserve misleading legacy tests; rename, rewrite, or remove them.
-- Focus tests on production paths, domain invariants, and specific regressions.
-- Avoid broad, redundant, or low-value coverage.
+## Where to start
 
-## Project Structure
+The reusable app lives in `quant_tick/`. The Django project and deployment tools
+live in `demo/`.
 
-- `demo/` is the thin Django project and deployment harness.
-- `quant_tick/` is the reusable application package.
-- `demo/tasks.py` is the task automation entrypoint.
+| Task | Start here |
+| --- | --- |
+| Collect trades | [Exchange dispatch](quant_tick/exchanges/api.py), [missing intervals](quant_tick/controllers/iterators.py), [REST and WebSocket](quant_tick/controllers/rest.py), [archives](quant_tick/controllers/s3.py) |
+| Write trades and invalidate candles | [TradeData.write](quant_tick/models/trades.py) and [candle invalidation](quant_tick/controllers/candle_invalidation.py) |
+| Build or resume candles | [CandleAggregator](quant_tick/controllers/candles.py), [candle types](quant_tick/models/candle_types/) and [aggregation functions](quant_tick/lib/candles.py) |
+| Compact or clean up storage | [Storage operations](quant_tick/storage.py), [trade compaction](quant_tick/services/trade_compaction.py) and [coverage checks](quant_tick/services/trade_coverage.py) |
 
-## Domain Notes
+## Market data
 
-- `notional` is the physical quantity.
-- `volume` is the quote-value amount.
-- Use `Decimal` for financial calculations.
-- Do not sort or attempt to dedup timestamps, unless exchange APIs are known to return data out of order or with dups.
+- Use `Decimal` for financial calculations. `notional` is physical quantity and
+  `volume` is quote value.
+- Preserve venue prices, quantities, funding rates and timestamps in their
+  documented units, including zero, negative or contradictory values. Additional
+  data-quality filters require an explicit request.
+- Verify [trade timestamp precision](NOTES.md) against raw venue responses
+  when investigating timestamp mismatches during compaction.
+- Preserve source order and distinct trades with equal timestamps. Sort or
+  deduplicate only for known venue ordering or duplication issues.
+- Report inconsistent OHLC to Sentry once per affected native fetch if the high
+  is below the low or the open or close falls outside that range. Keep the
+  reported values and continue even if the notification fails.
+- Validate response structure and required fields. An API error, decoding
+  failure or incomplete fetch must never become an empty success that permits
+  deletion of stored history.
+- Review decoding, market selection, pagination, fetch bounds, aggregation and
+  storage. Demonstrate a project error before treating unusual venue data as a bug.
+- Check derived data and reconstructed state against venue inputs. Resampling,
+  compaction, cleanup and retries must preserve the observations and coverage
+  they claim to replace.
 
-## Code Style
+### WebSocket collection
 
-- Keep code concise and readable.
-- Prefer minimal comments.
-- Keep imports at the top of the file.
-- Use distinct variable names; avoid shadowing.
-- Avoid unnecessary intermediate variables unless they improve readability.
-- Use short, clear abbreviations consistently, for example `df` for data frame and `cfg` for config.
-- Avoid calling functions directly inside f-strings.
+Apply the same rules to live messages and reconnect recovery. Preserve unusual
+venue values through normalization. Check for decoding errors, missing fields,
+gaps and duplicate events separately.
+
+Trace a disputed fill from the venue message through the `go-quant-tick`
+exchange adapter, `quanttick/pipeline.go`, `quanttick/websocket_data_merge.go`
+and `quanttick/websocket_data_store.go` into Django's
+[WebSocketData](quant_tick/models/websocket.py) and
+[trade collector](quant_tick/controllers/rest.py). The Go writer rebuilds
+filtered trades from aggregates before saving the minute. When both are
+available, compare the sum of aggregate `ticks` with the sum of filtered
+`totalTicks`. Both can agree even if the collector missed a venue event.
+
+A hand-built database row tests Django's response to that input. Before
+classifying a mismatch as a production bug, show how a supported collection
+path can produce it, using code, a replay or a captured example.
+
+## Configuration
+
+User-configured `Symbol` and `Candle` settings stay fixed after creation. These
+include identity, date bounds, storage modes, filters, source, window, threshold
+and adaptive parameters. Only support in-place changes, including refresh or
+migration logic, on explicit request.
+
+Operational flags such as `is_active`, exchange metadata and checkpoints can
+change. Backfills, corrections and retries with different command dates remain
+supported.
+
+## Trade collection and repairs
+
+Trade collection and candle generation are best effort. `TradeData.ok` guides
+diagnostics and retries. Use available trades for initial candles, appends,
+warmups and rebuilding regardless of validation status. That status alone must
+never trigger a candle error or backoff.
+
+The [trade iterator](quant_tick/controllers/iterators.py) fills gaps in every mode.
+
+| `trades` option | Existing partitions eligible for refetch |
+| --- | --- |
+| Neither flag | None |
+| `--retry` | Failed validation (`ok=False`) |
+| `--retry-indeterminate` | Failed or unverified (`ok=False` or `ok=None`) |
+
+Use the [GCP workflow](demo/tasks.py) as the supported scheduling model.
+It fans out by market. The [scheduled collector](quant_tick/views/aggregate_trades.py)
+processes configurations for one exchange and API symbol sequentially under
+one task lease. For each configuration it retries failed and unverified
+partitions overlapping the latest hour, then fills gaps over the seven-day
+lookback starting at UTC midnight. A transport timeout or unavailable archive
+during the retry should leave the original in place and allow gap collection
+to proceed under the lease. Compaction follows collection with a two-hour cutoff.
+
+Run manual collection, retries, compaction and cleanup sequentially for the
+same data, including with respect to scheduled jobs. Preserve task leases,
+storage locks, atomic replacements and rollback. Assess rollout blockers against
+the supported workflow. Independent writer stress tests are defensive checks.
+Expand concurrency support only for a demonstrated operational requirement.
+
+For every collector, a planned gap must still be empty and a planned replacement
+must still match its original rows under the symbol storage lock. Skip a
+conflicting write before invalidating candles or touching files, regardless of
+validation status. Keep unrelated work moving. Use database metadata for this
+check. A later pass in the same call may improve its own unverified minute.
+
+The manual `trades` command requires the entire affected hour or day for
+compacted retries. For rolling [trade retries](quant_tick/services/trade_retries.py),
+the window selects which partitions to inspect. Recheck the entire closed
+hour or day against fresh minute candles even when only part of it overlaps.
+Keep new gap collection within the requested range. A match updates only
+`ok`. For every supported market, repair only failed minutes and atomically
+replace the same hour or day after the merged files validate. A daily archive
+or trade-ID page can span many good minutes. Discard those incoming minutes
+and retain the saved observations. Hyperliquid prefers retained WebSocket
+minutes and uses QuickNode for remaining gaps when configured. Summary-only
+history and incomplete storage layouts still require the regular collector.
+Preserve these partitions when only part of their interval is requested.
+
+For Binance and Bybit retries, share the fresh candle range and one streamed
+archive per symbol and UTC date across gaps and compacted repairs. Keep
+compacted hours under selective repair out of the gap and follow-up passes,
+even when the reference is incomplete. Recheck gaps after a WebSocket write.
+Finish reading and closing the archive before committing any of its trades.
+
+Never replace a populated minute with an empty retry, even if exchange candles
+report zero trades. Keep the original data and verdict. Report missing populated
+minutes to Sentry once per symbol per collection call, including the unresolved
+count and an example UTC minute. Exclude minutes successfully restored by a
+later pass. Reporting failures must not interrupt collection.
+Gaps, previously empty minutes and unavailable downloads do not trigger this alert.
+
+Compaction does not require every source row to have `ok=True`.
+
+Use the trade collector or writer for repairs. Direct edits to files or database
+rows bypass invalidation and require an explicit candle retry.
+
+## Candle recovery
+
+- Each trade partition write shares a transaction with its cache invalidation.
+  A failure restores that partition's prior rows and caches. Earlier partitions
+  may already have committed.
+- When a trade insert or replacement affects processed history, the writer
+  removes dependent candles and rolls back to the preceding usable checkpoint.
+  If none survives, retain the initial state and original start. Preserve later
+  independent fixed windows. Threshold candles depend on earlier running totals.
+- Commands and callbacks resume ordinary aggregation from stored trades.
+  Regeneration can start before the command range. Invalidation never fetches
+  venue data. Do not add persistent rebuild flags, separate repair paths or
+  validation gates.
+- Explicit candle retries prepare replacement output before deleting saved rows.
+  Ordinary appends checkpoint progress. Respect the caller's gap allowance and
+  recheck concurrent changes before writing.
+- Reuse cached totals on appends and content-preserving compaction. Avoid
+  partition fingerprints, duplicate source histories and general replay. Limit
+  compatibility to deployed checkpoint formats. A bounded read may recover a
+  missing calculation field.
+
+Adaptive candles require their configured warmup and a positive threshold.
+Correcting warmup data invalidates dependent output. A yearly `cache_reset`
+restarts running totals on January 1 without replaying the prior year. The
+moving average can still use prior-year summaries within its lookback.
+
+Before upgrading, backfill missing adaptive checkpoint `history_from` values
+from the original requested start. A skipped warmup can make the first
+checkpoint too late to infer that start.
+
+## Code style
+
+- Keep code concise, imports at the top and names distinct. Avoid shadowing,
+  unnecessary intermediates and function calls inside f-strings. Use clear
+  abbreviations consistently, such as `df` and `cfg`.
+- Document caller-visible behavior in docstrings. Reserve comments for
+  non-obvious decisions and ordering constraints.
+- Keep documentation self-contained and omit references to downstream projects.
+- In comments and docstrings, prefer "this project" and reserve the package name
+  for commands and identifiers.

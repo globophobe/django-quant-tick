@@ -109,7 +109,7 @@ class PublicMarketRequestTest(SimpleTestCase):
             ]
             self.assertEqual(
                 get_public_json(
-                    "https://node.quiknode.pro/sample-secret",
+                    "https://node.quicknode.test/sample-secret",
                     "",
                     {},
                     namespace="TEST",
@@ -388,7 +388,7 @@ class PublicMarketRequestTest(SimpleTestCase):
                 self.assertNotIn("sample-test-key", json.dumps(event))
 
     def test_credential_url_is_absent_from_logs_and_final_error(self):
-        secret_url = "https://node.quiknode.pro/sample-secret/hypercore"
+        secret_url = "https://node.quicknode.test/sample-secret/hypercore"
         for result in (
             self.response(200, "[]"),
             self.response(408, "{}"),

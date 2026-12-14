@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from pandas import DataFrame
 
+from quant_tick.constants import Exchange
 from quant_tick.lib import (
     candles_to_data_frame,
     parse_fixed_resolution_minutes,
@@ -22,6 +23,8 @@ def get_deribit_fetch_resolution(
         minutes
         for minutes in CANDLE_RESOLUTIONS_BY_MINUTES
         if target_minutes % minutes == 0
+        # Native daily candles start at 08:00; derived multi-day bars use UTC midnight.
+        and (minutes != 1440 or target_minutes == minutes)
     ]
     if not candidates:
         raise ValueError(f"Unsupported Deribit candle resolution: {resolution}")
@@ -93,6 +96,8 @@ def fetch_deribit_candles(
             resolution,
         )
         cursor = chunk_end + 1
+        if not isinstance(result, dict):
+            raise TypeError("Deribit candle result must be an object")
         if result.get("status") == "no_data":
             continue
         if result.get("status") != "ok":
@@ -109,9 +114,18 @@ def fetch_deribit_candles(
             "volume": result["cost"],
             "notional": result["volume"],
         }
+        if any(not isinstance(values, list) for values in columns.values()):
+            raise TypeError("Deribit candle columns must be arrays")
         lengths = {name: len(values) for name, values in columns.items()}
         if len(set(lengths.values())) != 1:
             raise ValueError(f"Deribit candle arrays differ in length: {lengths}")
+        if any(isinstance(value, bool) for value in columns["timestamp"]):
+            raise TypeError("Deribit candle timestamp must be numeric, not Boolean")
+        if any(
+            timestamp > chunk_end or timestamp + interval_ms <= chunk_start
+            for timestamp in columns["timestamp"]
+        ):
+            raise ValueError("Deribit candle response exceeds its requested window")
         # Deribit repeats the containing candle when a page starts mid-candle.
         rows.extend(
             {
@@ -151,6 +165,7 @@ def fetch_deribit_candles(
         timestamp_to,
         rows,
         reverse=False,
+        source=(Exchange.DERIBIT, api_symbol, f"{source_minutes}m"),
     )
 
 

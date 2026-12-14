@@ -3,17 +3,28 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx2
 import pandas as pd
 import time_machine
 from django.test import SimpleTestCase, TestCase, override_settings
 
-from quant_tick.constants import Exchange, Frequency
+from quant_tick.constants import (
+    RETRY_INDETERMINATE,
+    Exchange,
+    FileData,
+    Frequency,
+    SymbolType,
+)
 from quant_tick.exchanges.api import api
 from quant_tick.exchanges.binance.controllers import (
     BinanceTradesREST,
     BinanceTradesS3,
 )
 from quant_tick.exchanges.binance.trades import get_trades
+from quant_tick.exchanges.binance_futures.controllers import (
+    BinanceFuturesTradesREST,
+    BinanceFuturesTradesS3,
+)
 from quant_tick.lib import get_existing
 from quant_tick.models import TradeData
 
@@ -21,6 +32,26 @@ from ..base import BaseSymbolTest
 
 
 class BinanceTradesTest(SimpleTestCase):
+    def test_spot_archive_timestamp_already_contains_all_microseconds(self):
+        controller = BinanceTradesS3.__new__(BinanceTradesS3)
+        for value in ("1767571215446860", "1767571215446"):
+            with self.subTest(value=value):
+                frame = pd.DataFrame(
+                    [
+                        {
+                            "id": "280921108",
+                            "time": value,
+                            "qty": "1",
+                            "isBuyerMaker": False,
+                            "price": "100",
+                        }
+                    ]
+                )
+                exact = controller.get_archive_timestamp_nanoseconds(frame).iloc[0]
+                parsed = controller.parse_dtypes_and_strip_columns(frame).iloc[0]
+                self.assertEqual(parsed.timestamp.value, exact)
+                self.assertEqual(parsed.nanoseconds, 0)
+
     def test_get_trades_uses_spot_raw_trade_api(self):
         with patch(
             "quant_tick.exchanges.binance.trades.iter_api",
@@ -148,6 +179,10 @@ class BinanceTradesTest(SimpleTestCase):
         self.assertEqual(first["tickRule"].tolist(), [-1, -1, 1, 1])
         self.assertEqual(second["uid"].tolist(), ["5"])
 
+        descending = [data.iloc[2:3], data.iloc[1:2]]
+        with self.assertRaisesRegex(ValueError, "timestamps are not monotonic"):
+            list(controller.iter_archive_hours(descending))
+
 
 @time_machine.travel(datetime(2026, 7, 28, 12, 34, 56, tzinfo=UTC), tick=False)
 @override_settings(
@@ -171,6 +206,81 @@ class BinanceTradeCollectionTest(BaseSymbolTest, TestCase):
             for index, timestamp in enumerate(timestamps)
         ]
         self.candles = pd.DataFrame({"notional": Decimal(1)}, index=timestamps)
+
+    def test_short_forward_page_recovers_minute_before_stored_id(self):
+        for exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            with self.subTest(exchange=exchange):
+                self._check_minute_before_stored_id(exchange)
+
+    def _check_minute_before_stored_id(self, exchange):
+        futures = exchange == Exchange.BINANCE_FUTURES
+        symbol = self.get_symbol(
+            exchange=exchange,
+            api_symbol="LTCUSDT",
+            symbol_type=SymbolType.PERPETUAL if futures else SymbolType.SPOT,
+            save_raw=not futures,
+            save_aggregated=futures,
+        )
+        rest = BinanceFuturesTradesREST if futures else BinanceTradesREST
+        archive = BinanceFuturesTradesS3 if futures else BinanceTradesS3
+        field = FileData.AGGREGATED if futures else FileData.RAW
+        start = datetime(2026, 7, 28, 12, 32, tzinfo=UTC)
+        middle = start + timedelta(minutes=1)
+        end = middle + timedelta(minutes=1)
+        candles = pd.DataFrame(
+            {"notional": [Decimal(2), Decimal(1)]},
+            index=pd.DatetimeIndex([start, middle], name="timestamp"),
+        )
+
+        def trade(uid, when):
+            ms = int(when.timestamp() * 1000)
+            if futures:
+                return {
+                    "a": uid,
+                    "p": "100",
+                    "q": "1",
+                    "f": uid,
+                    "l": uid,
+                    "T": ms,
+                    "m": False,
+                }
+            return {
+                "id": uid,
+                "price": "100",
+                "qty": "1",
+                "time": ms,
+                "isBuyerMaker": False,
+            }
+
+        trades = [trade(2001, start), trade(2002, start), trade(2003, middle)]
+
+        def respond(url, **kwargs):
+            lower = int(httpx2.URL(url).params.get("fromId", 0))
+            id_field = "a" if futures else "id"
+            rows = [row for row in trades if row[id_field] >= lower]
+            return httpx2.Response(200, json=rows)
+
+        with (
+            patch.object(archive, "get_data_frame_chunks", return_value=None),
+            patch.object(rest, "get_candles", return_value=candles),
+            patch(
+                "quant_tick.exchanges.binance.api.httpx2.get", side_effect=respond
+            ) as fetch,
+        ):
+            api(symbol, middle, end)
+            for retry in (False, RETRY_INDETERMINATE):
+                if retry:
+                    TradeData.objects.filter(symbol=symbol, timestamp=start).update(
+                        ok=None
+                    )
+                api(symbol, start, end, retry=retry)
+                earlier, later = TradeData.objects.filter(symbol=symbol)
+                self.assertEqual((earlier.uid, earlier.ok), ("2001", True))
+                self.assertEqual((later.uid, later.ok), ("2003", True))
+                self.assertEqual(len(earlier.get_data_frame(field)), 2)
+                self.assertEqual(len(later.get_data_frame(field)), 1)
+                url = httpx2.URL(fetch.call_args.args[0])
+                self.assertEqual(url.params["fromId"], "1003")
 
     def test_followup_preserves_complete_daily_and_hourly_partitions(self):
         end = self.day + timedelta(days=1)

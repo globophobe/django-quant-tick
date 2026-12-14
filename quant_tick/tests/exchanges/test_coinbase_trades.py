@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 from django.test import SimpleTestCase
 
+from quant_tick.controllers.rest import TradePaginator
 from quant_tick.exchanges.coinbase.constants import BTCUSD
 from quant_tick.exchanges.coinbase.controllers import (
     CoinbaseTrades,
@@ -25,6 +26,46 @@ class CoinbaseTradesTest(SimpleTestCase):
             "tickRule": 1,
             "index": trade_id,
         }
+
+    def test_trades_sharing_a_boundary_span_pages_but_belong_to_one_minute(self):
+        boundary = pd.Timestamp("2026-04-29T00:00Z")
+        minute = pd.Timedelta("1min")
+        symbol = SimpleNamespace(api_symbol=BTCUSD)
+        controller = CoinbaseTrades(symbol, boundary - minute, boundary + minute, None)
+
+        def trade(uid, timestamp):
+            return {
+                "trade_id": uid,
+                "time": timestamp.isoformat(),
+                "price": "100",
+                "size": "1",
+                "side": "buy",
+            }
+
+        first = [trade(4, boundary + minute / 2), trade(3, boundary)]
+        second = [trade(2, boundary), trade(1, boundary - minute / 2)]
+        with (
+            patch.object(controller, "get_pagination_id", return_value=None),
+            patch("quant_tick.exchanges.coinbase.trades.TRADE_MAX_RESULTS", 2),
+            patch("quant_tick.controllers.rest.time.sleep"),
+            patch(
+                "quant_tick.exchanges.coinbase.trades.get_coinbase_api_response",
+                side_effect=[first, second, []],
+            ) as fetch,
+        ):
+            paginator = TradePaginator(controller)
+            newer = paginator.fetch(boundary, boundary + minute)
+            older = paginator.fetch(boundary - minute, boundary)
+            self.assertEqual(newer.uid.tolist(), ["2", "3", "4"])
+            self.assertEqual(older.uid.tolist(), ["1"])
+
+            for start in (boundary, boundary - minute):
+                fetch.side_effect = [first, first]
+                with (
+                    self.subTest(start=start),
+                    self.assertRaisesRegex(ValueError, "cursor did not advance"),
+                ):
+                    controller.fetch_rest_data_frame(start, boundary + minute)
 
     def test_sequence_gap_reports_sentry_error(self):
         ts_from = datetime(2026, 4, 29, tzinfo=UTC)

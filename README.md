@@ -40,9 +40,9 @@ Supported exchanges
 
 ✅ Deribit REST API
 
-✅ Hyperliquid, with QuickNode for historical trades
+✅ Hyperliquid REST API, and optional QuickNode history
 
-✅ Phoenix perpetuals, with QuickNode for portfolio history
+✅ Phoenix perpetuals REST API, and optional QuickNode history
 
 Installation
 ------------

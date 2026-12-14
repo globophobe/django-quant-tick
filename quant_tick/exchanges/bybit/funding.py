@@ -4,7 +4,11 @@ from decimal import Decimal
 import pandas as pd
 from pandas import DataFrame
 
-from quant_tick.exchanges.funding import ExchangeFunding
+from quant_tick.exchanges.funding import (
+    ExchangeFunding,
+    funding_integer,
+    funding_page_times,
+)
 
 from .api import get_bybit_result, to_millis
 from .constants import (
@@ -29,11 +33,17 @@ def get_bybit_funding_interval(api_symbol: str, *, category: str) -> timedelta:
             "symbol": symbol,
         },
     )
-    matching = [item for item in result.get("list", []) if item.get("symbol") == symbol]
+    if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+        raise TypeError("Bybit funding metadata must contain a list")
+    if result.get("category", category) != category:
+        raise ValueError("Bybit funding metadata returned an unexpected category")
+    matching = [item for item in result["list"] if item.get("symbol") == symbol]
     if len(matching) != 1:
         raise ValueError(f"Bybit funding interval is unavailable for {symbol}.")
     try:
-        minutes = int(matching[0]["fundingInterval"])
+        minutes = funding_integer(
+            matching[0]["fundingInterval"], field="Funding interval"
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Bybit funding interval is invalid for {symbol}.") from exc
     if minutes <= 0:
@@ -69,7 +79,7 @@ def _fetch_funding_rows(
     category: str,
 ) -> list[dict]:
     start_ms = to_millis(timestamp_from)
-    cursor_end_ms = to_millis(timestamp_to)
+    cursor_end_ms = to_millis(timestamp_to) - 1
     rows = []
     while start_ms <= cursor_end_ms:
         result = get_bybit_funding_response(
@@ -78,17 +88,26 @@ def _fetch_funding_rows(
             cursor_end_ms,
             category=category,
         )
-        page = result.get("list", [])
+        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+            raise TypeError("Bybit funding must contain a list")
+        if result.get("category", category) != category:
+            raise ValueError("Bybit funding returned an unexpected category")
+        page = result["list"]
+        for item in page:
+            if (
+                item.get("symbol", str(api_symbol).strip().upper())
+                != str(api_symbol).strip().upper()
+            ):
+                raise ValueError("Bybit funding returned an unexpected market")
         if not page:
             break
+        times = funding_page_times(
+            page, "fundingRateTimestamp", start_ms, cursor_end_ms
+        )
         rows.extend(page)
-        oldest_ms = min(int(item["fundingRateTimestamp"]) for item in page)
-        if len(page) < FUNDING_MAX_RESULTS or oldest_ms <= start_ms:
+        if len(page) < FUNDING_MAX_RESULTS:
             break
-        next_end_ms = oldest_ms - 1
-        if next_end_ms >= cursor_end_ms:
-            raise ValueError("Bybit funding pagination did not move backward")
-        cursor_end_ms = next_end_ms
+        cursor_end_ms = min(times) - 1
     return rows
 
 
@@ -221,9 +240,7 @@ def bybit_market_history(
     )
     if df.empty:
         return df
-    df["open_interest_unit"] = (
-        "base_asset" if category == "linear" else "quote_asset"
-    )
+    df["open_interest_unit"] = "base_asset" if category == "linear" else "quote_asset"
     df["market_history_interval"] = MARKET_HISTORY_INTERVAL
     df["market_history_source"] = "rest"
     return df.sort_index(kind="stable")
@@ -244,8 +261,9 @@ def bybit_funding(
 
     rows = _fetch_funding_rows(
         api_symbol,
-        timestamp_from,
-        timestamp_to,
+        *BybitFunding.fetch_window(
+            timestamp_from, timestamp_to, interval=funding_interval
+        ),
         category=category,
     )
     if not rows:
@@ -254,7 +272,7 @@ def bybit_funding(
     df = DataFrame(
         {
             "timestamp": pd.to_datetime(
-                [int(item["fundingRateTimestamp"]) for item in rows],
+                [funding_integer(item["fundingRateTimestamp"]) for item in rows],
                 unit="ms",
                 utc=True,
             ),

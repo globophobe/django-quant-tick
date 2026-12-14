@@ -127,6 +127,9 @@ class Command(BaseTradeDataCommand):
                 reference = daily_candles(symbol, symbol_start, symbol_end)
             except (
                 httpx2.HTTPError,
+                ArithmeticError,
+                LookupError,
+                TypeError,
                 ValueError,
                 NotImplementedError,
                 RuntimeError,

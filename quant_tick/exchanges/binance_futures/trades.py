@@ -24,17 +24,10 @@ def get_binance_futures_trade_pagination_id(
     last_data: list | None = None,
     data: list | None = None,
 ) -> int | None:
-    data = data or []
     if not data:
         return None
     oldest_id = int(data[-1]["a"])
     if oldest_id == 0:
-        return None
-    if (
-        len(data) == TRADE_MAX_RESULTS
-        and last_data
-        and oldest_id == int(last_data[-1]["a"])
-    ):
         return None
     return max(0, oldest_id - len(data))
 

@@ -1,4 +1,3 @@
-import math
 from datetime import datetime
 from decimal import Decimal
 
@@ -16,7 +15,7 @@ def get_next_cache(
     min_notional_exponent: int | None = None,
     volume_brackets: list | None = None,
 ) -> dict:
-    """Get next cache."""
+    """Update cache_data["next"] with this slice of the unfinished candle."""
     values = aggregate_candle(
         data_frame,
         timestamp,
@@ -33,13 +32,15 @@ def get_next_cache(
 
 
 def merge_cache(previous: dict, current: dict) -> dict:
-    """Merge cache."""
+    """Merge earlier trades into current in place and return it.
+
+    Keep the earlier opening time and price and the later close.
+    """
     if "volumeBrackets" in previous or "volumeBrackets" in current:
         current["volumeBrackets"] = merge_volume_brackets(
             previous.get("volumeBrackets"), current.get("volumeBrackets")
         )
     current["timestamp"] = previous["timestamp"]
-    curr_open = current.get("open")
     current["open"] = previous["open"]
     current["high"] = max(current["high"], previous["high"])
     current["low"] = min(current["low"], previous["low"])
@@ -63,21 +64,4 @@ def merge_cache(previous: dict, current: dict) -> dict:
         if key in previous or key in current:
             current[key] = current.get(key, Decimal(0)) + previous.get(key, Decimal(0))
 
-    cross_var = _calc_cross_segment_variance(previous.get("close"), curr_open)
-    current["realizedVariance"] += previous["realizedVariance"] + cross_var
-
     return current
-
-
-def _calc_cross_segment_variance(
-    prev_close: Decimal | None, curr_open: Decimal | None
-) -> Decimal:
-    """Calculate cross-segment variance from log return squared."""
-    if prev_close is None or curr_open is None:
-        return Decimal(0)
-    prev_close_float = float(prev_close)
-    curr_open_float = float(curr_open)
-    if prev_close_float > 0 and curr_open_float > 0:
-        log_ret = math.log(curr_open_float) - math.log(prev_close_float)
-        return Decimal(str(log_ret**2))
-    return Decimal(0)

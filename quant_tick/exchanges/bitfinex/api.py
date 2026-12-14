@@ -18,7 +18,6 @@ from .constants import (
     BITFINEX_TOTAL_REQUESTS,
     MAX_REQUESTS,
     MAX_REQUESTS_RESET,
-    TRADE_MAX_RESULTS,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,15 +37,7 @@ def get_bitfinex_api_url(url: str, pagination_id: int) -> str:
 def get_bitfinex_api_pagination_id(
     timestamp: datetime, last_data: list | None = None, data: list | None = None
 ) -> int | None:
-    data = data or []
-    if len(data):
-        last_trade = data[-1]
-        last_id = last_trade[1]
-        # Is data fetched same as previous?
-        if len(data) == TRADE_MAX_RESULTS and last_data and last_id == last_data[-1][1]:
-            return None
-        if len(data):
-            return last_id
+    return data[-1][1] if data else None
 
 
 def get_bitfinex_api_timestamp(trade: dict) -> datetime:

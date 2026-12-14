@@ -23,11 +23,4 @@ class BaseTimeBasedCandleTest(BaseTradeDataCandleTest):
         expected = {camel_to_snake(key): value for key, value in expected.items()}
         actual = next(self.candle.get_candle_data())
         del actual["timestamp"]
-        self.assertGreater(actual["realized_variance"], 0)
-        self.assertGreater(expected["realized_variance"], 0)
-        self.assertAlmostEqual(
-            float(actual.pop("realized_variance")),
-            float(expected.pop("realized_variance")),
-            places=12,
-        )
         self.assertEqual(actual, expected)

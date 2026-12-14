@@ -1,16 +1,18 @@
 from datetime import datetime
 from decimal import Decimal
 from functools import partial
+from itertools import pairwise
 
-from pandas import DataFrame
+from pandas import DataFrame, isna
 
-from quant_tick.constants import SymbolType
+from quant_tick.constants import Exchange, SymbolType
 from quant_tick.controllers import iter_api
 from quant_tick.lib import (
     candles_to_data_frame,
     get_interval_inclusive_end,
     parse_datetime,
     parse_fixed_resolution_minutes,
+    parse_trade_count,
 )
 
 from .api import format_binance_api_timestamp, get_binance_api_response
@@ -81,7 +83,10 @@ def get_binance_candle_pagination_id(
 
 
 def get_binance_candle_timestamp(candle: list) -> datetime:
-    return parse_datetime(candle[0], unit="ms")
+    timestamp = parse_datetime(candle[0], unit="ms")
+    if isna(timestamp):
+        raise ValueError("Binance candle timestamp is missing")
+    return timestamp
 
 
 def get_binance_candle_api_url(symbol_type: str) -> str:
@@ -105,32 +110,69 @@ def fetch_binance_format_candles(
     api_url = get_binance_candle_api_url(symbol_type)
     url = f"{api_url}/klines?symbol={api_symbol}&interval={interval}&limit={limit}"
     ts_to = get_interval_inclusive_end(timestamp_from, timestamp_to, interval)
+    requester = get_response or partial(
+        get_binance_api_response, get_binance_candle_url
+    )
+
+    def get_page(url, *, timestamp_from, pagination_id):
+        page = requester(
+            url, timestamp_from=timestamp_from, pagination_id=pagination_id
+        )
+        if not isinstance(page, list) or any(
+            not isinstance(row, (list, tuple)) or not row for row in page
+        ):
+            raise ValueError("Malformed Binance candle page")
+        cutoff = parse_datetime(pagination_id, unit="ms")
+        timestamps = [get_binance_candle_timestamp(row) for row in page]
+        if any(at > cutoff for at in timestamps):
+            raise ValueError("Binance candle page exceeds its requested cutoff")
+        if any(later >= earlier for earlier, later in pairwise(timestamps)):
+            raise ValueError("Binance candle page is not ordered newest first")
+        if any(
+            len(row) < 6
+            for row, at in zip(page, timestamps, strict=True)
+            if at >= timestamp_from
+        ):
+            raise ValueError("Malformed Binance candle page")
+        return page
+
     results, _, _ = iter_api(
         url,
         get_binance_candle_pagination_id,
         get_binance_candle_timestamp,
-        get_response or partial(get_binance_api_response, get_binance_candle_url),
+        get_page,
         limit,
         MIN_ELAPSED_PER_REQUEST,
         timestamp_from=timestamp_from,
         pagination_id=format_binance_api_timestamp(ts_to),
         log_format=log_format,
     )
-    candles = [
-        {
-            "timestamp": get_binance_candle_timestamp(result),
+    candles = []
+    for result in results:
+        timestamp = get_binance_candle_timestamp(result)
+        if timestamp < timestamp_from:
+            continue
+        candle = {
+            "timestamp": timestamp,
             "open": Decimal(str(result[1])),
             "high": Decimal(str(result[2])),
             "low": Decimal(str(result[3])),
             "close": Decimal(str(result[4])),
             "notional": Decimal(str(result[5])),
         }
-        for result in results
-    ]
-    filtered_candles = [
-        candle for candle in candles if candle["timestamp"] >= timestamp_from
-    ]
-    return candles_to_data_frame(timestamp_from, timestamp_to, filtered_candles)
+        if symbol_type == SymbolType.PERPETUAL and len(result) > 8:
+            candle["trades"] = parse_trade_count(result[8], venue="Binance Futures")
+        candles.append(candle)
+    if any(candle["timestamp"] > ts_to for candle in candles):
+        raise ValueError("Binance candle response exceeds its requested window")
+    venue = (
+        Exchange.BINANCE_FUTURES
+        if symbol_type == SymbolType.PERPETUAL
+        else Exchange.BINANCE
+    )
+    return candles_to_data_frame(
+        timestamp_from, timestamp_to, candles, source=(venue, api_symbol, interval)
+    )
 
 
 def binance_candles(

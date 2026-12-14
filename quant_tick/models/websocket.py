@@ -7,6 +7,7 @@ from pandas import DataFrame
 
 from quant_tick.constants import Exchange
 from quant_tick.lib import to_decimal_or_none, to_utc_datetime
+from quant_tick.lib.trade_partition import TradePartition
 
 from .base import JSONField
 from .symbols import Symbol
@@ -39,6 +40,8 @@ def to_int_or_none(value: Any) -> int | None:
 
 def parse_trade_row(row: dict) -> dict:
     data = dict(row)
+    # GQT uses these IDs to merge replayed fills while the minute is retained.
+    data.pop("additionalUids", None)
     data["timestamp"] = to_utc_datetime(data["timestamp"])
     for field in DECIMAL_FIELDS:
         if field in data:
@@ -92,22 +95,17 @@ class WebSocketData(models.Model):
         data = DataFrame(parse_trade_row(row) for row in trades)
         return data.reset_index(drop=True)
 
-    def get_data_frames(
-        self,
-        symbol: Symbol,
-    ) -> tuple[DataFrame | None, DataFrame | None, DataFrame | None]:
-        raw_trades = self.get_data_frame(self.raw_trades) if symbol.save_raw else None
-        aggregated_trades = (
-            self.get_data_frame(self.aggregated_trades)
+    def get_data_frames(self, symbol: Symbol) -> TradePartition:
+        # Disabled payloads can be deferred, so only read the enabled fields.
+        return TradePartition(
+            raw=self.get_data_frame(self.raw_trades) if symbol.save_raw else None,
+            aggregated=self.get_data_frame(self.aggregated_trades)
             if symbol.save_aggregated
-            else None
-        )
-        filtered_trades = (
-            self.get_data_frame(self.filtered_trades)
+            else None,
+            filtered=self.get_data_frame(self.filtered_trades)
             if symbol.significant_trade_filter
-            else None
+            else None,
         )
-        return raw_trades, aggregated_trades, filtered_trades
 
     class Meta:
         db_table = "quant_tick_websocket_data"

@@ -13,11 +13,41 @@ from quant_tick.lib import (
     iter_missing,
     iter_timeframe,
     iter_window,
+    parse_datetime,
     parse_period_from_to,
+    to_pydatetime,
+    to_utc_datetime,
 )
 
 
+class ParseDatetimeTest(SimpleTestCase):
+    def test_preserves_the_instant_and_nanoseconds(self):
+        expected = pd.Timestamp("2026-01-05T00:01:00.000000123Z")
+        for value in (
+            expected.value,
+            "2026-01-05T00:01:00.000000123",
+            "2026-01-05T09:01:00.000000123+09:00",
+            expected.tz_convert("America/New_York"),
+        ):
+            with self.subTest(value=value):
+                result = parse_datetime(value)
+                self.assertEqual(result, expected)
+                self.assertEqual(str(result.tzinfo), "UTC")
+
+
 class GetMinTimeTest(SimpleTestCase):
+    def test_offset_inputs_use_utc_calendar_boundaries(self):
+        expected = pd.Timestamp("2026-01-05T00:01:00.123456Z")
+        for zone in ("UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"):
+            with self.subTest(zone=zone):
+                value = expected.tz_convert(zone)
+                self.assertEqual(to_pydatetime(value), expected.to_pydatetime())
+                self.assertEqual(to_utc_datetime(value), expected.to_pydatetime())
+                for interval in ("1min", "1h", "1d"):
+                    self.assertEqual(
+                        get_min_time(value, interval), expected.floor(interval)
+                    )
+
     def test_get_min_time_1d(self):
         now = get_current_time()
         min_time = get_min_time(now, value="1d")
@@ -39,11 +69,20 @@ class GetNexttimeTest(SimpleTestCase):
 
 class GetCompleteIntervalEndTest(SimpleTestCase):
     def test_get_complete_interval_end_uses_full_interval(self):
-        timestamp = datetime(2026, 4, 25, 10, 53, tzinfo=UTC)
-
-        result = get_complete_interval_end(timestamp, "90m")
-
-        self.assertEqual(result, datetime(2026, 4, 25, 10, 30, tzinfo=UTC))
+        for source, interval, offset, expected in (
+            ("2026-04-25T10:53Z", "90m", 0, "2026-04-25T10:30Z"),
+            ("2026-01-05T01:30Z", "2h", 0, "2026-01-05T00:00Z"),
+            ("2026-01-05T02:00Z", "2h", 0, "2026-01-05T02:00Z"),
+            ("2026-01-05T01:30Z", "1w", 4 * 1440, "2026-01-05T00:00Z"),
+        ):
+            for zone in ("UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"):
+                with self.subTest(source=source, zone=zone, interval=interval):
+                    result = get_complete_interval_end(
+                        pd.Timestamp(source).tz_convert(zone),
+                        interval,
+                        offset_minutes=offset,
+                    )
+                    self.assertEqual(result, pd.Timestamp(expected))
 
 
 class GetRangeTest(SimpleTestCase):

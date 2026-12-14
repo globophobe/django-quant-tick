@@ -112,8 +112,8 @@ def market(data, symbol, quote_decimals):
         )
         (price_ticks,) = unpack("Q", metadata, 24)
         (oi,) = unpack("Q", metadata, 1424)
-        if not tick_size or not price_ticks or not -18 <= decimals <= 18:
-            raise ValueError("Invalid Phoenix market price or units")
+        if not tick_size or not -18 <= decimals <= 18:
+            raise ValueError("Invalid Phoenix market units")
         matches.append(
             {
                 "asset_id": asset_lower | asset_upper << 16,

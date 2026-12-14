@@ -1,9 +1,10 @@
-from datetime import UTC, datetime, time
+from datetime import datetime
 
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import Exchange, FileData, SymbolType
+from quant_tick.lib import parse_datetime
 
 from .base import AbstractCodeName
 
@@ -90,10 +91,12 @@ class Symbol(AbstractCodeName):
     def clamp_timestamp_range(
         self, timestamp_from: datetime, timestamp_to: datetime
     ) -> tuple[datetime, datetime] | None:
-        """Clamp a requested range to the symbol's available history."""
+        """Normalize request instants to UTC and clamp to available history."""
+        timestamp_from = parse_datetime(timestamp_from)
+        timestamp_to = parse_datetime(timestamp_to)
         if not self.date_from:
             return timestamp_from, timestamp_to
-        date_from = datetime.combine(self.date_from, time.min).replace(tzinfo=UTC)
+        date_from = parse_datetime(self.date_from)
         if timestamp_to <= date_from:
             return None
         return max(timestamp_from, date_from), timestamp_to

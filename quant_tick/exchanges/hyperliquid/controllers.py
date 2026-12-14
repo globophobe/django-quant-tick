@@ -6,6 +6,7 @@ from pandas import DataFrame
 from quant_tick.constants import Frequency, TradeDataRetry
 from quant_tick.controllers import ExchangeWebSocket
 from quant_tick.controllers.repair import ExchangeRepair
+from quant_tick.lib import iter_missing
 from quant_tick.models import Symbol, TradeData
 
 from ..quicknode.api import available, history_start
@@ -77,6 +78,17 @@ class HyperliquidTrades(QuickNodeTrades, ExchangeRepair, HyperliquidTradesWebSoc
 
     def history_start(self):
         return history_start()
+
+    def retry_partitions(self, start, end, candles):
+        """Reuse validated native minutes before requesting any vendor fills."""
+        native = self.validate_websocket_partitions(start, end, candles)
+        partitions = list(native.values())
+        for lower, upper in iter_missing(start, end, native):
+            first = self.history_start() if available() else None
+            if first is None or lower < first.ceil("min"):
+                return None
+            partitions.extend(super().retry_partitions(lower, upper, candles))
+        return partitions
 
     def get_native_candles(self, timestamp_from, timestamp_to):
         return native_hyperliquid_candles(

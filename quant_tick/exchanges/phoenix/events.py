@@ -1,9 +1,9 @@
 """Length-framed Phoenix perpetual event decoding for public trade statistics.
 
 Layouts follow phoenix-rise-events 0.12 (rise-public eb1f1f8). Preserve CPI
-ancestry, execution order and integer lots. Known unrelated events are skipped
-using their explicit lengths; unknown variants, legacy unframed batches and
-incomplete metadata fail rather than produce partial statistics.
+ancestry, execution order and integer lots. Skip known unrelated events using
+their declared lengths. Reject unframed batches, unknown variants and incomplete
+metadata to avoid reporting partial statistics.
 """
 
 import struct

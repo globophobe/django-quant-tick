@@ -759,6 +759,7 @@ class LiquidationPersistenceTest(TestCase):
             now,
         )
 
+    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
     def test_phoenix_missing_history_recovers_on_ordinary_and_explicit_retries(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
@@ -920,6 +921,7 @@ class LiquidationPersistenceTest(TestCase):
             self.assertEqual(Checkpoint.objects.get().pk, estimate.pk)
             self.assertEqual(estimate.read_state(), previous)
 
+    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
     def test_phoenix_prices_are_bulk_reads_and_retry_fetches_fresh_inputs(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
@@ -989,6 +991,67 @@ class LiquidationPersistenceTest(TestCase):
                         row.json_data["liquidation_exposure"]["long"]["2"]["size"],
                         exposed,
                     )
+
+    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": ""})
+    def test_phoenix_native_collection_with_saved_checkpoints_and_no_solana(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        self.symbol.save()
+        parameters, replay, _ = phoenix_history_inputs(self.hour)
+        replay.update(
+            price_history_address="1" * 32,
+            price_history_head={"slot": 100, "signature": "saved-signature"},
+            snapshot_slot=100,
+        )
+        position = Checkpoint.objects.create(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=self.hour,
+            json_data=replay,
+        )
+        snapshots.persist(
+            self.symbol,
+            parameters,
+            checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
+        )
+        settings_checkpoint = Checkpoint.objects.get(
+            checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS
+        )
+        snapshots.persist(self.symbol, self.state)
+        estimate = Checkpoint.objects.get(
+            checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE
+        )
+        frame = pd.DataFrame(
+            [
+                {
+                    "timestamp": self.hour,
+                    "open_interest": Decimal(2),
+                    "open_interest_value": Decimal(2000),
+                }
+            ]
+        )
+        with (
+            patch(
+                "quant_tick.exchanges.perpetual_stats.perpetual_stats_api",
+                return_value=frame,
+            ),
+            patch(
+                "quant_tick.exchanges.perpetual_stats.PhoenixPositionHistory"
+            ) as history,
+        ):
+            perpetual_stats(
+                self.symbol, self.hour, self.hour + pd.Timedelta(hours=1), retry=True
+            )
+            history.assert_not_called()
+        row = PerpetualStatsData.objects.get(symbol=self.symbol, timestamp=self.hour)
+        self.assertEqual(row.open_interest, 2)
+        self.assertEqual(
+            set(Checkpoint.objects.values_list("pk", flat=True)),
+            {position.pk, settings_checkpoint.pk, estimate.pk},
+        )
+        self.assertEqual(
+            Checkpoint.objects.get(pk=estimate.pk).read_state(), estimate.read_state()
+        )
+        self.assertTrue(default_storage.exists(settings_checkpoint.file_data.name))
 
     def test_checkpoint_deletion_only_removes_file_after_commit(self):
         snapshots.persist(self.symbol, self.state)

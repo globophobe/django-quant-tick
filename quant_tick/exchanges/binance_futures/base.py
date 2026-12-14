@@ -8,7 +8,7 @@ from quant_tick.controllers import SequentialIntegerMixin
 from quant_tick.lib import set_type_decimal
 
 from .candles import binance_futures_candles
-from .constants import S3_URL
+from .constants import S3_URL, TRADE_MAX_RESULTS
 from .trades import (
     get_binance_futures_trade_timestamp,
     get_binance_futures_trades,
@@ -25,6 +25,9 @@ class BinanceFuturesMixin(SequentialIntegerMixin):
     The websocket ``aggTrade`` source has the same timestamp granularity.
     Re-fetching aggregates cannot recover the individual fill timestamps.
     """
+
+    first_trade_id = 0
+    trade_page_size = TRADE_MAX_RESULTS
 
     @property
     def columns(self) -> list[str]:

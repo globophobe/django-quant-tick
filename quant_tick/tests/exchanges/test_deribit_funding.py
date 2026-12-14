@@ -1,13 +1,10 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import pandas as pd
 from django.test import SimpleTestCase
 
-from quant_tick.constants import Exchange, SymbolType
-from quant_tick.exchanges.api import funding_api
 from quant_tick.exchanges.deribit.funding import DeribitFunding, deribit_funding
 
 
@@ -37,8 +34,8 @@ class DeribitFundingTest(SimpleTestCase):
 
         mocked.assert_called_once_with(
             "BTC-PERPETUAL",
-            int(timestamp_from.timestamp() * 1000) - 1,
-            int(timestamp_to.timestamp() * 1000) - 1,
+            int((timestamp_from - timedelta(minutes=30)).timestamp() * 1000) - 1,
+            int((timestamp_to - timedelta(minutes=30)).timestamp() * 1000) - 1,
         )
         self.assertEqual(list(result.index), [pd.Timestamp(timestamp_from)])
         row = result.iloc[0]
@@ -61,8 +58,10 @@ class DeribitFundingTest(SimpleTestCase):
                 timestamp_to,
             )
 
-        start_ms = int(timestamp_from.timestamp() * 1000)
-        first_end_ms = int((timestamp_from + timedelta(days=30)).timestamp() * 1000) - 1
+        raw_from = timestamp_from - timedelta(minutes=30)
+        raw_to = timestamp_to - timedelta(minutes=30)
+        start_ms = int(raw_from.timestamp() * 1000)
+        first_end_ms = int((raw_from + timedelta(days=30)).timestamp() * 1000) - 1
         self.assertEqual(
             mocked.call_args_list,
             [
@@ -70,7 +69,7 @@ class DeribitFundingTest(SimpleTestCase):
                 call(
                     "BTC-PERPETUAL",
                     first_end_ms,
-                    int(timestamp_to.timestamp() * 1000) - 1,
+                    int(raw_to.timestamp() * 1000) - 1,
                 ),
             ],
         )
@@ -99,31 +98,3 @@ class DeribitFundingTest(SimpleTestCase):
                 datetime(2020, 8, 27, 8, tzinfo=UTC),
             ],
         )
-
-    def test_funding_api_dispatches_deribit_perpetuals(self):
-        symbol = SimpleNamespace(
-            exchange=Exchange.DERIBIT,
-            api_symbol="BTC-PERPETUAL",
-            symbol_type=SymbolType.PERPETUAL,
-            clamp_timestamp_range=lambda ts_from, ts_to: (ts_from, ts_to),
-        )
-        timestamp_from = datetime(2026, 4, 25, tzinfo=UTC)
-        timestamp_to = datetime(2026, 4, 26, tzinfo=UTC)
-        expected = pd.DataFrame([])
-
-        with (
-            patch(
-                "quant_tick.exchanges.api.deribit_funding",
-                return_value=expected,
-            ) as mocked,
-            patch("quant_tick.exchanges.api.refresh_funding_interval") as refresh,
-        ):
-            result = funding_api(symbol, timestamp_from, timestamp_to)
-
-        refresh.assert_called_once_with(symbol)
-        mocked.assert_called_once_with(
-            "BTC-PERPETUAL",
-            timestamp_from,
-            timestamp_to,
-        )
-        self.assertTrue(result.equals(expected))
