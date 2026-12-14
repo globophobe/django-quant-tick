@@ -627,7 +627,14 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                 )
                 frame = get_frame(self.timestamp_from)
                 for _ in range(2):
-                    with self.captureOnCommitCallbacks(execute=True):
+                    with (
+                        self.captureOnCommitCallbacks(execute=True),
+                        patch.object(
+                            TradeData,
+                            "storage_transaction",
+                            wraps=TradeData.storage_transaction,
+                        ) as lock,
+                    ):
                         TradeData.write(
                             symbol,
                             self.timestamp_from,
@@ -635,6 +642,7 @@ class WriteTradeDataTest(BaseWriteTradeDataTest, TestCase):
                             pd.DataFrame(),
                             **{f"{folder}_trades": frame},
                         )
+                    lock.assert_called_once()
 
                 row = TradeData.objects.get(symbol=symbol)
                 stored = getattr(row, field)

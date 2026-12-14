@@ -280,14 +280,9 @@ class DailyReplacement:
         try:
             with _locked_originals(
                 self.symbol, start, end, originals, self.assert_lease_owned
-            ):
+            ) as locked:
                 Candle.invalidate_from(self.symbol, start, end)
-                TradeData.objects.cleanup(
-                    self.symbol,
-                    start,
-                    end,
-                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-                )
+                locked._delete_locked()
                 for row in parts:
                     row.save(force_insert=True)
                 if self.assert_lease_owned:
@@ -508,7 +503,7 @@ def _locked_originals(symbol, start, end, originals, assert_lease_owned):
         )
         if source_snapshot(locked) != source_snapshot(originals):
             raise RuntimeError("TradeData changed during retry.")
-        yield
+        yield locked
 
 
 def _commit(symbol, row, end, candles, assert_lease_owned, merged=None, uid=None):

@@ -171,21 +171,24 @@ class TradeDataQuerySet(QuerySet):
     ) -> int:
         """Delete entire overlapping rows and release their files only after commit."""
         with TradeData.storage_transaction(symbol):
-            objs = list(
-                self.overlapping(symbol, timestamp_from, timestamp_to, frequency)
-            )
-            for obj in objs:
-                obj._skip_signal = True
-                obj.delete()
-            for obj in objs:
-                for file_data in FileData:
-                    field = getattr(obj, file_data)
-                    if field.name:
-                        transaction.on_commit(
-                            partial(field.storage.delete, field.name),
-                            using=self.db,
-                            robust=True,
-                        )
+            return self.overlapping(
+                symbol, timestamp_from, timestamp_to, frequency
+            )._delete_locked()
+
+    def _delete_locked(self) -> int:
+        """Delete this selection inside the caller's symbol storage transaction."""
+        objs = list(self)
+        for obj in objs:
+            obj._skip_signal = True
+            obj.delete()
+            for file_data in FileData:
+                field = getattr(obj, file_data)
+                if field.name:
+                    transaction.on_commit(
+                        partial(field.storage.delete, field.name),
+                        using=self.db,
+                        robust=True,
+                    )
         return len(objs)
 
 
@@ -552,13 +555,13 @@ class TradeData(AbstractDataStorage):
             return None
         try:
             with cls.storage_transaction(symbol, assert_lease_owned):
+                existing = cls.objects.overlapping(
+                    symbol,
+                    timestamp_from,
+                    timestamp_to,
+                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+                )
                 if (protect_empty and frame.empty) or unverified_phoenix:
-                    existing = cls.objects.overlapping(
-                        symbol,
-                        timestamp_from,
-                        timestamp_to,
-                        (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-                    )
                     if frame.empty and not cls.can_store_empty(
                         existing, frequency, empty_retries
                     ):
@@ -574,12 +577,7 @@ class TradeData(AbstractDataStorage):
                 apps.get_model("quant_tick", "Candle").invalidate_from(
                     symbol, timestamp_from, timestamp_to
                 )
-                cls.objects.cleanup(
-                    symbol,
-                    timestamp_from,
-                    timestamp_to,
-                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-                )
+                existing._delete_locked()
                 obj._prepare_trade_data(prepared)
                 obj.save()
                 return obj
