@@ -7,9 +7,9 @@ from django.test import TransactionTestCase
 
 
 class StorageMigrationTest(TransactionTestCase):
-    def test_upgrade_from_0011_preserves_candles_and_updates_storage_schema(self):
-        old = [("quant_tick", "0011_checkpoint_files")]
-        new = [("quant_tick", "0012_checkpoint_types_and_storage")]
+    def test_upgrade_from_0012_preserves_candles_and_updates_storage_schema(self):
+        old = [("quant_tick", "0012_phoenix_risk_parameters")]
+        new = [("quant_tick", "0013_trade_paths_and_candle_indexes")]
         executor = MigrationExecutor(connection)
         executor.migrate(old)
         apps = executor.loader.project_state(old).apps
