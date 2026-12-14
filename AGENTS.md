@@ -109,6 +109,8 @@ For Binance and Bybit retries, share the fresh candle range and one streamed
 archive per symbol and UTC date across gaps and compacted repairs. Keep
 compacted hours under selective repair out of the gap and follow-up passes,
 even when the reference is incomplete. Recheck gaps after a WebSocket write.
+Recheck retry eligibility under the symbol lock before replacing a gap.
+Keep coverage that became protected while fetching data.
 Finish reading and closing the archive before committing any of its trades.
 
 Never replace a populated minute with an empty retry, even if exchange candles

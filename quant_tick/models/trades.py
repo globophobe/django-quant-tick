@@ -14,7 +14,7 @@ from django.db.models.functions import Cast
 from django.utils.translation import gettext_lazy as _
 from pandas import DataFrame
 
-from quant_tick.constants import Exchange, FileData, Frequency
+from quant_tick.constants import Exchange, FileData, Frequency, TradeDataRetry
 from quant_tick.lib import (
     aggregate_candle,
     filter_by_timestamp,
@@ -191,6 +191,14 @@ class TradeDataQuerySet(QuerySet):
                     )
         return len(objs)
 
+    def blocks_retry(self, retry: TradeDataRetry) -> bool:
+        """Check the rows selected for deletion while holding the symbol lock.
+
+        A gap can be filled during a fetch. Reuse the queryset cache so checking
+        the current verdicts and deleting eligible rows share one read.
+        """
+        return any(row.ok is True or (retry is True and row.ok is None) for row in self)
+
 
 class TradeData(AbstractDataStorage):
     """One minute, hour or day of trades for a symbol.
@@ -284,6 +292,7 @@ class TradeData(AbstractDataStorage):
         filtered_trades: DataFrame | None = None,
         protect_empty: bool = False,
         preserve_minutes: bool = False,
+        retry: TradeDataRetry = False,
         empty_retries: set[datetime.datetime] | None = None,
         stage: Callable[["TradeData"], None] | None = None,
         assert_lease_owned: Callable[[], None] | None = None,
@@ -292,8 +301,9 @@ class TradeData(AbstractDataStorage):
 
         Use whole minutes and at most one day per call. A single aligned UTC
         hour or day forms one partition. Other ranges split into minutes.
-        With preserve_minutes, a full hour containing minute rows keeps
-        independent validation and replacement decisions for each minute.
+        On retry or with preserve_minutes, a full hour containing minute rows
+        keeps independent validation and replacement decisions for each minute.
+        Retries recheck eligibility under the storage lock before replacing a gap.
         Collectors can record missing populated minutes in empty_retries.
 
         Each partition write and its invalidation share a transaction. Unless
@@ -312,7 +322,7 @@ class TradeData(AbstractDataStorage):
         end = parse_datetime(timestamp_to)
         frequency = cls._get_write_frequency(start, end)
         if (
-            preserve_minutes
+            (retry or preserve_minutes)
             and frequency == Frequency.HOUR
             and cls.objects.overlapping(symbol, start, end, Frequency.MINUTE).exists()
         ):
@@ -332,6 +342,7 @@ class TradeData(AbstractDataStorage):
                 candles,
                 trades,
                 protect_empty=protect_empty,
+                retry=retry,
                 empty_retries=empty_retries,
                 stage=stage,
                 assert_lease_owned=assert_lease_owned,
@@ -507,6 +518,7 @@ class TradeData(AbstractDataStorage):
         source_uid: str | None = None,
         compacted: bool = False,
         protect_empty: bool = False,
+        retry: TradeDataRetry = False,
         empty_retries: set[datetime.datetime] | None = None,
         stage: Callable[["TradeData"], None] | None = None,
     ) -> "TradeData | None":
@@ -561,6 +573,8 @@ class TradeData(AbstractDataStorage):
                     timestamp_to,
                     (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
                 )
+                if retry and existing.blocks_retry(retry):
+                    return None
                 if (protect_empty and frame.empty) or unverified_phoenix:
                     if frame.empty and not cls.can_store_empty(
                         existing, frequency, empty_retries

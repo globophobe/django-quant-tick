@@ -647,6 +647,89 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
                 )
 
     @time_machine.travel(START + 10 * DAY, tick=False)
+    def test_mixed_retry_keeps_hours_verified_during_the_reference_request(self):
+        for exchange, source in RETRY_ARCHIVES.items():
+            with self.subTest(exchange=exchange):
+                self.check_concurrent_gap_fill(exchange, source)
+
+    @time_machine.travel(START + 2 * DAY, tick=False)
+    def test_staged_binance_retry_skips_a_newly_verified_gap(self):
+        for exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
+            with self.subTest(exchange=exchange):
+                self.check_concurrent_gap_fill(exchange, RETRY_ARCHIVES[exchange])
+
+    def check_concurrent_gap_fill(self, exchange, source):
+        symbol = self.archive_symbol(exchange)
+        full = self.reference(0, 34, 60, 61, span=2 * HOUR)
+        full["volume"] = full.notional * Decimal(100)
+        self.store(self.trades(0), candles=full, symbol=symbol)
+        incoming = self.trades(60, 61).assign(price=Decimal(100), volume=Decimal(100))
+        verified = []
+
+        def fill_gap(*args, **kwargs):
+            verified.extend(
+                TradeData.write(
+                    symbol, START + HOUR, START + 2 * HOUR, full, raw_trades=incoming
+                )
+            )
+            self.assertIs(verified[0].ok, True)
+            return full
+
+        self.candles.side_effect = fill_gap
+        # The archive can repair 00:34 but is missing the fill at 01:01.
+        archive = pd.DataFrame([self.archive_row(symbol, i) for i in (34, 60)])
+        with (
+            patch.object(source, "get_data_frame_chunks", return_value=[archive]),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            api(symbol, START, START + 2 * HOUR, retry=True)
+        repaired, current = TradeData.objects.filter(symbol=symbol)
+        self.assertTrue(repaired.ok)
+        self.assertEqual(current, verified[0])
+        self.assertTrue(current.ok)
+        self.assertEqual(len(current.get_data_frame(symbol.trade_data_fields[0])), 2)
+
+    @time_machine.travel(START + 10 * DAY, tick=False)
+    def test_new_minute_is_checked_at_write_time_under_each_retry_flag(self):
+        for retry, verdict in product((True, RETRY_INDETERMINATE), (True, None)):
+            with self.subTest(retry=retry, verdict=verdict):
+                symbol = self.archive_symbol(Exchange.BYBIT)
+                current = self.reference(0, span=MINUTE) if verdict else pd.DataFrame()
+                saved = []
+
+                def fill_before_lock(symbol=symbol, current=current, saved=saved):
+                    saved.append(
+                        self.store(
+                            self.trades(0), MINUTE, candles=current, symbol=symbol
+                        )
+                    )
+
+                with (
+                    patch.object(
+                        BybitSpotTradesS3,
+                        "get_data_frame_chunks",
+                        return_value=[pd.DataFrame([self.archive_row(symbol, 0)])],
+                    ),
+                    patch.object(
+                        BybitSpotTradesS3, "get_candles", return_value=self.reference(0)
+                    ),
+                ):
+                    api(
+                        symbol,
+                        START,
+                        START + MINUTE,
+                        retry=retry,
+                        assert_lease_owned=fill_before_lock,
+                    )
+                self.assertIs(saved[0].ok, verdict)
+                final = TradeData.objects.get(symbol=symbol)
+                if retry == RETRY_INDETERMINATE and verdict is None:
+                    self.assertNotEqual(final, saved[0])
+                    self.assertTrue(final.ok)
+                else:
+                    self.assertEqual(final, saved[0])
+
+    @time_machine.travel(START + 10 * DAY, tick=False)
     def test_verified_hours_do_not_widen_the_reference_or_trigger_a_download(self):
         symbol = self.archive_symbol(Exchange.BYBIT)
         full = self.reference(0, 60, 120, span=3 * HOUR)

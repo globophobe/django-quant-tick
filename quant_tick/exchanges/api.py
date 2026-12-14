@@ -224,7 +224,7 @@ def api(
             aggregated_trades=aggregated_trades,
             filtered_trades=filtered_trades,
             protect_empty=True,
-            preserve_minutes=bool(retry),
+            retry=retry,
             empty_retries=empty_retries if retry else None,
             stage=replacement.stage_for(timestamp_from, timestamp_to)
             if replacement
@@ -259,7 +259,7 @@ def api(
                 repairs=repairs,
             )
             if replacement is not None:
-                replacement.commit(empty_retries)
+                replacement.commit(empty_retries, retry)
 
 
 def trades_api(

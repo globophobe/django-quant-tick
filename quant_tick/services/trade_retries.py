@@ -248,7 +248,7 @@ class DailyReplacement:
             cursor += timedelta(minutes=row.frequency)
         return cursor == end and (populated or not self.day.has_trades)
 
-    def commit(self, empty_retries):
+    def commit(self, empty_retries, retry):
         """Replace each partition only after collection finishes successfully."""
         if self.day is not None:
             start = self.day.timestamp
@@ -273,14 +273,21 @@ class DailyReplacement:
                     or part.ok is not True
                 ):
                     continue
-                self._replace(start, end, originals, [part])
+                self._replace(start, end, originals, [part], gap_retry=retry)
         self.pending.clear()
 
-    def _replace(self, start, end, originals, parts):
+    def _replace(self, start, end, originals, parts, *, gap_retry=False):
         try:
             with _locked_originals(
-                self.symbol, start, end, originals, self.assert_lease_owned
+                self.symbol,
+                start,
+                end,
+                originals,
+                self.assert_lease_owned,
+                gap_retry=gap_retry,
             ) as locked:
+                if locked is None:
+                    return
                 Candle.invalidate_from(self.symbol, start, end)
                 locked._delete_locked()
                 for row in parts:
@@ -492,7 +499,9 @@ def _merge(row, saved, replacements, failed):
 
 
 @contextmanager
-def _locked_originals(symbol, start, end, originals, assert_lease_owned):
+def _locked_originals(
+    symbol, start, end, originals, assert_lease_owned, *, gap_retry=False
+):
     close_old_task_connections()
     with TradeData.storage_transaction(symbol, assert_lease_owned):
         locked = TradeData.objects.select_for_update().overlapping(
@@ -501,6 +510,9 @@ def _locked_originals(symbol, start, end, originals, assert_lease_owned):
             end,
             (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
         )
+        if gap_retry and locked.blocks_retry(gap_retry):
+            yield None
+            return
         if source_snapshot(locked) != source_snapshot(originals):
             raise RuntimeError("TradeData changed during retry.")
         yield locked
