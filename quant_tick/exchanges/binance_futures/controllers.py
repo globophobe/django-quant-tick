@@ -6,7 +6,7 @@ from pandas import DataFrame
 
 from quant_tick.constants import TradeDataRetry
 from quant_tick.controllers import ChunkedExchangeS3, ExchangeREST
-from quant_tick.controllers.s3 import collect_archive_trades
+from quant_tick.controllers.s3 import ArchiveRetry, collect_archive_trades
 from quant_tick.exchanges.binance.api import BinanceTradeHistoryExhausted
 from quant_tick.lib import zip_chunk_downloader
 from quant_tick.lib.trade_partition import TradePartition
@@ -49,6 +49,7 @@ def binance_futures_trades(
     verbose: bool = False,
     *,
     staged: DailyReplacement | None = None,
+    repairs: ArchiveRetry | None = None,
 ) -> None:
     """Get Binance Futures trades."""
     collect_archive_trades(
@@ -59,6 +60,7 @@ def binance_futures_trades(
         archive=BinanceFuturesTradesS3,
         followup=BinanceFuturesTradesREST,
         staged=staged,
+        repairs=repairs,
         retry=retry,
         verbose=verbose,
     )

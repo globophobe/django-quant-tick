@@ -19,8 +19,9 @@ import pandas as pd
 
 from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, Frequency
 from quant_tick.controllers.rest import ExchangeREST
-from quant_tick.controllers.s3 import get_archive_followup_start
+from quant_tick.controllers.s3 import ArchiveRetry, get_archive_followup_start
 from quant_tick.lib import (
+    filter_by_timestamp,
     get_current_time,
     get_min_time,
     has_zero_trade_candle,
@@ -78,20 +79,45 @@ def retry_windows(
     rows = (
         rows.exclude(ok=True) if retry == RETRY_INDETERMINATE else rows.filter(ok=False)
     )
-    for date, group in groupby(rows, key=lambda row: row.timestamp.date()):
-        pending = []
-        for row in group:
-            upper = row.timestamp + timedelta(minutes=row.frequency)
-            if upper > closed:
+    for _, group in groupby(rows, key=lambda row: row.timestamp.date()):
+        complete = [
+            row
+            for row in group
+            if row.timestamp + timedelta(minutes=row.frequency) <= closed
+        ]
+        if archive is not None:
+            selected = [row for row in complete if _can_repair(symbol, row)]
+            if selected:
+                day = get_min_time(selected[0].timestamp, "1d")
+                lower = max(day, start)
+                upper = min(day + timedelta(days=1), end)
+                if upper < end:
+                    yield from _collection_windows(
+                        symbol, upper, end, assert_lease_owned
+                    )
+                yield from _retry_archive_day(
+                    symbol,
+                    lower,
+                    upper,
+                    retry,
+                    selected,
+                    get_source,
+                    archive,
+                    assert_lease_owned,
+                    empty_retries,
+                )
+                end = lower
                 continue
+        for row in complete:
+            upper = row.timestamp + timedelta(minutes=row.frequency)
             replacement = None
             if _can_repair(symbol, row):
-                plan = _plan(symbol, row, upper, get_source, assert_lease_owned)
+                candles, controller = get_source(symbol, row.timestamp, upper)
+                plan = _plan(
+                    symbol, row, upper, candles, controller, assert_lease_owned
+                )
                 if plan is not None:
-                    if archive is None:
-                        _repair(symbol, plan, assert_lease_owned, empty_retries)
-                    else:
-                        pending.append(plan)
+                    _repair(symbol, plan, assert_lease_owned, empty_retries)
             elif row.frequency == Frequency.DAY:
                 replacement = DailyReplacement(symbol, row, assert_lease_owned)
             else:
@@ -99,30 +125,73 @@ def retry_windows(
             if upper < end:
                 yield from _collection_windows(symbol, upper, end, assert_lease_owned)
             if replacement is not None:
-                yield row.timestamp, upper, replacement
+                yield row.timestamp, upper, replacement, None
             end = row.timestamp
-        if pending:
-            reader = archive(
-                symbol, pending[-1].row.timestamp, pending[0].end, None, retry=True
-            )
-            minutes = set().union(*(plan.failed for plan in pending))
-            frames = reader.retry_frames(date, minutes)
-            for plan in pending:
-                _repair(symbol, plan, assert_lease_owned, empty_retries, frames)
     yield from _collection_windows(symbol, start, end, assert_lease_owned)
 
 
-def _collection_windows(symbol, start, end, assert_lease_owned):
+def _retry_archive_day(
+    symbol,
+    start,
+    end,
+    retry,
+    rows,
+    get_source,
+    archive,
+    assert_lease_owned,
+    empty_retries,
+):
+    """Plan every requested hour before reading the day's archive once."""
+    hours = frozenset(row.timestamp for row in rows)
+    gaps = []
+    covered = timedelta(minutes=sum(row.frequency for row in rows))
+    if covered < end - start:
+        gaps = ArchiveRetry.gap_windows(symbol, start, end, retry, hours)
+
+    # Both the stored rows and the iterator run newest first. Trim verified
+    # edges before asking the venue for a potentially paginated reference.
+    lower = rows[-1].timestamp
+    upper = rows[0].timestamp + timedelta(minutes=rows[0].frequency)
+    if gaps:
+        lower = min(lower, gaps[-1][0])
+        upper = max(upper, gaps[0][1])
+    candles, controller = get_source(symbol, lower, upper)
+    pending = []
+    for row in rows:
+        stop = row.timestamp + timedelta(minutes=row.frequency)
+        reference = filter_by_timestamp(candles, row.timestamp, stop)
+        plan = _plan(symbol, row, stop, reference, controller, assert_lease_owned)
+        if plan is not None:
+            pending.append(plan)
+
+    minutes = set().union(*(plan.failed for plan in pending))
+    repairs = ArchiveRetry(hours, gaps, candles, minutes)
+    if gaps:
+        yield from _collection_windows(
+            symbol, gaps[-1][0], gaps[0][1], assert_lease_owned, repairs
+        )
+    elif pending:
+        archive(symbol, lower, upper, None, retry=True).collect_repairs(repairs)
+    for plan in pending:
+        _repair(symbol, plan, assert_lease_owned, empty_retries, repairs.frames)
+
+
+def _collection_windows(symbol, start, end, assert_lease_owned, repairs=None):
     # Only recent Binance archives have a second trade source. Bound the
     # staged files to one UTC day, including hours collected into gaps.
     if symbol.exchange in (Exchange.BINANCE, Exchange.BINANCE_FUTURES):
         recent = get_archive_followup_start(start)
         if recent < end:
             for lower, upper in iter_timeframe(recent, end, reverse=True):
-                yield lower, upper, DailyReplacement(symbol, None, assert_lease_owned)
+                yield (
+                    lower,
+                    upper,
+                    DailyReplacement(symbol, None, assert_lease_owned),
+                    repairs,
+                )
             end = recent
     if start < end:
-        yield start, end, None
+        yield start, end, None, repairs
 
 
 class DailyReplacement:
@@ -249,9 +318,8 @@ def _can_repair(symbol, row):
     )
 
 
-def _plan(symbol, row, end, get_source, assert_lease_owned):
+def _plan(symbol, row, end, candles, controller, assert_lease_owned):
     start = row.timestamp
-    candles, controller = get_source(symbol, start, end)
     if not TradeData.reference_covers(symbol, start, end, candles):
         logger.warning("Incomplete candle coverage for %s at %s", symbol, start)
         return None

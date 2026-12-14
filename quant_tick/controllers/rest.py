@@ -267,6 +267,7 @@ class ExchangeREST(BaseController):
     """
 
     partition_scoped = False
+    skip_hours: frozenset[datetime] = frozenset()
 
     def get_pagination_id(self, timestamp_to: datetime):
         raise NotImplementedError
@@ -292,6 +293,8 @@ class ExchangeREST(BaseController):
         for start, end in TradeDataIterator(self.symbol).iter_all(
             self.timestamp_from, self.timestamp_to, retry=self.retry
         ):
+            if self.skip_hours and get_min_time(start, "1h") in self.skip_hours:
+                continue
             if not self.staged:
                 yield start, end, self.get_candles(start, end)
                 continue
@@ -392,10 +395,12 @@ class ExchangeREST(BaseController):
             )
         }
 
-    def collect_websocket(self, *, websocket_rows=None, validated_only=True) -> None:
-        """Save native minutes; archive prepasses require successful validation."""
+    def collect_websocket(
+        self, *, websocket_rows=None, validated_only=True, candles=None
+    ) -> bool:
+        """Return whether the caller needs to refresh its planned gap coverage."""
         if self.retry is True:
-            return
+            return False
         # An archive follow-up may still have a snapshot of a minute that was
         # missing at collection start. Only verified data may improve that write.
         captured = set(websocket_rows or ()) if not validated_only else set()
@@ -408,7 +413,7 @@ class ExchangeREST(BaseController):
         )
         timestamp_to = self.timestamp_to
         if timestamp_from >= timestamp_to:
-            return
+            return False
 
         stored = TradeData.objects.overlapping(
             self.symbol,
@@ -429,9 +434,14 @@ class ExchangeREST(BaseController):
             if start not in covered
         ]
         if not pending:
-            return
+            return False
         timestamp_from, timestamp_to = pending[-1][0], pending[0][1]
-        candles = self.get_candles(timestamp_from, timestamp_to)
+        if candles is None or not TradeData.reference_covers(
+            self.symbol, timestamp_from, timestamp_to, candles
+        ):
+            candles = self.get_candles(timestamp_from, timestamp_to)
+        else:
+            candles = filter_by_timestamp(candles, timestamp_from, timestamp_to)
         partitions = self.validate_websocket_partitions(
             timestamp_from,
             timestamp_to,
@@ -480,6 +490,7 @@ class ExchangeREST(BaseController):
                 continue
 
             self._on_trade_frames(ts_from, ts_to, candles, frames)
+        return True
 
     def _on_trade_frames(self, start, end, candles, partition: TradePartition):
         self.on_data_frame(

@@ -55,6 +55,30 @@ def get_archive_followup_start(timestamp_from: datetime.datetime) -> datetime.da
     return max(timestamp_from, cutoff)
 
 
+@dataclass
+class ArchiveRetry:
+    """Share one day's reference and archive between gaps and compacted repairs.
+
+    Hours already checked by the planner stay out of ordinary gap collection,
+    even when their reference was inconclusive. Only failed minutes need fills.
+    """
+
+    hours: frozenset[datetime.datetime]
+    gaps: list[tuple[datetime.datetime, datetime.datetime]]
+    candles: DataFrame
+    minutes: set[datetime.datetime]
+    frames: dict[datetime.datetime, DataFrame] | None = None
+
+    @staticmethod
+    def gap_windows(symbol, start, end, retry, hours):
+        """Keep the iterator's newest-first order and whole-minute bounds."""
+        return [
+            (lower, upper)
+            for lower, upper in TradeDataIterator(symbol).iter_all(start, end, retry)
+            if get_min_time(lower, "1h") not in hours
+        ]
+
+
 def collect_archive_trades(
     symbol: Symbol,
     timestamp_from: datetime.datetime,
@@ -66,6 +90,7 @@ def collect_archive_trades(
     retry: TradeDataRetry = False,
     verbose: bool = False,
     staged: "DailyReplacement | None" = None,
+    repairs: ArchiveRetry | None = None,
 ) -> None:
     """Collect archives over the requested range and revisit recent gaps.
 
@@ -86,10 +111,20 @@ def collect_archive_trades(
     websocket_rows = None
     if recent_start < timestamp_to:
         recent = followup(symbol, timestamp_from=recent_start, **options)
+        if repairs is not None:
+            recent.skip_hours = repairs.hours
         if retry is not True:
             # Cleanup can remove these rows while the archive is downloading.
             websocket_rows = recent.get_websocket_rows(recent_start, timestamp_to)
-            recent.collect_websocket(websocket_rows=websocket_rows)
+            if repairs is None:
+                recent.collect_websocket(websocket_rows=websocket_rows)
+            elif recent.collect_websocket(
+                websocket_rows=websocket_rows, candles=repairs.candles
+            ):
+                # Verified WebSocket minutes take precedence over the archive.
+                repairs.gaps = repairs.gap_windows(
+                    symbol, timestamp_from, timestamp_to, retry, repairs.hours
+                )
 
     # Only a whole-day replacement stages every callback, including WebSocket.
     if staged is not None and staged.day is None:
@@ -98,7 +133,10 @@ def collect_archive_trades(
     if retry and "staged" not in options:
         history.reference_reader = recent
         history.replacement = staged
-    history.main()
+    if repairs is None:
+        history.main()
+    else:
+        history.collect_repairs(repairs)
     if recent is not None:
         recent.main(websocket_rows=websocket_rows)
 
@@ -326,31 +364,16 @@ class ChunkedExchangeS3(ExchangeS3):
                 )
             yield hour, raw
 
-    def retry_frames(self, date, minutes):
-        """Read one UTC archive to completion, retaining only requested minutes.
-
-        None means unavailable. An empty result from a valid archive can
-        confirm inactivity together with an explicit zero candle.
-        """
-        hours = {get_min_time(at, "1h") for at in minutes}
+    def collect_repairs(self, repairs: ArchiveRetry) -> None:
+        """Fill planned gaps and extract failed minutes in one archive pass."""
+        if not repairs.gaps and not repairs.minutes:
+            return
+        date = self.timestamp_from.date()
         chunks = self._load_archive(date, self.get_data_frame_chunks)
-        if chunks is None:
-            return None
-        frames = {}
-        saw_hour = False
-        try:
-            for hour, raw in self._dated_hours(chunks, date):
-                saw_hour = True
-                if hour in hours:
-                    trades = self.parse_dtypes_and_strip_columns(raw)
-                    frames[hour] = trades.loc[
-                        trades.timestamp.dt.floor("min").isin(minutes)
-                    ]
-        finally:
-            close = getattr(chunks, "close", None)
-            if close is not None:
-                close()
-        return frames if saw_hour else None
+        if chunks is not None:
+            self._collect_day(
+                chunks, repairs.gaps, self.timestamp_from, self.timestamp_to, repairs
+            )
 
     def main(self) -> None:
         """Fetch daily archives and persist bounded hourly frames."""
@@ -366,37 +389,46 @@ class ChunkedExchangeS3(ExchangeS3):
                 if self._should_stop_after_missing_archive(date):
                     break
                 continue
-            windows = sorted(
-                iterator.iter_hours(timestamp_from, timestamp_to, existing),
-                key=lambda value: value[0],
-            )
-            windows_by_hour = {}
-            for window_from, window_to in windows:
-                hour = get_min_time(window_from, "1h")
-                windows_by_hour.setdefault(hour, []).append((window_from, window_to))
-            self._collect_day(chunks, windows_by_hour, timestamp_from, timestamp_to)
+            windows = iterator.iter_hours(timestamp_from, timestamp_to, existing)
+            self._collect_day(chunks, windows, timestamp_from, timestamp_to)
 
-    def _collect_day(self, chunks, windows_by_hour, timestamp_from, timestamp_to):
+    def _collect_day(self, chunks, windows, timestamp_from, timestamp_to, repairs=None):
         # A daily replacement already buffers encoded files. For other retries
         # defer callbacks until the last chunk and the reader's close succeed.
         defer = self.retry and self.staged is None
         date = timestamp_from.date()
+        frames = {}
+        repair_hours = (
+            {get_min_time(at, "1h") for at in repairs.minutes} if repairs else set()
+        )
         with SpooledTemporaryFile(max_size=1024 * 1024) as pending:
             count = 0
             saw_hour = False
             try:
+                windows_by_hour = {}
+                for start, end in sorted(windows):
+                    hour = get_min_time(start, "1h")
+                    windows_by_hour.setdefault(hour, []).append((start, end))
                 # Capture coverage after verified WebSocket writes, and only
                 # when an archive is available to compete with the REST pass.
                 if self.replacement is not None:
                     self.replacement.begin_archive(timestamp_from, timestamp_to)
-                candles = self.get_candles(timestamp_from, timestamp_to)
+                candles = (
+                    repairs.candles
+                    if repairs
+                    else self.get_candles(timestamp_from, timestamp_to)
+                )
                 for hour, raw_data in self._dated_hours(chunks, date):
                     saw_hour = True
                     hour_windows = windows_by_hour.pop(hour, ())
-                    if not hour_windows:
+                    if not hour_windows and hour not in repair_hours:
                         del raw_data
                         continue
                     data_frame = self.parse_dtypes_and_strip_columns(raw_data)
+                    if hour in repair_hours:
+                        frames[hour] = data_frame.loc[
+                            data_frame.timestamp.dt.floor("min").isin(repairs.minutes)
+                        ]
                     for window_from, window_to in hour_windows:
                         trades = filter_by_timestamp(data_frame, window_from, window_to)
                         if defer:
@@ -414,6 +446,8 @@ class ChunkedExchangeS3(ExchangeS3):
 
             if not saw_hour:
                 return
+            if repairs is not None:
+                repairs.frames = frames
             pending.seek(0)
             for _ in range(count):
                 self._write_archive_window(*pickle.load(pending), candles)

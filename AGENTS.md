@@ -105,6 +105,12 @@ and retain the saved observations. Hyperliquid prefers retained WebSocket
 minutes and uses QuickNode for remaining gaps when configured. Summary-only
 history and incomplete storage layouts still require the regular collector.
 
+For Binance and Bybit retries, share the fresh candle range and one streamed
+archive per symbol and UTC date across gaps and compacted repairs. Keep
+compacted hours under selective repair out of the gap and follow-up passes,
+even when the reference is incomplete. Recheck gaps after a WebSocket write.
+Finish reading and closing the archive before committing any of its trades.
+
 Never replace a populated minute with an empty retry, even if exchange candles
 report zero trades. Keep the original data and verdict. Report missing populated
 minutes to Sentry once per symbol per collection call, including the affected

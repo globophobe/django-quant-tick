@@ -6,7 +6,7 @@ from quant_tick.controllers import (
     ChunkedExchangeS3,
     ExchangeWebSocket,
 )
-from quant_tick.controllers.s3 import collect_archive_trades
+from quant_tick.controllers.s3 import ArchiveRetry, collect_archive_trades
 from quant_tick.lib import gzip_chunk_downloader
 from quant_tick.models import Symbol, TradeData
 from quant_tick.services.trade_retries import DailyReplacement
@@ -28,6 +28,7 @@ def bybit_trades(
     verbose: bool = False,
     *,
     staged: DailyReplacement | None = None,
+    repairs: ArchiveRetry | None = None,
 ) -> None:
     """Validate WebSocket minutes before archives, then recover remaining minutes."""
     category = validate_bybit_trade_symbol(symbol)
@@ -40,6 +41,7 @@ def bybit_trades(
         archive=archive,
         followup=BybitTradesWebSocket,
         staged=staged,
+        repairs=repairs,
         retry=retry,
         verbose=verbose,
     )

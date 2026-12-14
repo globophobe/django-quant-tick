@@ -5,7 +5,7 @@ from django.db import transaction
 from pandas import DataFrame
 
 from quant_tick.constants import Exchange, Frequency, SymbolType, TradeDataRetry
-from quant_tick.controllers.s3 import get_archive_followup_start
+from quant_tick.controllers.s3 import ArchiveRetry, get_archive_followup_start
 from quant_tick.lib import (
     get_complete_interval_end,
     get_current_time,
@@ -245,9 +245,9 @@ def api(
                 empty_retries=empty_retries,
             )
             if retry
-            else [(timestamp_from, timestamp_to, None)]
+            else [(timestamp_from, timestamp_to, None, None)]
         )
-        for start, end, replacement in windows:
+        for start, end, replacement, repairs in windows:
             trades_api(
                 symbol=symbol,
                 timestamp_from=start,
@@ -256,6 +256,7 @@ def api(
                 retry=retry,
                 verbose=verbose,
                 staged=replacement,
+                repairs=repairs,
             )
             if replacement is not None:
                 replacement.commit(empty_retries)
@@ -270,6 +271,7 @@ def trades_api(
     verbose: bool = False,
     *,
     staged: DailyReplacement | None = None,
+    repairs: ArchiveRetry | None = None,
 ) -> None:
     """Share uncommitted replacements between archive and follow-up passes."""
     timestamp_range = symbol.clamp_timestamp_range(timestamp_from, timestamp_to)
@@ -294,6 +296,8 @@ def trades_api(
         *BYBIT_EXCHANGES,
     ):
         kwargs["staged"] = staged
+    if repairs is not None:
+        kwargs["repairs"] = repairs
     if exchange == Exchange.BINANCE:
         get_binance_symbol_type(symbol)
         binance_trades(symbol, **kwargs)
