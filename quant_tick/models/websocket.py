@@ -40,6 +40,8 @@ def to_int_or_none(value: Any) -> int | None:
 
 def parse_trade_row(row: dict) -> dict:
     data = dict(row)
+    # GQT uses these IDs to merge replayed fills while the minute is retained.
+    data.pop("additionalUids", None)
     data["timestamp"] = to_utc_datetime(data["timestamp"])
     for field in DECIMAL_FIELDS:
         if field in data:
