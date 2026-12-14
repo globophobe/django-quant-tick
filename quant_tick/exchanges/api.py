@@ -192,8 +192,13 @@ def api(
     verbose: bool = False,
     *,
     assert_lease_owned: Callable[[], None] | None = None,
+    require_full_partitions: bool = False,
 ) -> None:
-    """Collect trades and revalidate fully requested hours and days on retry."""
+    """Fill requested gaps and selectively repair overlapping hours and days.
+
+    The manual command requires explicit bounds covering each retry target.
+    Rolling collection checks the complete stored partition on either edge.
+    """
     writes = TradeWritePlan(symbol)
 
     def on_data_frame(
@@ -246,6 +251,7 @@ def api(
                 archive=RETRY_ARCHIVES.get(symbol.exchange),
                 assert_lease_owned=assert_lease_owned,
                 empty_retries=empty_retries,
+                require_full_partitions=require_full_partitions,
             )
             if retry
             else [(timestamp_from, timestamp_to, None, None)]

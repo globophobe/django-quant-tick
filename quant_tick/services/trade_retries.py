@@ -1,4 +1,4 @@
-"""Recheck complete hours and days before the ordinary trade retry.
+"""Recheck eligible hours and days that overlap the trade retry window.
 
 Only a complete, verified replacement can displace a selectively repaired
 partition. Leave an inconclusive repair retryable without sending the same
@@ -36,6 +36,10 @@ from quant_tick.services.trade_coverage import TradeWritePlan
 logger = logging.getLogger(__name__)
 
 
+class PartialTradeRetry(ValueError):
+    """A bounded manual retry would need to read beyond its requested range."""
+
+
 @contextmanager
 def report_empty_retries(symbol):
     """Report only minutes still missing fills after the collection passes."""
@@ -67,14 +71,18 @@ def retry_windows(
     archive,
     assert_lease_owned,
     empty_retries,
+    require_full_partitions=False,
 ):
-    """Handle whole stored partitions and yield remaining collection ranges."""
+    """Select by overlap, repair whole partitions and collect gaps within the request."""
     symbol = writes.symbol
     bounds = symbol.clamp_timestamp_range(start, end)
     if not bounds:
         return
     start, end = bounds
-    closed = min(end, get_current_time())
+    now = get_current_time()
+    closed = min(end, now)
+    if start >= closed:
+        return
     rows = TradeData.objects.overlapping(
         symbol, start, closed, (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY)
     ).order_by("-timestamp")
@@ -83,17 +91,35 @@ def retry_windows(
     )
     partitions = []
     for row in rows:
+        if row.frequency == Frequency.MINUTE:
+            writes.include(row)
+            continue
+        stop = row.timestamp + timedelta(minutes=row.frequency)
+        if row.timestamp < start or stop > closed:
+            if require_full_partitions:
+                raise PartialTradeRetry(
+                    f"{symbol} retry must include the entire stored partition "
+                    f"from {row.timestamp:%Y-%m-%d %H:%M} to {stop:%Y-%m-%d %H:%M} UTC."
+                )
+            if stop > now or not _can_repair(symbol, row):
+                # A partial refetch cannot reconstruct the rest of this file.
+                if row.timestamp < start:
+                    start = stop
+                else:
+                    end = row.timestamp
+                if start >= end:
+                    return
+                continue
+            # Count the whole stored interval on both sides of the archive
+            # coverage calculation. Only already-covered time is added.
+            start = min(start, row.timestamp)
+            end = max(end, stop)
         writes.include(row)
-        if (
-            row.frequency != Frequency.MINUTE
-            and start <= row.timestamp
-            and row.timestamp + timedelta(minutes=row.frequency) <= closed
-        ):
-            partitions.append(row)
+        partitions.append(row)
     for _, group in groupby(partitions, key=lambda row: row.timestamp.date()):
-        complete = list(group)
+        day_rows = list(group)
         if archive is not None:
-            selected = [row for row in complete if _can_repair(symbol, row)]
+            selected = [row for row in day_rows if _can_repair(symbol, row)]
             if selected:
                 day = get_min_time(selected[0].timestamp, "1d")
                 lower = max(day, start)
@@ -115,23 +141,23 @@ def retry_windows(
                 )
                 end = lower
                 continue
-        for row in complete:
+        for row in day_rows:
+            selective = _can_repair(symbol, row)
+            if not selective and row.frequency != Frequency.DAY:
+                continue
             upper = row.timestamp + timedelta(minutes=row.frequency)
-            replacement = None
-            if _can_repair(symbol, row):
+            # Commit newer gaps before a historical venue request can fail.
+            if upper < end:
+                yield from _collection_windows(writes, upper, end, assert_lease_owned)
+            if selective:
                 candles, controller = get_source(symbol, row.timestamp, upper)
                 plan = _plan(
                     symbol, row, upper, candles, controller, assert_lease_owned
                 )
                 if plan is not None:
                     _repair(symbol, plan, assert_lease_owned, empty_retries)
-            elif row.frequency == Frequency.DAY:
-                replacement = DailyReplacement(writes, row, assert_lease_owned)
             else:
-                continue
-            if upper < end:
-                yield from _collection_windows(writes, upper, end, assert_lease_owned)
-            if replacement is not None:
+                replacement = DailyReplacement(writes, row, assert_lease_owned)
                 yield row.timestamp, upper, replacement, None
             end = row.timestamp
     yield from _collection_windows(writes, start, end, assert_lease_owned)

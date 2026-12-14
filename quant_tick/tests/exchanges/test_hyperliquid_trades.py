@@ -696,7 +696,10 @@ class HyperliquidBackfillTest(BaseWriteTradeDataTest, TestCase):
             [self.start + timedelta(minutes=1), self.start + timedelta(minutes=2)],
         )
 
-    def test_partial_retry_keeps_daily_data_when_provider_fails_or_is_empty(self):
+    @patch("quant_tick.exchanges.hyperliquid.candles.history_start", return_value=None)
+    def test_partial_retry_keeps_daily_data_when_provider_fails_or_is_empty(
+        self, _history
+    ):
         day = self.start.replace(hour=0)
         for ok, retry in ((False, True), (None, RETRY_INDETERMINATE)):
             for fails in (True, False):

@@ -1,15 +1,16 @@
-from django.core.management.base import CommandParser
+from django.core.management.base import CommandError, CommandParser
 
 from quant_tick.constants import RETRY_INDETERMINATE
 from quant_tick.exchanges.api import api
 from quant_tick.management.base import BaseTradeDataWithRetryCommand
+from quant_tick.services.trade_retries import PartialTradeRetry
 
 
 class Command(BaseTradeDataWithRetryCommand):
     help = (
-        "Fill gaps in stored trades. Request the full hour or day to revalidate "
-        "stored trades against fresh minute candles before retrying downloads. "
-        "A partial write can replace the whole partition."
+        "Fill gaps in stored trades. Retries must cover the entire stored hour "
+        "or day. Fresh minute candles determine which trades need repair. "
+        "Avoid overlap with other writers to the same data, including scheduled jobs."
     )
     retry_help = "Also retry partitions that failed validation (ok=False)."
 
@@ -30,4 +31,7 @@ class Command(BaseTradeDataWithRetryCommand):
         for k in kwargs:
             if retry_indeterminate:
                 k["retry"] = RETRY_INDETERMINATE
-            api(**k)
+            try:
+                api(**k, require_full_partitions=True)
+            except PartialTradeRetry as exc:
+                raise CommandError(str(exc)) from exc

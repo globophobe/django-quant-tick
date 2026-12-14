@@ -4,7 +4,10 @@ from quant_tick.storage import convert_trade_data_to_daily, get_compact_max_time
 
 
 class Command(BaseTradeDataCommand):
-    help = "Compact complete hours of minute data, then complete days of hourly data."
+    help = (
+        "Compact complete hours of minute data, then complete days of hourly data. "
+        "Avoid overlap with other writers to the same data, including scheduled jobs."
+    )
 
     def handle(self, *args, **options) -> None:
         kwargs = super().handle(*args, **options)

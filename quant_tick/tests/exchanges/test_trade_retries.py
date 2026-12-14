@@ -7,6 +7,8 @@ import httpx2
 import pandas as pd
 import sentry_sdk
 import time_machine
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase
 from sentry_sdk.integrations.logging import LoggingIntegration
 from tasks import get_workflow
@@ -18,7 +20,8 @@ from quant_tick.constants import (
     Frequency,
     SymbolType,
 )
-from quant_tick.exchanges.api import RETRY_ARCHIVES, api
+from quant_tick.controllers.rest import TradePaginator
+from quant_tick.exchanges.api import RETRY_ARCHIVES, RETRY_READERS, api
 from quant_tick.exchanges.binance.controllers import BinanceTradesREST, BinanceTradesS3
 from quant_tick.exchanges.binance_futures.controllers import (
     BinanceFuturesTradesREST,
@@ -37,6 +40,7 @@ from quant_tick.lib import aggregate_candle
 from quant_tick.models import (
     Candle,
     CandleData,
+    TaskState,
     TimeBasedCandle,
     TradeData,
     WebSocketData,
@@ -858,6 +862,166 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             [row.get_data_frame(FileData.RAW).price.tolist() for row in rows],
             [[100, 100], [101], [102], [103], [104], [105]],
         )
+
+    @time_machine.travel(START + 75 * MINUTE, tick=False)
+    def test_rolling_retry_shares_one_archive_with_the_new_quarter_hour(self):
+        for exchange, source in RETRY_ARCHIVES.items():
+            with self.subTest(exchange=exchange):
+                symbol = self.archive_symbol(exchange)
+                full = self.reference(2, 40, 58, *range(60, 75), span=75 * MINUTE)
+                full["volume"] = full.notional * Decimal(100)
+                for i in (2, 58):
+                    full.loc[START + i * MINUTE, "volume"] = Decimal(100 + i)
+                self.store(self.trades(2, 58), candles=full, symbol=symbol)
+                archive = pd.DataFrame(
+                    [self.archive_row(symbol, i) for i in (2, 40, 58, *range(60, 75))]
+                )
+                self.candles.reset_mock()
+                self.candles.return_value = full
+                with (
+                    patch.object(
+                        source, "get_data_frame_chunks", return_value=[archive]
+                    ) as download,
+                    patch.object(
+                        source,
+                        "get_candles",
+                        side_effect=AssertionError("duplicate reference"),
+                    ),
+                    patch.object(
+                        RETRY_READERS.get(exchange, BybitTradesWebSocket),
+                        "get_candles",
+                        side_effect=AssertionError("duplicate reference"),
+                    ),
+                    self.captureOnCommitCallbacks(execute=True),
+                ):
+                    api(
+                        symbol,
+                        START + 15 * MINUTE,
+                        START + 75 * MINUTE,
+                        retry=RETRY_INDETERMINATE,
+                    )
+                download.assert_called_once_with(START.date())
+                self.candles.assert_called_once_with(
+                    symbol, START, START + 75 * MINUTE, resolution="1m"
+                )
+                repaired, *new = TradeData.objects.filter(symbol=symbol)
+                self.assertTrue(repaired.ok)
+                self.assertEqual(repaired.frequency, Frequency.HOUR)
+                self.assertEqual(
+                    repaired.get_data_frame(symbol.trade_data_fields[0]).price.tolist(),
+                    [102, 100, 158],
+                )
+                self.assertEqual(len(new), 15)
+                self.assertTrue(all(row.ok for row in new))
+
+    @time_machine.travel(START + 75 * MINUTE, tick=False)
+    def test_workflow_keeps_collecting_when_hourly_repair_is_unavailable(self):
+        for failure in ("missing", "trades", "reference"):
+            with self.subTest(failure=failure):
+                self.check_workflow_repair(failure)
+
+    def check_workflow_repair(self, failure):
+        market = {"exchange": Exchange.COINBASE, "api_symbol": f"BTC-{failure}"}
+        symbol = self.get_symbol(**market)
+        symbol.date_from = START.date()
+        symbol.save(update_fields=["date_from"])
+        workflow = get_workflow("http://testserver/", [market])
+        (request,) = workflow["main"]["steps"][0]["getTradeData"]["parallel"]["for"][
+            "in"
+        ]
+        full = self.reference(*range(75), span=75 * MINUTE)
+        original = self.store(
+            self.trades(*range(60)).drop(index=40), candles=full, symbol=symbol
+        )
+        self.assertIs(original.ok, False)
+
+        def reference(*args, **kwargs):
+            self.assertTrue(
+                TradeData.objects.has_timestamps(
+                    symbol, START + HOUR, START + 75 * MINUTE
+                )
+            )
+            if failure == "reference":
+                raise httpx2.ReadTimeout("reference")
+            return full.iloc[:60]
+
+        self.candles.reset_mock()
+        self.candles.side_effect = reference
+        with (
+            self.assertLogs("quant_tick", level="WARNING") as log,
+            patch.object(CoinbaseTrades, "get_candles", return_value=full.iloc[60:]),
+            patch.object(
+                CoinbaseTrades,
+                "retry_minutes",
+                return_value=None,
+                side_effect=httpx2.ReadTimeout("trades")
+                if failure == "trades"
+                else None,
+            ) as repair,
+            patch.object(
+                TradePaginator, "fetch", return_value=self.trades(*range(60, 75))
+            ) as fresh,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self.client.get(request["url"])
+        self.assertEqual(response.json(), {"ok": True})
+        self.candles.assert_called_once_with(
+            symbol, START, START + HOUR, resolution="1m"
+        )
+        if failure != "missing":
+            self.assertIn("continuing gap collection", log.output[0])
+        if failure == "reference":
+            repair.assert_not_called()
+        else:
+            repair.assert_called_once()
+            self.assertEqual(repair.call_args.args[0], {START + 40 * MINUTE})
+        fresh.assert_called_once_with(START + HOUR, START + 75 * MINUTE)
+        saved, *new = TradeData.objects.filter(symbol=symbol)
+        self.assertEqual(saved, original)
+        self.assertEqual(len(saved.get_data_frame(FileData.RAW)), 59)
+        self.assertEqual(len(new), 15)
+        self.assertTrue(all(row.ok for row in new))
+        self.assertFalse(
+            TaskState.objects.filter(**market, next_fetch_at__isnull=False).exists()
+        )
+
+    @time_machine.travel(START + 61 * MINUTE, tick=False)
+    def test_workflow_collects_websocket_gap_after_shared_reference_timeout(self):
+        symbol = self.archive_symbol(Exchange.BYBIT)
+        symbol.date_from = START.date()
+        symbol.save(update_fields=["date_from"])
+        market = {"exchange": symbol.exchange, "api_symbol": symbol.api_symbol}
+        workflow = get_workflow("http://testserver/", [market])
+        (request,) = workflow["main"]["steps"][0]["getTradeData"]["parallel"]["for"][
+            "in"
+        ]
+        original = self.store(self.trades(0), symbol=symbol)
+        WebSocketData.objects.create(
+            **market,
+            timestamp=START + HOUR,
+            raw_trades=self.trades(60).to_dict("records"),
+        )
+        self.candles.side_effect = httpx2.ReadTimeout("reference")
+        with (
+            self.assertLogs("quant_tick", level="WARNING"),
+            patch.object(
+                BybitTradesWebSocket,
+                "get_candles",
+                return_value=self.reference(60, span=61 * MINUTE).iloc[60:],
+            ),
+            patch.object(BybitSpotTradesS3, "get_data_frame_chunks") as download,
+        ):
+            response = self.client.get(request["url"])
+        self.assertEqual(response.json(), {"ok": True})
+        self.candles.assert_called_once_with(
+            symbol, START, START + 61 * MINUTE, resolution="1m"
+        )
+        download.assert_not_called()
+        saved, new = TradeData.objects.filter(symbol=symbol)
+        self.assertEqual(saved, original)
+        self.assertIs(saved.ok, False)
+        self.assertEqual(new.timestamp, START + HOUR)
+        self.assertTrue(new.ok)
 
     @time_machine.travel(START + 10 * DAY, tick=False)
     def test_verified_hours_do_not_widen_the_reference_or_trigger_a_download(self):
@@ -1936,7 +2100,8 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
         with patch.object(
             CoinbaseTrades, "iter_api", return_value=(data, True, None)
         ) as fetch:
-            api(symbol, START, START + HOUR, retry=True)
+            # The first failed minute precedes the rolling window.
+            api(symbol, START + 3 * MINUTE, START + HOUR, retry=True)
             api(symbol, START, START + HOUR, retry=True)
         fetch.assert_called_once_with(START + 2 * MINUTE, None)
         current = TradeData.objects.get(symbol=symbol)
@@ -1947,12 +2112,18 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             [101, 900, 103, 900, 105],
         )
 
-    def test_surrounding_gaps_and_partial_requests_use_regular_collector(self):
+    def test_partial_retry_rechecks_the_whole_hour_and_only_collects_real_gaps(self):
         self.store(self.trades(10))
         self.candles.return_value = self.reference(10)
         with patch("quant_tick.exchanges.api.phoenix_trades") as collect:
-            api(self.symbol, START + MINUTE, START + HOUR, retry=True)
-            self.candles.assert_not_called()
+            api(self.symbol, START + 15 * MINUTE, START + 45 * MINUTE, retry=True)
+            self.candles.assert_called_once_with(
+                self.symbol, START, START + HOUR, resolution="1m"
+            )
+            collect.assert_not_called()
+            self.fetch.assert_not_called()
+            self.assertTrue(TradeData.objects.get().ok)
+            TradeData.objects.filter(symbol=self.symbol).update(ok=False)
             api(self.symbol, START - MINUTE, START + HOUR + MINUTE, retry=True)
         self.assertEqual(
             [
@@ -1960,12 +2131,56 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
                 for c in collect.call_args_list
             ],
             [
-                (START + MINUTE, START + HOUR),
                 (START + HOUR, START + HOUR + MINUTE),
                 (START - MINUTE, START),
             ],
         )
         self.assertTrue(TradeData.objects.get().ok)
+
+    def test_manual_retry_requires_full_bounds_before_fetching_or_writing(self):
+        for span, flag, until in (
+            (HOUR, "--retry", "2026-01-05 01:00"),
+            (DAY, "--retry-indeterminate", "2026-01-06 00:00"),
+        ):
+            with self.subTest(span=span):
+                symbol = self.archive_symbol(Exchange.BYBIT)
+                saved = self.store(
+                    self.trades(0, 40),
+                    span,
+                    symbol=symbol,
+                    candles=pd.DataFrame()
+                    if span == DAY
+                    else self.reference(span=span),
+                )
+                with (
+                    patch("quant_tick.exchanges.api.trades_api") as collect,
+                    self.assertRaisesMessage(
+                        CommandError, f"from 2026-01-05 00:00 to {until} UTC"
+                    ),
+                ):
+                    call_command(
+                        "trades",
+                        flag,
+                        code_name=[symbol.code_name],
+                        date_from="2026-01-05",
+                        time_from="00:15",
+                        date_to="2026-01-05",
+                        time_to="01:15",
+                    )
+                self.candles.assert_not_called()
+                collect.assert_not_called()
+                self.assertEqual(TradeData.objects.get(symbol=symbol), saved)
+
+    def test_partial_summary_only_retry_keeps_the_hour_and_collects_new_minutes(self):
+        symbol = self.get_symbol(exchange=Exchange.COINBASE, save_raw=False)
+        original = self.store(self.trades(0, 40), symbol=symbol)
+        with patch("quant_tick.exchanges.api.coinbase_trades") as collect:
+            api(symbol, START + 15 * MINUTE, START + 75 * MINUTE, retry=True)
+        self.candles.assert_not_called()
+        collect.assert_called_once()
+        self.assertEqual(collect.call_args.kwargs["timestamp_from"], START + HOUR)
+        self.assertEqual(collect.call_args.kwargs["timestamp_to"], START + 75 * MINUTE)
+        self.assertEqual(TradeData.objects.get(symbol=symbol), original)
 
     def test_recheck_under_lock_skips_concurrent_change(self):
         saved = self.store(self.trades(0))

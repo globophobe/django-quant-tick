@@ -106,12 +106,19 @@ class AggregateTradeDataView(View):
         logger.info("%s: starting...", symbol)
         retry_window = self.get_recent_retry_window(start, end)
         if retry_window is not None:
-            api(
-                symbol,
-                *retry_window,
-                RETRY_INDETERMINATE,
-                assert_lease_owned=lease.assert_owned,
-            )
+            try:
+                api(
+                    symbol,
+                    *retry_window,
+                    RETRY_INDETERMINATE,
+                    assert_lease_owned=lease.assert_owned,
+                )
+            except (httpx2.TransportError, TimeoutError, ArchiveDownloadError):
+                logger.warning(
+                    "%s: recent trade retry unavailable, continuing gap collection",
+                    symbol,
+                    exc_info=True,
+                )
             lease.assert_owned()
         api(symbol, start, end, False, assert_lease_owned=lease.assert_owned)
         lease.assert_owned()

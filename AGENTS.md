@@ -95,9 +95,16 @@ Use the [GCP workflow](demo/tasks.py) as the supported scheduling model.
 It fans out by market. The [scheduled collector](quant_tick/views/aggregate_trades.py)
 processes configurations for one exchange and API symbol sequentially under
 one task lease. For each configuration it retries failed and unverified
-partitions in the latest hour, then fills gaps over the seven-day lookback
-starting at UTC midnight. Compaction runs later with a two-hour delay.
-Distinguish independent writer stress tests from overlap reachable in this workflow.
+partitions overlapping the latest hour, then fills gaps over the seven-day
+lookback starting at UTC midnight. A transport timeout or unavailable archive
+during the retry should leave the original in place and allow gap collection
+to proceed under the lease. Compaction follows collection with a two-hour cutoff.
+
+Run manual collection, retries, compaction and cleanup sequentially for the
+same data, including with respect to scheduled jobs. Preserve task leases,
+storage locks, atomic replacements and rollback. Assess rollout blockers against
+the supported workflow. Independent writer stress tests are defensive checks.
+Expand concurrency support only for a demonstrated operational requirement.
 
 For every collector, a planned gap must still be empty and a planned replacement
 must still match its original rows under the symbol storage lock. Skip a
@@ -105,15 +112,18 @@ conflicting write before invalidating candles or touching files, regardless of
 validation status. Keep unrelated work moving. Use database metadata for this
 check. A later pass in the same call may improve its own unverified minute.
 
-Manual historical retries are optional. **For compacted history, request the
-entire affected hour or day.** [Trade retries](quant_tick/services/trade_retries.py)
-check saved trades against fresh minute candles first. A match updates only
+The manual `trades` command requires the entire affected hour or day for
+compacted retries. For rolling [trade retries](quant_tick/services/trade_retries.py),
+the window selects which partitions to inspect. Recheck the entire closed
+hour or day against fresh minute candles even when only part of it overlaps.
+Keep new gap collection within the requested range. A match updates only
 `ok`. For every supported market, repair only failed minutes and atomically
 replace the same hour or day after the merged files validate. A daily archive
 or trade-ID page can span many good minutes. Discard those incoming minutes
 and retain the saved observations. Hyperliquid prefers retained WebSocket
 minutes and uses QuickNode for remaining gaps when configured. Summary-only
 history and incomplete storage layouts still require the regular collector.
+Preserve these partitions when only part of their interval is requested.
 
 For Binance and Bybit retries, share the fresh candle range and one streamed
 archive per symbol and UTC date across gaps and compacted repairs. Keep
@@ -128,10 +138,7 @@ count and an example UTC minute. Exclude minutes successfully restored by a
 later pass. Reporting failures must not interrupt collection.
 Gaps, previously empty minutes and unavailable downloads do not trigger this alert.
 
-Keep partial requests within the caller's bounds. A narrow write or an
-interrupted full refetch can still leave gaps because writes replace entire
-overlapping partitions. Compaction does not require every source row to have
-`ok=True`.
+Compaction does not require every source row to have `ok=True`.
 
 Use the trade collector or writer for repairs. Direct edits to files or database
 rows bypass invalidation and require an explicit candle retry.
