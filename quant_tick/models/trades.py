@@ -348,6 +348,7 @@ class TradeData(AbstractDataStorage):
                 assert_lease_owned=assert_lease_owned,
             )
             if row is not None:
+                row.resolve_empty_retry(empty_retries)
                 written.append(row)
         return written
 
@@ -503,6 +504,11 @@ class TradeData(AbstractDataStorage):
             elif row.frequency > frequency:
                 allowed = False
         return allowed
+
+    def resolve_empty_retry(self, empty_retries):
+        """Clear a preliminary empty result only after a later write succeeds."""
+        if empty_retries and self.frequency == Frequency.MINUTE and self.has_trades:
+            empty_retries.discard(self.timestamp)
 
     @classmethod
     def write_partition(

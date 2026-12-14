@@ -115,8 +115,9 @@ Finish reading and closing the archive before committing any of its trades.
 
 Never replace a populated minute with an empty retry, even if exchange candles
 report zero trades. Keep the original data and verdict. Report missing populated
-minutes to Sentry once per symbol per collection call, including the affected
-count and an example UTC minute. Reporting failures must not interrupt collection.
+minutes to Sentry once per symbol per collection call, including the unresolved
+count and an example UTC minute. Exclude minutes successfully restored by a
+later pass. Reporting failures must not interrupt collection.
 Gaps, previously empty minutes and unavailable downloads do not trigger this alert.
 
 Keep partial requests within the caller's bounds. A narrow write or an

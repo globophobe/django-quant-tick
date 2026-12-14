@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def report_empty_retries(symbol):
-    """Group missing fills across storage formats and collection passes."""
+    """Report only minutes still missing fills after the collection passes."""
     missing = set()
     try:
         yield missing
@@ -273,7 +273,8 @@ class DailyReplacement:
                     or part.ok is not True
                 ):
                     continue
-                self._replace(start, end, originals, [part], gap_retry=retry)
+                if self._replace(start, end, originals, [part], gap_retry=retry):
+                    part.resolve_empty_retry(empty_retries)
         self.pending.clear()
 
     def _replace(self, start, end, originals, parts, *, gap_retry=False):
@@ -287,13 +288,14 @@ class DailyReplacement:
                 gap_retry=gap_retry,
             ) as locked:
                 if locked is None:
-                    return
+                    return False
                 Candle.invalidate_from(self.symbol, start, end)
                 locked._delete_locked()
                 for row in parts:
                     row.save(force_insert=True)
                 if self.assert_lease_owned:
                     self.assert_lease_owned()
+            return True
         except Exception:
             for row in parts:
                 row.discard_uploads()

@@ -1391,6 +1391,84 @@ class TradeRetryTest(BaseWriteTradeDataTest, TestCase):
             [len(row.get_data_frame(FileData.RAW)) for row in saved[:3]], [2, 2, 2]
         )
 
+    @time_machine.travel(START + 3 * MINUTE, tick=False)
+    def test_sentry_only_counts_minutes_still_missing_after_archive_recovery(self):
+        for exchange, reader in (
+            (Exchange.BINANCE, BinanceTradesREST),
+            (Exchange.BYBIT, BybitTradesWebSocket),
+        ):
+            for recovered in (1, 2):
+                with self.subTest(exchange=exchange, recovered=recovered):
+                    self.check_empty_prepass(exchange, reader, recovered)
+
+    def check_empty_prepass(self, exchange, reader, recovered):
+        symbol = self.archive_symbol(exchange)
+        end = START + 2 * MINUTE
+        quiet = self.reference(span=2 * MINUTE)
+        original = TradeData.write(
+            symbol, START, end, quiet, raw_trades=self.trades(0, 1)
+        )
+        active = range(recovered)
+        candles = self.reference(*active, span=2 * MINUTE)
+        archive = pd.DataFrame([self.archive_row(symbol, i) for i in active])
+        source = RETRY_ARCHIVES[exchange]
+        events = []
+        with (
+            sentry_sdk.init(
+                dsn="https://public@example.invalid/1",
+                transport=events.append,
+                default_integrations=False,
+                integrations=[LoggingIntegration(level=None)],
+            ),
+            patch.object(reader, "get_candles", return_value=quiet) as prepass,
+            patch.object(source, "get_candles", return_value=candles),
+            patch.object(source, "get_data_frame_chunks", return_value=[archive]),
+        ):
+            api(symbol, START, end, retry=RETRY_INDETERMINATE)
+        self.assertTrue(prepass.called)
+        current = list(TradeData.objects.filter(symbol=symbol))
+        self.assertTrue(all(row.ok and row.has_trades for row in current[:recovered]))
+        self.assertEqual(current[recovered:], original[recovered:])
+        self.assertEqual(len(events), 2 - recovered)
+        if events:
+            self.assertEqual(events[0]["extra"]["affected_minutes"], 1)
+            self.assertEqual(
+                events[0]["extra"]["example_minute"], (START + MINUTE).isoformat()
+            )
+
+    @time_machine.travel(START + 3 * MINUTE, tick=False)
+    def test_aborted_staged_recovery_keeps_the_empty_retry_alert(self):
+        symbol = self.archive_symbol(Exchange.BINANCE)
+        original = self.store(self.trades(0), MINUTE, symbol=symbol)
+        active = self.reference(0, span=MINUTE)
+        archive = pd.DataFrame([self.archive_row(symbol, 0)])
+
+        def fail_after_insert():
+            if TradeData.objects.filter(symbol=symbol, ok=True).exists():
+                raise RuntimeError("lost lease after insert")
+
+        with (
+            patch.object(
+                BinanceTradesREST, "get_candles", return_value=self.reference()
+            ),
+            patch.object(BinanceTradesS3, "get_candles", return_value=active),
+            patch.object(
+                BinanceTradesS3, "get_data_frame_chunks", return_value=[archive]
+            ),
+            self.assertLogs("quant_tick", level="ERROR") as reports,
+            self.assertRaisesRegex(RuntimeError, "lost lease after insert"),
+        ):
+            api(
+                symbol,
+                START,
+                START + MINUTE,
+                retry=RETRY_INDETERMINATE,
+                assert_lease_owned=fail_after_insert,
+            )
+        self.assertEqual(TradeData.objects.get(symbol=symbol), original)
+        self.assertEqual(len(reports.records), 1)
+        self.assertEqual(reports.records[0].example_minute, START.isoformat())
+
     @time_machine.travel(START + 2 * DAY, tick=False)
     def test_empty_archive_and_rest_retries_report_once_and_keep_both_minutes(self):
         symbol = self.get_symbol(exchange=Exchange.BINANCE)
