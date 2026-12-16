@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class AggregationConflict(RuntimeError):
+    """A checkpoint or trade input changed before the candle write."""
+
+
 class _Partition(NamedTuple):
     start: datetime
     end: datetime
@@ -230,7 +234,7 @@ class CandleAggregator:
     def _check_inputs(self, end):
         self.candle.lock_for_write(self.revision)
         if self._sources_changed(end):
-            raise RuntimeError(
+            raise AggregationConflict(
                 "Trade source changed during aggregation; retry collection"
             )
 

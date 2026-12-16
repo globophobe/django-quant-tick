@@ -1,5 +1,12 @@
 # Working on this project
 
+## Data access
+
+- Never read, inspect, source, or print `.env` files or application environment
+  variables without explicit user authorization. This includes extracting
+  individual non-secret configuration values. Use example configuration files
+  and fictional values instead.
+
 ## Local checks
 
 - Run `ruff check .` at the repository root.
@@ -98,7 +105,10 @@ one task lease. For each configuration it retries failed and unverified
 partitions overlapping the latest hour, then fills gaps over the seven-day
 lookback starting at UTC midnight. A transport timeout or unavailable archive
 during the retry should leave the original in place and allow gap collection
-to proceed under the lease. Compaction follows collection with a two-hour cutoff.
+to proceed under the lease. During a callback window, collect and notify on
+every run but compact only after the final retry. Outside the window or
+without callbacks, compact after collection. Trade compaction excludes the
+most recent two hours.
 
 Run manual collection, retries, compaction and cleanup sequentially for the
 same data, including with respect to scheduled jobs. Preserve task leases,
@@ -159,6 +169,10 @@ rows bypass invalidation and require an explicit candle retry.
 - Explicit candle retries prepare replacement output before deleting saved rows.
   Ordinary appends checkpoint progress. Respect the caller's gap allowance and
   recheck concurrent changes before writing.
+- When a checkpoint or trade input changes during scheduled aggregation, retry
+  that series once from fresh state under the same lease. A second conflict
+  defers only that series to the next run without backoff. Keep manual
+  conflicts visible to the caller.
 - Reuse cached totals on appends and content-preserving compaction. Avoid
   partition fingerprints, duplicate source histories and general replay. Limit
   compatibility to deployed checkpoint formats. A bounded read may recover a

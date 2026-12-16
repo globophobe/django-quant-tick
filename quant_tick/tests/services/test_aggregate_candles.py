@@ -6,6 +6,7 @@ from django.db import OperationalError
 from django.test import TestCase
 
 from quant_tick.constants import Exchange, TaskType
+from quant_tick.controllers.candles import AggregationConflict
 from quant_tick.models import Candle, Symbol, TaskState
 from quant_tick.services.aggregate_candles import (
     DEFAULT_TIMESTAMP_FROM,
@@ -356,6 +357,53 @@ class AggregateCandleServiceTest(TestCase):
         self.assertIsNone(task_state.recent_error_at)
         self.assertIsNone(task_state.next_fetch_at)
 
+    def test_second_conflict_defers_only_that_series_without_backoff(self):
+        candles = [Candle.objects.create(symbol=self.symbol) for _ in range(2)]
+        with (
+            patch.object(
+                Candle,
+                "candles",
+                autospec=True,
+                side_effect=[AggregationConflict(), AggregationConflict(), None],
+            ) as collect,
+            self.assertLogs("quant_tick.services.aggregate_candles", level="WARNING"),
+        ):
+            response = aggregate_candle_data([{}])
+
+        self.assertEqual(response, {"ok": True, "processed": 1, "deferred": 1})
+        first, retry, other = collect.call_args_list
+        self.assertEqual(first, retry)
+        self.assertCountEqual([first.args[0], other.args[0]], candles)
+        state = TaskState.objects.get(api_symbol=self.symbol.api_symbol)
+        self.assertEqual(state.recent_error_count, 1)
+        self.assertIsNone(state.next_fetch_at)
+        self.assertIsNone(state.lock_token)
+        with patch.object(Candle, "candles"):
+            self.assertEqual(aggregate_candle_data([{}])["processed"], 2)
+        state.refresh_from_db()
+        self.assertEqual(state.recent_error_count, 0)
+
+    def test_lost_lease_prevents_immediate_conflict_retry(self):
+        Candle.objects.create(symbol=self.symbol)
+        successor = uuid4()
+
+        def lose_lease(*args, **kwargs):
+            TaskState.objects.filter(api_symbol=self.symbol.api_symbol).update(
+                lock_token=successor
+            )
+            raise AggregationConflict
+
+        with (
+            patch.object(Candle, "candles", side_effect=lose_lease) as collect,
+            self.assertRaises(TaskLeaseLost),
+        ):
+            aggregate_candle_data([{}])
+
+        collect.assert_called_once()
+        state = TaskState.objects.get(api_symbol=self.symbol.api_symbol)
+        self.assertEqual(state.lock_token, successor)
+        self.assertEqual(state.recent_error_count, 0)
+
     def test_aggregate_marks_error_when_aggregation_fails(self):
         Candle.objects.create(symbol=self.symbol)
         Candle.objects.create(symbol=self.symbol)
@@ -365,8 +413,8 @@ class AggregateCandleServiceTest(TestCase):
                 "quant_tick.models.candles.Candle.candles",
                 autospec=True,
                 side_effect=[None, RuntimeError("boom")],
-            ),
-            self.assertRaises(RuntimeError),
+            ) as collect,
+            self.assertRaisesRegex(RuntimeError, "boom"),
         ):
             aggregate_candle_data([{}])
 
@@ -375,7 +423,9 @@ class AggregateCandleServiceTest(TestCase):
             exchange=Exchange.COINBASE,
             api_symbol="test",
         )
+        self.assertEqual(collect.call_count, 2)
         self.assertEqual(task_state.recent_error_count, 1)
+        self.assertIsNotNone(task_state.next_fetch_at)
         self.assertIsNone(task_state.locked_until)
 
     def test_aggregate_marks_transient_task_error_without_backoff(self):

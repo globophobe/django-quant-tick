@@ -3,9 +3,11 @@ from unittest.mock import patch
 
 from django.db import connection
 from django.test import TransactionTestCase, override_settings
+from django.urls import reverse
 
 from quant_tick import storage
 from quant_tick.constants import FileData
+from quant_tick.controllers.candles import AggregationConflict
 from quant_tick.models import (
     AdaptiveCandle,
     CandleCache,
@@ -21,13 +23,71 @@ from quant_tick.services.aggregate_candles import (
 )
 from quant_tick.tests.base import BaseSymbolTest
 
-from .base import DAY, HOUR, MINUTE, collect_derived, ticks, write
+from .base import DAY, HOUR, MINUTE, collect_derived, seed_trades, ticks, write
 
 
 @override_settings(
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
+    def test_callback_resumes_at_conflicting_minute_after_daily_cache_compaction(self):
+        day = 24 * HOUR
+        midnight = DAY + day
+        symbol = self.get_symbol()
+        candle = AdaptiveCandle.objects.create(
+            symbol=symbol,
+            date_from=DAY.date(),
+            json_data={
+                "source_data": FileData.RAW,
+                "sample_type": "notional",
+                "moving_average_number_of_days": 1,
+                "target_candles_per_day": 24,
+            },
+        )
+        seed_trades(symbol, DAY - day, day, ticks([100] * 24, start=DAY - day))
+        for hour in range(24):
+            at = DAY + hour * HOUR
+            seed_trades(symbol, at, HOUR, ticks([100 + hour], start=at))
+        candle.candles(DAY, midnight)
+        for minute in range(2):
+            at = midnight + minute * MINUTE
+            seed_trades(symbol, at, MINUTE, ticks([150 + minute], start=at))
+
+        original = AdaptiveCandle.aggregate
+        attempts = []
+
+        def compact_before_second_write(instance, start, *args, **kwargs):
+            result = original(instance, start, *args, **kwargs)
+            attempts.append(start)
+            if len(attempts) == 2:
+                self.assertFalse(connection.in_atomic_block)
+                storage.convert_candle_cache_to_daily(instance)
+            return result
+
+        with (
+            patch("quant_tick.views.aggregate_trades.api") as api,
+            patch(
+                "quant_tick.services.aggregate_candles.get_current_time",
+                return_value=midnight + 2 * MINUTE,
+            ),
+            patch.object(AdaptiveCandle, "aggregate", compact_before_second_write),
+        ):
+            response = self.client.get(
+                reverse("aggregate_trades", kwargs={"exchange": symbol.exchange}),
+                {"api_symbol": symbol.api_symbol},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(api.call_count, 2)  # One trade retry and one gap pass.
+        self.assertEqual(attempts, [midnight, midnight + MINUTE, midnight + MINUTE])
+        caches = CandleCache.objects.filter(candle=candle)
+        rows = CandleData.objects.filter(candle=candle)
+        self.assertEqual(list(caches.values_list("frequency", flat=True)), [1440, 1, 1])
+        self.assertEqual(
+            list(rows.values_list("close", flat=True)), [*range(100, 124), 150, 151]
+        )
+        self.assertFalse(TaskState.objects.filter(next_fetch_at__isnull=False).exists())
+
     def test_repair_rechecks_warmup_for_a_skipped_initial_day(self):
         day = 24 * HOUR
         for route in ("command", "callback"):
@@ -73,14 +133,10 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
                         inserted = True
                     return original(instance, timestamp, data, **kwargs)
 
-                with (
-                    patch.object(AdaptiveCandle, "get_cache_data", complete_warmup),
-                    self.assertRaisesRegex(
-                        RuntimeError, "(Trade source|Candle state) changed"
-                    ),
-                ):
+                with patch.object(AdaptiveCandle, "get_cache_data", complete_warmup):
                     if route == "command":
-                        collect_derived(candle, DAY, DAY + 2 * day)
+                        with self.assertRaises(AggregationConflict):
+                            collect_derived(candle, DAY, DAY + 2 * day)
                     else:
                         with patch(
                             "quant_tick.services.aggregate_candles.get_current_time",
@@ -95,9 +151,9 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
                                 ]
                             )
                 self.assertTrue(inserted)
-                candle.refresh_from_db()
-                self.assertFalse(CandleData.objects.filter(candle=candle).exists())
-                collect_derived(candle, DAY, DAY + 2 * day)
+                if route == "command":
+                    self.assertFalse(CandleData.objects.filter(candle=candle).exists())
+                    collect_derived(candle, DAY, DAY + 2 * day)
                 candle.refresh_from_db()
                 self.assertEqual(
                     list(
@@ -276,24 +332,20 @@ class CandleRetryConcurrencyTest(BaseSymbolTest, TransactionTestCase):
                 "time_ago": 2 * day,
             }
         ]
-        with patch(
-            "quant_tick.services.aggregate_candles.get_current_time",
-            return_value=DAY + 2 * day,
+        with (
+            patch(
+                "quant_tick.services.aggregate_candles.get_current_time",
+                return_value=DAY + 2 * day,
+            ),
+            patch.object(AdaptiveCandle, "get_cache_data", insert_earlier_history),
         ):
-            with (
-                patch.object(AdaptiveCandle, "get_cache_data", insert_earlier_history),
-                self.assertRaisesRegex(
-                    RuntimeError, "(Trade source|Candle state) changed"
-                ),
-            ):
-                aggregate_candle_data(payload)
-            self.assertFalse(CandleCache.objects.filter(candle=candle).exists())
-            self.assertFalse(CandleData.objects.filter(candle=candle).exists())
-            state = TaskState.objects.get(
-                exchange=symbol.exchange, api_symbol=symbol.api_symbol
-            )
-            with patch("django.utils.timezone.now", return_value=state.next_fetch_at):
-                self.assertEqual(aggregate_candle_data(payload)["processed"], 1)
+            self.assertEqual(aggregate_candle_data(payload)["processed"], 1)
+        self.assertTrue(inserted)
+        state = TaskState.objects.get(
+            exchange=symbol.exchange, api_symbol=symbol.api_symbol
+        )
+        self.assertIsNone(state.next_fetch_at)
+        self.assertEqual(state.recent_error_count, 0)
         fresh = AdaptiveCandle.objects.create(
             symbol=symbol, date_from=DAY.date(), json_data=candle.json_data
         )

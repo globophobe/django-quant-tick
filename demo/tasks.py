@@ -222,9 +222,12 @@ def _callback_condition(
     _validate_positive_minutes(
         "CALLBACK_WINDOW_DURATION_MINUTES", callback_window_duration_minutes
     )
-    if callback_window_duration_minutes > callback_window_period_minutes:
+    # runMinutes resets at UTC midnight. An unreachable final retry would
+    # leave every run inside the callback window and never reach compaction.
+    if callback_window_duration_minutes >= min(callback_window_period_minutes, 24 * 60):
         raise ValueError(
-            "CALLBACK_WINDOW_DURATION_MINUTES must be <= CALLBACK_WINDOW_PERIOD_MINUTES."
+            "CALLBACK_WINDOW_DURATION_MINUTES must be shorter than both "
+            "CALLBACK_WINDOW_PERIOD_MINUTES and one day to reach the final retry."
         )
     return f"runMinutes % {callback_window_period_minutes} <= {callback_window_duration_minutes}"
 
@@ -237,7 +240,7 @@ def get_workflow(
     callback_window_duration_minutes: int | None = None,
     callback_strategies: list[str] | None = None,
 ) -> dict:
-    """Get workflow."""
+    """Collect on every run and defer compaction through the early callbacks."""
     aggregate_trades = urljoin(url, "aggregate-trades/")
     fetch_exchange_data_url = urljoin(url, "fetch-exchange-data/")
     compact = urljoin(url, "compact/")
@@ -391,6 +394,10 @@ def get_workflow(
             callback_window_period_minutes=callback_window_period_minutes,
             callback_window_duration_minutes=callback_window_duration_minutes,
         )
+        final_retry = (
+            f"${{runMinutes % {callback_window_period_minutes} == "
+            f"{callback_window_duration_minutes}}}"
+        )
         all_steps += [
             {
                 "maybeCallback": {
@@ -425,12 +432,7 @@ def get_workflow(
                                             "auth": {"type": "OIDC"},
                                             "body": {
                                                 "as_of": "${runTime}",
-                                                "final_retry": (
-                                                    "${"
-                                                    f"runMinutes % {callback_window_period_minutes} == "
-                                                    f"{callback_window_duration_minutes}"
-                                                    "}"
-                                                ),
+                                                "final_retry": final_retry,
                                             },
                                         },
                                     }
@@ -448,7 +450,13 @@ def get_workflow(
                         "url": _callback_notify_url(callback_url),
                         "auth": {"type": "OIDC"},
                     },
-                    "next": "compact",
+                    "next": "maybeCompact",
+                }
+            },
+            {
+                "maybeCompact": {
+                    "switch": [{"condition": final_retry, "next": "compact"}],
+                    "next": "end",
                 }
             },
         ]
