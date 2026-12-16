@@ -1,5 +1,12 @@
 # Working on this project
 
+## Data access
+
+- Never read, inspect, source, or print `.env` files or application environment
+  variables without explicit user authorization. This includes extracting
+  individual non-secret configuration values. Use example configuration files
+  and fictional values instead.
+
 ## Local checks
 
 - Run `ruff check .` at the repository root.
