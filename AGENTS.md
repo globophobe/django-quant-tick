@@ -105,7 +105,10 @@ one task lease. For each configuration it retries failed and unverified
 partitions overlapping the latest hour, then fills gaps over the seven-day
 lookback starting at UTC midnight. A transport timeout or unavailable archive
 during the retry should leave the original in place and allow gap collection
-to proceed under the lease. Compaction follows collection with a two-hour cutoff.
+to proceed under the lease. During a callback window, collect and notify on
+every run but compact only after the final retry. Outside the window or
+without callbacks, compact after collection. Trade compaction excludes the
+most recent two hours.
 
 Run manual collection, retries, compaction and cleanup sequentially for the
 same data, including with respect to scheduled jobs. Preserve task leases,
