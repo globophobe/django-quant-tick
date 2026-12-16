@@ -169,6 +169,10 @@ rows bypass invalidation and require an explicit candle retry.
 - Explicit candle retries prepare replacement output before deleting saved rows.
   Ordinary appends checkpoint progress. Respect the caller's gap allowance and
   recheck concurrent changes before writing.
+- When a checkpoint or trade input changes during scheduled aggregation, retry
+  that series once from fresh state under the same lease. A second conflict
+  defers only that series to the next run without backoff. Keep manual
+  conflicts visible to the caller.
 - Reuse cached totals on appends and content-preserving compaction. Avoid
   partition fingerprints, duplicate source histories and general replay. Limit
   compatibility to deployed checkpoint formats. A bounded read may recover a

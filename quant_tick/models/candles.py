@@ -15,7 +15,7 @@ from polymorphic.models import PolymorphicModel
 
 from quant_tick.constants import FileData, PartitionAction
 from quant_tick.controllers.candle_invalidation import CandleInvalidator
-from quant_tick.controllers.candles import CandleAggregator
+from quant_tick.controllers.candles import AggregationConflict, CandleAggregator
 from quant_tick.lib import (
     aggregate_candle,
     filter_by_timestamp,
@@ -340,7 +340,7 @@ class Candle(AbstractCodeName, PolymorphicModel):
     def lock_for_write(self, revision):
         self.lock_for_update()
         if self.cache_revision() != revision:
-            raise RuntimeError(
+            raise AggregationConflict(
                 "Candle state changed during aggregation; retry collection"
             )
 

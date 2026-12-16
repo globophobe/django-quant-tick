@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from django.db.models import QuerySet
 
 from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP, TaskType
+from quant_tick.controllers.candles import AggregationConflict
 from quant_tick.lib import get_current_time, get_min_time
 from quant_tick.lib.task_errors import is_transient_task_error
 from quant_tick.models import Candle, TaskState
@@ -58,18 +59,36 @@ class AggregateCandleService:
                 tasks.setdefault(key, (candles[0].symbol, candles, params))
         return tasks.values()
 
-    def collect(self, candles: list[Candle], params: tuple, lease: TaskLease) -> None:
+    def collect(self, candles: list[Candle], params: tuple, lease: TaskLease) -> int:
+        """Retry only the conflicting series from a fresh checkpoint under this lease."""
+        completed = 0
         for candle in candles:
             logger.info("%s: starting...", candle)
-            candle.candles(
-                *params,
-                assert_lease_owned=lease.assert_owned,
-                max_gap=MAX_CALLBACK_CANDLE_GAP,
-            )
+            for attempt in (1, 2):
+                try:
+                    candle.candles(
+                        *params,
+                        assert_lease_owned=lease.assert_owned,
+                        max_gap=MAX_CALLBACK_CANDLE_GAP,
+                    )
+                except AggregationConflict as exc:
+                    if attempt == 1:
+                        lease.assert_owned()
+                    else:
+                        logger.warning(
+                            "%s: inputs changed twice, deferring until next run: %s",
+                            candle,
+                            exc,
+                        )
+                else:
+                    completed += 1
+                    break
             lease.assert_owned()
+        return completed
 
     def aggregate(self, payloads: list[dict]) -> dict:
         processed = 0
+        deferred = 0
         skipped = set()
         for symbol, candles, params in self.get_tasks(payloads):
             task_state = TaskState.for_symbol(TaskType.AGGREGATE_CANDLES, symbol)
@@ -79,7 +98,7 @@ class AggregateCandleService:
                     continue
                 try:
                     lease.start_heartbeat()
-                    self.collect(candles, params, lease)
+                    completed = self.collect(candles, params, lease)
                 except TaskLeaseLost:
                     raise
                 except Exception as exc:
@@ -87,9 +106,15 @@ class AggregateCandleService:
                         state=task_state, backoff=not is_transient_task_error(exc)
                     )
                     raise
-                clear_task_recent_error(state=task_state)
-                processed += len(candles)
+                if completed < len(candles):
+                    mark_task_recent_error(state=task_state, backoff=False)
+                    deferred += len(candles) - completed
+                else:
+                    clear_task_recent_error(state=task_state)
+                processed += completed
 
+        if deferred:
+            return {"ok": True, "processed": processed, "deferred": deferred}
         if skipped and not processed:
             return {
                 "ok": True,
