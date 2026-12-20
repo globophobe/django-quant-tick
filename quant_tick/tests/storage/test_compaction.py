@@ -48,10 +48,14 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
             stored.write(TradeData.prepare_data(data_frames[30].iloc[:0]).read())
             stored.truncate()
         saved = list(TradeData.objects.filter(symbol=symbol).values())
-        with self.assertLogs("quant_tick.services.trade_compaction", level="WARNING"):
+        with self.assertLogs("quant_tick.services.trade_compaction", "WARNING") as logs:
             convert_trade_data_to_daily(
                 symbol, timestamp_from, timestamp_from + pd.Timedelta("1h")
             )
+        (warning,) = logs.records
+        self.assertIsNone(warning.exc_info)
+        self.assertIn(source_rows[30].timestamp.isoformat(), warning.getMessage())
+        self.assertIn("differs from saved totals", warning.getMessage())
         self.assertEqual(list(TradeData.objects.filter(symbol=symbol).values()), saved)
         with damaged.storage.open(damaged.name, "wb") as stored:
             stored.write(original)
@@ -113,6 +117,36 @@ class TradeCompactionTest(BaseWriteTradeDataTest, TestCase):
         self.assertEqual(candle["buyNotional"], candles.buyNotional.sum())
         self.assertEqual(candle["ticks"], candles.ticks.sum())
         self.assertEqual(candle["buyTicks"], candles.buyTicks.sum())
+
+    def test_unverified_minute_warns_once_without_a_traceback(self):
+        symbol = self.get_symbol(
+            exchange=Exchange.COINBASE, save_raw=False, significant_trade_filter=1
+        )
+        start = get_min_time(self.timestamp_from, "1h")
+        end = start + pd.Timedelta("1h")
+        missing = start + pd.Timedelta("9min")
+        minutes = pd.date_range(start, end, freq="min", inclusive="left")
+        candles = pd.DataFrame({"notional": Decimal(0)}, index=minutes.drop(missing))
+        candles.loc[start, "notional"] = Decimal(1)
+        raw = self.get_raw(start, price=Decimal(100), notional=Decimal(1))
+        TradeData.write(symbol, start, missing, candles, raw_trades=raw)
+        TradeData.write(symbol, missing, end, candles, raw_trades=pd.DataFrame())
+        rows = TradeData.objects.filter(symbol=symbol)
+        self.assertIsNone(rows.get(timestamp=missing).ok)
+        saved = list(rows.values())
+
+        with self.assertLogs("quant_tick.services.trade_compaction", "WARNING") as logs:
+            convert_trade_data_to_daily(symbol, start, end)
+
+        (warning,) = logs.records
+        self.assertEqual(warning.levelname, "WARNING")
+        self.assertIsNone(warning.exc_info)
+        message = warning.getMessage()
+        self.assertIn(str(symbol), message)
+        self.assertIn(missing.isoformat(), message)
+        self.assertIn("filtered_data", message)
+        self.assertIn("zero activity", message)
+        self.assertEqual(list(rows.values()), saved)
 
     def test_fileless_compaction_preserves_totals_across_quiet_minutes(self):
         symbol = self.get_symbol(exchange=Exchange.BITFINEX, save_raw=False)
