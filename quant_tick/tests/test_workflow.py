@@ -14,7 +14,7 @@ from quant_tick.models import Symbol
 
 
 class WorkflowTest(SimpleTestCase):
-    def test_workflow_calls_callback_before_compaction(self):
+    def test_workflow_defers_compaction_until_final_notification(self):
         workflow = get_workflow(
             "https://test.123/",
             [{"exchange": "coinbase", "api_symbol": "BTC-USD"}],
@@ -32,6 +32,7 @@ class WorkflowTest(SimpleTestCase):
                 "maybeCallback",
                 "callback",
                 "notify",
+                "maybeCompact",
                 "compact",
             ],
         )
@@ -73,7 +74,15 @@ class WorkflowTest(SimpleTestCase):
             "https://test.123/fetch-exchange-data/?time_ago=7d",
         )
         self.assertEqual(data_steps[1]["fetchExchangeData"]["except"]["steps"], [])
-        self.assertEqual(steps[2]["maybeCallback"]["next"], "compact")
+        self.assertEqual(
+            steps[2]["maybeCallback"],
+            {
+                "switch": [
+                    {"condition": "${runMinutes % 15 <= 5}", "next": "callback"}
+                ],
+                "next": "compact",
+            },
+        )
         self.assertEqual(steps[3]["callback"]["next"], "notify")
         callback_fanout = steps[3]["callback"]["parallel"]["for"]
         self.assertEqual(callback_fanout["value"], "callbackTarget")
@@ -94,9 +103,17 @@ class WorkflowTest(SimpleTestCase):
             },
         )
         self.assertEqual(steps[4]["notify"]["args"]["url"], "https://test.456/notify/")
-        self.assertEqual(steps[4]["notify"]["next"], "compact")
+        self.assertEqual(steps[4]["notify"]["next"], "maybeCompact")
+        final_retry = callback_step["args"]["body"]["final_retry"]
         self.assertEqual(
-            steps[5]["compact"]["args"]["url"],
+            steps[5]["maybeCompact"],
+            {
+                "switch": [{"condition": final_retry, "next": "compact"}],
+                "next": "end",
+            },
+        )
+        self.assertEqual(
+            steps[6]["compact"]["args"]["url"],
             "https://test.123/compact/?time_ago=7d",
         )
 
@@ -116,11 +133,15 @@ class WorkflowTest(SimpleTestCase):
     def test_callback_condition_rejects_missing_or_invalid_window(self):
         with self.assertRaisesRegex(ValueError, "required when CALLBACK_URL is set"):
             _callback_condition(callback_window_period_minutes=15)
-        with self.assertRaisesRegex(ValueError, "must be <="):
-            _callback_condition(
-                callback_window_period_minutes=10,
-                callback_window_duration_minutes=20,
-            )
+        for period, duration in ((10, 20), (10, 10), (1500, 1440)):
+            with (
+                self.subTest(period=period, duration=duration),
+                self.assertRaisesRegex(ValueError, "final retry"),
+            ):
+                _callback_condition(
+                    callback_window_period_minutes=period,
+                    callback_window_duration_minutes=duration,
+                )
 
     def test_workflow_requires_callback_strategies_when_callback_url_is_set(self):
         with self.assertRaisesRegex(ValueError, "CALLBACK_STRATEGIES"):

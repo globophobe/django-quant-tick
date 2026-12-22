@@ -15,7 +15,7 @@ from quant_tick.models import Symbol, TradeData
 from quant_tick.models.task_state import close_old_task_connections
 from quant_tick.services.trade_coverage import (
     source_snapshot,
-    validate_compaction_frames,
+    validate_compaction_frame,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,15 +83,25 @@ class TradeCompactor:
             }
             if not frames:
                 continue
-            try:
-                validate_compaction_frames(self.partitions, field, frames)
-            except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
-                logger.warning(
-                    "Preserving %s source partitions with incomplete trade files",
-                    self.symbol,
-                    exc_info=True,
-                )
-                return False
+            for row in self.partitions:
+                try:
+                    validate_compaction_frame(row, field, frames.get(row))
+                except (
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    AttributeError,
+                    ArithmeticError,
+                ) as exc:
+                    logger.warning(
+                        "Skipping compaction for %s at %s (%s, %d min). %s",
+                        self.symbol,
+                        row.timestamp.isoformat(),
+                        field,
+                        row.frequency,
+                        exc,
+                    )
+                    return False
             df = self._combine_frames(field, frames)
             if len(df):
                 self.files[field] = TradeData.prepare_data(df)

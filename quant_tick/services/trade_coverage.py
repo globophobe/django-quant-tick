@@ -84,31 +84,28 @@ class TradeWritePlan:
             self.include(row)
 
 
-def validate_compaction_frames(partitions, field, frames):
-    """Check totals for every representation and OHLC for the summary's source."""
-    for row in partitions:
-        payload = (row.json_data or {}).get("candle")
-        if row not in frames:
-            if (
-                row.ok is not True
-                or payload is not None
-                or any(getattr(row, name).name for name in FileData)
-            ):
-                raise ValueError("Incomplete compaction file coverage.")
-            continue
+def validate_compaction_frame(row, field, frame):
+    """Check a partition's totals and, for the summary's source, its OHLC."""
+    payload = (row.json_data or {}).get("candle")
+    if frame is None:
+        if payload is not None or any(getattr(row, name).name for name in FileData):
+            raise ValueError("Missing file for recorded trades.")
+        if row.ok is not True:
+            raise ValueError("No trade file or confirmation of zero activity.")
+        return
 
-        summary = _frame_candle(frames[row], row)
-        totals = _coverage_totals(summary or None)
-        if (payload is not None or row.ok is True) and not _matching_totals(
-            totals, _coverage_totals(payload)
-        ):
-            raise ValueError("Compaction file differs from saved totals.")
-        if (
-            payload is not None
-            and field == row.get_candle_source_data()
-            and not _matching_candle_metrics(summary, payload)
-        ):
-            raise ValueError("Compaction file differs from its saved summary.")
+    summary = _frame_candle(frame, row)
+    totals = _coverage_totals(summary or None)
+    if (payload is not None or row.ok is True) and not _matching_totals(
+        totals, _coverage_totals(payload)
+    ):
+        raise ValueError("Compaction file differs from saved totals.")
+    if (
+        payload is not None
+        and field == row.get_candle_source_data()
+        and not _matching_candle_metrics(summary, payload)
+    ):
+        raise ValueError("Compaction file differs from its saved summary.")
 
 
 def _coverage_totals(candle: dict | None) -> dict[str, Decimal]:
