@@ -5,6 +5,8 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
 
+from quant_tick.models import CandleData
+
 
 class StorageMigrationTest(TransactionTestCase):
     def test_upgrade_from_0012_preserves_candles_and_updates_storage_schema(self):
@@ -135,5 +137,26 @@ class StorageMigrationTest(TransactionTestCase):
                     cursor, "quant_tick_candle"
                 )
             self.assertNotIn("rebuild_from", {column.name for column in columns})
+
+            retired = MigrationExecutor(connection).migrate(
+                [("quant_tick", "0014_retire_candle_variance")]
+            )
+            current = retired.apps.get_model("quant_tick", "CandleData")
+            for model in (current, CandleData):
+                self.assertNotIn(
+                    "realized_variance", [field.name for field in model._meta.fields]
+                )
+
+            # Old readers can still read existing values and rows from new writers.
+            previous = apps.get_model("quant_tick", "CandleData")
+            self.assertEqual(
+                previous.objects.order_by("pk").first().realized_variance,
+                Decimal("0.04"),
+            )
+            created = CandleData.objects.create(
+                candle_id=candle.pk, timestamp=start, **totals
+            )
+            self.assertIsNone(previous.objects.get(pk=created.pk).realized_variance)
         finally:
-            MigrationExecutor(connection).migrate(new)
+            executor = MigrationExecutor(connection)
+            executor.migrate(executor.loader.graph.leaf_nodes("quant_tick"))

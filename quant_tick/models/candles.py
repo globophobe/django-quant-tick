@@ -771,10 +771,6 @@ class CandleData(models.Model):
     buy_notional = BigDecimalField(_("buy notional"))
     ticks = models.PositiveIntegerField(_("ticks"))
     buy_ticks = models.PositiveIntegerField(_("buy ticks"))
-    # Remove this retired column once all readers have stopped selecting it.
-    realized_variance = BigDecimalField(
-        _("realized variance"), null=True, editable=False
-    )
     incomplete = models.BooleanField(_("incomplete"), default=False)
     extra_data = JSONField(_("extra data"), default=dict)
     objects = CandleDataManager()

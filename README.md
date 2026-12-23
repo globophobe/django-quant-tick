@@ -56,6 +56,11 @@ pip install django-quant-tick
 Deployment
 ----------
 
+Apply migration `0013` before starting workers that omit candle variance.
+Migration `0014` removes `realized_variance` from the Django model state and
+keeps the nullable column available to older processes. Upgrade every reader
+and writer, including admin sites, before a later migration drops the column.
+
 For deployment, there are Dockerfiles. As well, there are invoke tasks for deployment to Google Cloud Run. Just as easily, the demo could be deployed to a VPS or AWS.
 
 If using Google Cloud, it is recommended to use the Cloud SQL Auth proxy, and run the management commands to collect data from your local machine. Django Quant Tick will upload the trade data to the cloud.
