@@ -138,25 +138,28 @@ class StorageMigrationTest(TransactionTestCase):
                 )
             self.assertNotIn("rebuild_from", {column.name for column in columns})
 
-            retired = MigrationExecutor(connection).migrate(
-                [("quant_tick", "0014_retire_candle_variance")]
-            )
-            current = retired.apps.get_model("quant_tick", "CandleData")
-            for model in (current, CandleData):
-                self.assertNotIn(
-                    "realized_variance", [field.name for field in model._meta.fields]
-                )
-
-            # Old readers can still read existing values and rows from new writers.
             previous = apps.get_model("quant_tick", "CandleData")
+            retained = list(previous.objects.order_by("pk").values())
+            for item in retained:
+                del item["realized_variance"]
+
+            MigrationExecutor(connection).migrate(
+                [("quant_tick", "0014_remove_candledata_realized_variance")]
+            )
+            with connection.cursor() as cursor:
+                columns = connection.introspection.get_table_description(
+                    cursor, CandleData._meta.db_table
+                )
+            self.assertNotIn("realized_variance", {column.name for column in columns})
+            self.assertEqual(list(CandleData.objects.order_by("pk").values()), retained)
+            CandleData.objects.create(candle_id=candle.pk, timestamp=start, **totals)
+
+            # Reversal restores the column for old readers without recovering values.
+            MigrationExecutor(connection).migrate(new)
             self.assertEqual(
-                previous.objects.order_by("pk").first().realized_variance,
-                Decimal("0.04"),
+                list(previous.objects.values_list("realized_variance", flat=True)),
+                [None] * (len(retained) + 1),
             )
-            created = CandleData.objects.create(
-                candle_id=candle.pk, timestamp=start, **totals
-            )
-            self.assertIsNone(previous.objects.get(pk=created.pk).realized_variance)
         finally:
             executor = MigrationExecutor(connection)
             executor.migrate(executor.loader.graph.leaf_nodes("quant_tick"))

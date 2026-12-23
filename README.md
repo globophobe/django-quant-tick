@@ -56,10 +56,11 @@ pip install django-quant-tick
 Deployment
 ----------
 
-Apply migration `0013` before starting workers that omit candle variance.
-Migration `0014` removes `realized_variance` from the Django model state and
-keeps the nullable column available to older processes. Upgrade every reader
-and writer, including admin sites, before a later migration drops the column.
+Version 0.2.5 drops `CandleData.realized_variance` in migration `0014`.
+Stop scheduling work, let active jobs finish and stop all older readers and
+writers, including admin sites. Apply the migration once per database, then
+start the updated services. To roll back, reverse `0014` before starting
+older code. This restores a nullable column with no historical values.
 
 For deployment, there are Dockerfiles. As well, there are invoke tasks for deployment to Google Cloud Run. Just as easily, the demo could be deployed to a VPS or AWS.
 
