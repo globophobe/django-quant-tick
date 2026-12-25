@@ -4,8 +4,7 @@ Both current collection and retries use the same backfillable estimate. Phoenix
 settings are small independent checkpoints: prefer preceding observations, or
 explicitly label the earliest recorded settings as a historical assumption.
 Inputs are uploaded before replacing a checkpoint and its hourly summary.
-Hyperliquid skips hours before decoded archive coverage; explicit retries remove
-unsupported estimates in the requested range without fetching their inputs.
+Hyperliquid collection and retries skip hours before decoded archive coverage.
 Without the optional Solana endpoint, Phoenix retains saved estimates while
 native REST statistics can still be collected.
 """
@@ -130,30 +129,6 @@ def collect_parameters(symbol, *, assert_lease_owned=None):
     )
 
 
-def clear_unsupported_history(symbol, start, end, *, assert_lease_owned=None):
-    """Remove only liquidation summaries and inputs, preserving other statistics."""
-    with transaction.atomic():
-        if assert_lease_owned:
-            assert_lease_owned()
-        Symbol.objects.select_for_update().get(pk=symbol.pk)
-        rows = (
-            PerpetualStatsData.objects.in_range(symbol, 60, start, end)
-            .select_for_update()
-            .filter(json_data__has_key="liquidation_exposure")
-        )
-        for row in rows:
-            del row.json_data["liquidation_exposure"]
-            row.save(update_fields=["json_data"])
-        Checkpoint.objects.filter(
-            symbol=symbol,
-            checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
-            timestamp__gte=start,
-            timestamp__lt=end,
-        ).delete()
-        if assert_lease_owned:
-            assert_lease_owned()
-
-
 def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None):
     if symbol.api_symbol != "BTC":
         return
@@ -162,23 +137,14 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
     if symbol.exchange == Exchange.PHOENIX and not solana_available():
         return
     start = pd.Timestamp(start).ceil("h")
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        start = max(start, archive.HISTORY_START)
     end = min(
         pd.Timestamp(end),
         pd.Timestamp(get_current_time()).floor("h") + pd.Timedelta(hours=1),
     )
     if start >= end:
         return
-    if symbol.exchange == Exchange.HYPERLIQUID and start < archive.HISTORY_START:
-        if retry:
-            clear_unsupported_history(
-                symbol,
-                start,
-                min(end, archive.HISTORY_START),
-                assert_lease_owned=assert_lease_owned,
-            )
-        start = archive.HISTORY_START
-        if start >= end:
-            return
     pending = set(pd.date_range(start, end, freq="h", inclusive="left"))
     if not retry:
         completed = PerpetualStatsData.objects.in_range(symbol, 60, start, end).filter(

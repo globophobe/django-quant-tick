@@ -6,7 +6,7 @@ from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pandas as pd
 from django.core.files.storage import default_storage
@@ -368,8 +368,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
         _, files = default_storage.listdir(str(Path(original.file_data.name).parent))
         self.assertEqual(files, [Path(original.file_data.name).name])
 
-    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test"})
-    def test_retry_replaces_or_removes_only_requested_liquidation_history(self):
+    def test_collection_replaces_an_outdated_liquidation_estimate(self):
         snapshots.persist(self.symbol, self.state)
         original = Checkpoint.objects.get()
         original.timestamp = self.hour + pd.Timedelta(minutes=20)
@@ -398,94 +397,61 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
         )
         self.assertEqual(set(row.json_data), {"liquidation_exposure"})
 
-        boundary = archive.HISTORY_START
+    def test_liquidation_skips_hours_before_decoded_archive_coverage(self):
+        end = archive.HISTORY_START
+        start = end - pd.Timedelta(hours=1)
+        with patch.object(archive, "anchors") as anchors, self.assertNumQueries(0):
+            for retry in (False, True):
+                snapshots.collect_history(self.symbol, start, end, retry=retry)
+        anchors.assert_not_called()
+
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test"})
+    def test_retry_applies_archive_cutoff_only_to_liquidation_estimates(self):
+        boundary = pd.Timestamp("2026-09-26T20:00Z")
         start, end = boundary - pd.Timedelta(hours=1), boundary + pd.Timedelta(hours=1)
-        old = {}
-        for hour in (start - pd.Timedelta(hours=1), start, boundary):
-            state = {
-                **self.state,
-                "timestamp": hour,
-                "available_at": hour,
-                "summary": {
-                    **self.state["summary"],
-                    "reference_timestamp": hour - pd.Timedelta(minutes=5),
-                    "available_at": hour,
-                },
-            }
-            snapshots.persist(self.symbol, state)
-            old[hour] = Checkpoint.objects.get(timestamp=hour)
-            row = PerpetualStatsData.objects.get(timestamp=hour)
-            row.open_interest = 10
-            row.json_data["trade_position_flow_validated"] = True
-            row.save()
+        state = {
+            **self.state,
+            "timestamp": boundary,
+            "available_at": boundary,
+            "summary": {
+                **self.state["summary"],
+                "reference_timestamp": boundary - pd.Timedelta(minutes=5),
+                "available_at": boundary,
+            },
+        }
         module = "quant_tick.exchanges.perpetual_stats"
         with (
             patch(module + ".get_current_time", return_value=self.hour),
             patch(module + ".perpetual_stats_api") as statistics,
-            patch.object(archive, "query") as query,
             patch.object(archive, "anchors", return_value={boundary: [{}]}) as anchors,
             patch.object(archive, "fetch_snapshot", return_value=state) as fetch,
         ):
-            snapshots.collect_history(self.symbol, start, boundary)
-            anchors.assert_not_called()
-            fetch.assert_not_called()
-            self.assertTrue(Checkpoint.objects.filter(pk=old[start].pk).exists())
             statistics.return_value = pd.DataFrame(
                 [{"timestamp": hour, "open_interest": 10} for hour in (start, boundary)]
             ).set_index("timestamp")
-            with self.captureOnCommitCallbacks(execute=True):
-                call_command(
-                    "perpetual_stats",
-                    "--code-name",
-                    self.symbol.code_name,
-                    "--date-from",
-                    start.strftime("%Y-%m-%d"),
-                    "--time-from",
-                    start.strftime("%H:%M"),
-                    "--date-to",
-                    end.strftime("%Y-%m-%d"),
-                    "--time-to",
-                    end.strftime("%H:%M"),
-                    "--retry",
-                )
-            statistics.assert_called_once_with(self.symbol, start, end)
-            anchors.assert_called_once_with(boundary, end)
-            fetch.assert_called_once_with(boundary, {})
-            query.assert_not_called()
-            self.assertFalse(Checkpoint.objects.filter(pk=old[start].pk).exists())
-            self.assertFalse(default_storage.exists(old[start].file_data.name))
-            row = PerpetualStatsData.objects.get(timestamp=start)
-            self.assertEqual(row.open_interest, 10)
-            self.assertEqual(row.json_data, {"trade_position_flow_validated": True})
-            for hour in (start - pd.Timedelta(hours=1), boundary, self.hour):
-                row = PerpetualStatsData.objects.get(timestamp=hour)
-                self.assertIn("liquidation_exposure", row.json_data)
-            outside = old[start - pd.Timedelta(hours=1)]
-            self.assertEqual(
-                Checkpoint.objects.get(timestamp=outside.timestamp), outside
+            call_command(
+                "perpetual_stats",
+                "--code-name",
+                self.symbol.code_name,
+                "--date-from",
+                start.strftime("%Y-%m-%d"),
+                "--time-from",
+                start.strftime("%H:%M"),
+                "--date-to",
+                end.strftime("%Y-%m-%d"),
+                "--time-to",
+                end.strftime("%H:%M"),
+                "--retry",
             )
-            self.assertTrue(default_storage.exists(outside.file_data.name))
-            lease = Mock(side_effect=[None, RuntimeError("lease lost")])
-            with self.assertRaisesRegex(RuntimeError, "lease lost"):
-                snapshots.collect_history(
-                    self.symbol,
-                    outside.timestamp,
-                    start,
-                    retry=True,
-                    assert_lease_owned=lease,
-                )
-            self.assertTrue(Checkpoint.objects.filter(pk=outside.pk).exists())
-            self.assertTrue(default_storage.exists(outside.file_data.name))
-            self.assertIn(
-                "liquidation_exposure",
-                PerpetualStatsData.objects.get(timestamp=outside.timestamp).json_data,
-            )
-            anchors.reset_mock()
-            fetch.reset_mock()
-            snapshots.collect_history(self.symbol, start, boundary, retry=True)
-            anchors.assert_not_called()
-            fetch.assert_not_called()
-            query.assert_not_called()
+        statistics.assert_called_once_with(self.symbol, start, end)
+        anchors.assert_called_once_with(boundary, end)
+        fetch.assert_called_once_with(boundary, {})
+        earlier, current = PerpetualStatsData.objects.order_by("timestamp")
+        self.assertEqual((earlier.timestamp, current.timestamp), (start, boundary))
+        self.assertEqual((earlier.open_interest, current.open_interest), (10, 10))
+        self.assertNotIn("liquidation_exposure", earlier.json_data or {})
+        self.assertIn("liquidation_exposure", current.json_data)
+        self.assertEqual(Checkpoint.objects.get().timestamp, boundary)
 
     def test_parameters_survive_estimate_retry_and_failed_replacement(self):
         parameters, _, _ = phoenix_history_inputs(self.hour)
