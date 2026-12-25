@@ -62,6 +62,12 @@ writers, including admin sites. Apply the migration once per database, then
 start the updated services. To roll back, reverse `0014` before starting
 older code. This restores a nullable column with no historical values.
 
+Version 0.2.5 reads checkpoint state from verified files. Before upgrading,
+check that any retained Phoenix position and snapshot checkpoints contain
+version 2 portfolios and have readable files. Use 0.2.4 to replay older
+positions while the required Solana history is available. Databases without
+Phoenix checkpoints need no checkpoint conversion.
+
 For deployment, there are Dockerfiles. As well, there are invoke tasks for deployment to Google Cloud Run. Just as easily, the demo could be deployed to a VPS or AWS.
 
 If using Google Cloud, it is recommended to use the Cloud SQL Auth proxy, and run the management commands to collect data from your local machine. Django Quant Tick will upload the trade data to the cloud.

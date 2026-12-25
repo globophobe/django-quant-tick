@@ -229,8 +229,8 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
                     "%s: no usable liquidation snapshot for %s", symbol, hour
                 )
         else:
-            # Position checkpoints can be converted concurrently; read under the
-            # same row lock as their writer. Risk parameters are immutable.
+            # A replay can replace the file when a funding basis becomes known.
+            # Keep its row locked through the read. Risk parameters are immutable.
             with transaction.atomic():
                 checkpoint = Checkpoint.objects.select_for_update().get(
                     pk=candidates[hour]

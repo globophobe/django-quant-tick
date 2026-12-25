@@ -22,6 +22,7 @@ from quant_tick.exchanges.perpetual_stats import perpetual_stats
 from quant_tick.exchanges.phoenix import accounts
 from quant_tick.exchanges.phoenix import liquidation_history as phoenix_archive
 from quant_tick.exchanges.phoenix import risk_parameters as phoenix_parameters
+from quant_tick.exchanges.phoenix.history import PhoenixPositionHistory
 from quant_tick.exchanges.quicknode import liquidation as archive
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
@@ -34,7 +35,7 @@ def fixture(name):
 
 
 def phoenix_history_inputs(hour):
-    user = "01" * 32
+    user, counterparty = "01" * 32, "02" * 32
     market = {
         "tick_size": 1,
         "decimals": 0,
@@ -51,10 +52,17 @@ def phoenix_history_inputs(hour):
     replay = {
         "version": 2,
         "slot": 100,
+        "asset_id": 1,
+        "history_address": "history",
+        "history_head": {"slot": 100, "signature": "saved-signature"},
+        "clock": None,
         "quote_decimals": 0,
-        "positions": {user: 1},
+        "positions": {user: 1, counterparty: -1},
         "base_lot_decimals": 0,
-        "portfolios": {user: {"collateral": 60, "positions": {"1": [1, -1000, 2]}}},
+        "portfolios": {
+            user: {"collateral": 60, "positions": {"1": [1, -1000, 2]}},
+            counterparty: {"collateral": 60, "positions": {"1": [-1, 1000, 2]}},
+        },
         "assets": {"1": {"symbol": "BTC", "tick_size": 1, "decimals": 0}},
     }
     prices = {1: {"ticks": 1000, "funding": 2}}
@@ -669,13 +677,9 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
     def test_phoenix_history_uses_replayed_cohort_and_recorded_parameter_evidence(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
-        parameters, _, _ = phoenix_history_inputs(self.hour)
-        replay = Checkpoint.objects.create(
-            symbol=self.symbol,
-            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-            timestamp=self.hour,
-            json_data={"version": 2, "positions": {"old_account": 1}},
-        )
+        parameters, replay, _ = phoenix_history_inputs(self.hour)
+        writer = PhoenixPositionHistory(self.symbol)
+        writer.save(self.hour, replay)
         with (
             patch.object(
                 snapshots,
@@ -692,18 +696,19 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
                 self.symbol, self.hour, self.hour + pd.Timedelta(hours=1), retry=True
             )
             fetch_parameters.assert_called_once()
-            self.assertEqual(fetch.call_args.args[1], replay.json_data)
+            self.assertEqual(fetch.call_args.args[1], replay)
             self.assertEqual(
                 pd.Timestamp(fetch.call_args.args[2]["timestamp"]),
                 parameters["timestamp"],
             )
-            replay.timestamp += pd.Timedelta(hours=1)
-            replay.save()
+            later = self.hour + pd.Timedelta(hours=1)
+            writer.save(later, replay)
             snapshots.collect_history(
-                self.symbol, self.hour, self.hour + pd.Timedelta(hours=2), retry=True
+                self.symbol, later, later + pd.Timedelta(hours=1), retry=True
             )
             fetch_parameters.assert_called_once()
-            self.assertEqual(fetch.call_args.args[1], replay.json_data)
+            self.assertEqual(fetch.call_args.args[0], later)
+            self.assertEqual(fetch.call_args.args[1], replay)
             self.assertEqual(
                 pd.Timestamp(fetch.call_args.args[2]["timestamp"]),
                 parameters["timestamp"],
@@ -727,13 +732,9 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
 
         def commit(write_statistics):
             # The boundary cohort becomes available only after position replay.
-            Checkpoint.objects.get_or_create(
-                symbol=self.symbol,
-                checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-                timestamp=self.hour,
-                defaults={"json_data": replay},
-            )
-            write_statistics()
+            writer = PhoenixPositionHistory(self.symbol)
+            writer.pending = [(self.hour, replay)]
+            writer.commit(write_statistics)
 
         with (
             patch(module + ".get_current_time", return_value=now) as clock,
@@ -803,12 +804,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
             reference,
             checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
         )
-        Checkpoint.objects.create(
-            symbol=self.symbol,
-            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-            timestamp=self.hour,
-            json_data=replay,
-        )
+        PhoenixPositionHistory(self.symbol).save(self.hour, replay)
         for retry, initial in (
             (False, {}),
             (True, {}),
@@ -970,12 +966,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
             checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
         )
         for hour in (start, self.hour):
-            Checkpoint.objects.create(
-                symbol=self.symbol,
-                checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-                timestamp=hour,
-                json_data=replay,
-            )
+            PhoenixPositionHistory(self.symbol).save(hour, replay)
             PerpetualStatsData.objects.update_or_create(
                 symbol=self.symbol,
                 frequency=60,
@@ -1036,12 +1027,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
             price_history_head={"slot": 100, "signature": "saved-signature"},
             snapshot_slot=100,
         )
-        position = Checkpoint.objects.create(
-            symbol=self.symbol,
-            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-            timestamp=self.hour,
-            json_data=replay,
-        )
+        position = PhoenixPositionHistory(self.symbol).save(self.hour, replay)
         snapshots.persist(
             self.symbol,
             parameters,
