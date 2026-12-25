@@ -33,6 +33,8 @@ from quant_tick.exchanges.phoenix.market_history import phoenix_market_history
 from quant_tick.exchanges.quicknode import solana
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
+from .base import CheckpointTransactionTestCase
+
 
 def observation(timestamp, **overrides):
     return {
@@ -956,11 +958,16 @@ class PhoenixReversePositionsTest(SimpleTestCase):
                 solana.latest_address_signature("buffer", 140)
 
 
-@override_settings(
-    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
-)
-class PhoenixHistoryCollectionTest(TestCase):
+class PhoenixHistoryFixture:
     def setUp(self):
+        super().setUp()
+        self.enterContext(
+            override_settings(
+                STORAGES={
+                    "default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}
+                }
+            )
+        )
         self.enterContext(
             patch("quant_tick.exchanges.liquidation_snapshots.collect_parameters")
         )
@@ -1062,6 +1069,89 @@ class PhoenixHistoryCollectionTest(TestCase):
             )
         )
 
+    def replay_at_end(self):
+        writer = history.PhoenixPositionHistory(self.symbol)
+        writer.load(self.end)
+        writer.rewind(self.end)
+        return writer
+
+    def position_only_checkpoint(self, timestamp, state, *, inline=False):
+        old = {
+            key: value
+            for key, value in state.items()
+            if key not in {"portfolios", "assets"}
+        }
+        old.update(version=1, history_address="old-buffer")
+        raw = json.dumps(old).encode()
+        metadata = {"version": 1, "sha256": hashlib.sha256(raw).hexdigest()}
+        checkpoint = Checkpoint.objects.create(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=timestamp,
+            json_data=old if inline else metadata,
+        )
+        if not inline:
+            checkpoint.file_data.save("state.json.gz", ContentFile(gzip.compress(raw)))
+        return checkpoint, old
+
+
+class PhoenixHistoryCommitTest(PhoenixHistoryFixture, CheckpointTransactionTestCase):
+    def test_position_upgrade_survives_lost_commit_reply(self):
+        writer = self.replay_at_end()
+        state = writer.replay.dump()
+        checkpoint, _ = self.position_only_checkpoint(self.end, state)
+        with self.lost_commit_reply():
+            writer.save(self.end, state)
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.read_state(), state)
+        resumed = history.PhoenixPositionHistory(self.symbol)
+        resumed.load(self.end)
+        self.assertEqual(resumed.replay.dump(), state)
+        self.snapshot.assert_called_once()
+
+    def test_hourly_statistics_and_both_boundaries_survive_lost_commit_reply(self):
+        writer = self.replay_at_end()
+        start = self.end - timedelta(hours=1)
+        frame = phoenix_market_history(
+            self.symbol.api_symbol, start, self.end, position_history=writer
+        )
+        boundaries = dict(writer.pending)
+        self.assertEqual(set(boundaries), {start, self.end})
+        self.position_only_checkpoint(start, writer.replay.dump(), inline=True)
+
+        def write_statistics():
+            PerpetualStatsData.write(self.symbol, 60, start, self.end, frame)
+
+        with self.lost_commit_reply():
+            writer.commit(write_statistics)
+        self.assertEqual(PerpetualStatsData.objects.get().timestamp, start)
+        self.assertEqual(Checkpoint.objects.count(), 2)
+        for timestamp, state in boundaries.items():
+            checkpoint = Checkpoint.objects.get(timestamp=timestamp)
+            self.assertEqual(checkpoint.read_state(), state)
+        self.rpc.return_value = {"data": self.txs[2:], "paginationToken": None}
+        perpetual_stats(self.symbol, self.start, self.end)
+        self.snapshot.assert_called_once()
+        self.assertEqual(PerpetualStatsData.objects.count(), 2)
+
+    def test_inline_conversion_survives_lost_commit_reply(self):
+        writer = self.replay_at_end()
+        state = writer.replay.dump()
+        checkpoint = Checkpoint.objects.create(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=self.end,
+            json_data=state,
+        )
+        with self.lost_commit_reply():
+            writer.load(self.end)
+        checkpoint.refresh_from_db()
+        self.assertTrue(checkpoint.file_data)
+        writer.load(self.end)
+        self.assertEqual(writer.replay.dump(), state)
+
+
+class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
     def test_newest_first_collection_backfills_ratios_and_resumes_after_a_failure(self):
         self.rpc.side_effect = [
             {"data": self.txs[:3], "paginationToken": "110:0"},
@@ -1314,24 +1404,9 @@ class PhoenixHistoryCollectionTest(TestCase):
         self.assertEqual(PerpetualStatsData.objects.count(), 2)
 
     def test_position_only_checkpoint_is_replaced_only_after_successful_replay(self):
-        writer = history.PhoenixPositionHistory(self.symbol)
-        writer.load(self.end)
-        writer.rewind(self.end)
+        writer = self.replay_at_end()
         state = writer.replay.dump()
-        old = {
-            key: value
-            for key, value in state.items()
-            if key not in {"portfolios", "assets"}
-        }
-        old.update(version=1, history_address="old-buffer")
-        raw = json.dumps(old).encode()
-        checkpoint = Checkpoint.objects.create(
-            symbol=self.symbol,
-            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-            timestamp=self.end,
-            json_data={"version": 1, "sha256": hashlib.sha256(raw).hexdigest()},
-        )
-        checkpoint.file_data.save("state.json.gz", ContentFile(gzip.compress(raw)))
+        checkpoint, old = self.position_only_checkpoint(self.end, state)
         old_name = checkpoint.file_data.name
         with (
             patch.object(Checkpoint, "save", side_effect=RuntimeError("failed write")),
@@ -1404,9 +1479,7 @@ class PhoenixHistoryCollectionTest(TestCase):
                     checkpoint.delete()
 
     def test_concurrent_snapshot_replacement_reselects_the_committed_checkpoint(self):
-        writer = history.PhoenixPositionHistory(self.symbol)
-        writer.load(self.end)
-        writer.rewind(self.end)
+        writer = self.replay_at_end()
         snapshot = Checkpoint.objects.get()
         reader = history.PhoenixPositionHistory(self.symbol)
         first = QuerySet.first

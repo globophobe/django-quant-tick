@@ -1,4 +1,5 @@
 import logging
+from contextlib import ExitStack, contextmanager
 
 from django.db import transaction
 from django.db.models.signals import post_delete, pre_delete
@@ -14,6 +15,26 @@ def discard(storage, name):
         storage.delete(name)
     except Exception:
         logger.exception("Stored file cleanup failed: %s", name)
+
+
+@contextmanager
+def checkpoint_transaction(*, uploaded=None):
+    """Discard new uploads if writing the checkpoint fails before commit.
+
+    Pass a file staged before the transaction as `uploaded`. Register any
+    files saved inside the transaction with the yielded callback.
+    """
+    with ExitStack() as cleanup:
+
+        def track_upload(field):
+            cleanup.callback(discard, field.storage, field.name)
+
+        if uploaded is not None:
+            track_upload(uploaded)
+        with transaction.atomic():
+            yield track_upload
+            # A lost COMMIT reply can still mean the rows reference these files.
+            cleanup.pop_all()
 
 
 @receiver(pre_delete, sender=Checkpoint, dispatch_uid="checkpoint_pre_delete")

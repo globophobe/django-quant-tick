@@ -23,7 +23,7 @@ from django.db import transaction
 from quant_tick.constants import CheckpointType, Exchange
 from quant_tick.lib import get_current_time
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
-from quant_tick.signals.files import discard
+from quant_tick.signals.files import checkpoint_transaction, discard
 
 from .liquidation_exposure import VERSION
 from .phoenix import liquidation_history as phoenix_archive
@@ -67,46 +67,41 @@ def persist(
         timestamp=timestamp,
         json_data=meta,
     )
-    try:
+    if assert_lease_owned:
+        assert_lease_owned()
+    checkpoint.file_data.save(
+        "snapshot.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
+    )
+    with checkpoint_transaction(uploaded=checkpoint.file_data):
         if assert_lease_owned:
             assert_lease_owned()
-        checkpoint.file_data.save(
-            "snapshot.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
+        Symbol.objects.select_for_update().get(pk=symbol.pk)
+        queryset = Checkpoint.objects.filter(
+            symbol=symbol,
+            checkpoint_type=checkpoint_type,
+            timestamp__gte=hour,
+            timestamp__lt=hour + pd.Timedelta(hours=1),
         )
-        with transaction.atomic():
-            if assert_lease_owned:
-                assert_lease_owned()
-            Symbol.objects.select_for_update().get(pk=symbol.pk)
-            queryset = Checkpoint.objects.filter(
-                symbol=symbol,
-                checkpoint_type=checkpoint_type,
-                timestamp__gte=hour,
-                timestamp__lt=hour + pd.Timedelta(hours=1),
+        if parameters and queryset.exists():
+            transaction.on_commit(
+                partial(
+                    discard, checkpoint.file_data.storage, checkpoint.file_data.name
+                )
             )
-            if parameters and queryset.exists():
-                transaction.on_commit(
-                    partial(
-                        discard, checkpoint.file_data.storage, checkpoint.file_data.name
-                    )
-                )
-            else:
-                queryset.delete()
-                checkpoint.save(force_insert=True)
-            if summary is not None:
-                row, _ = PerpetualStatsData.objects.select_for_update().get_or_create(
-                    symbol=symbol, frequency=60, timestamp=hour
-                )
-                row.json_data = {
-                    **(row.json_data or {}),
-                    "liquidation_exposure": summary,
-                }
-                row.save(update_fields=["json_data"])
-            if assert_lease_owned:
-                assert_lease_owned()
-    except Exception:
-        if checkpoint.file_data.name:
-            discard(checkpoint.file_data.storage, checkpoint.file_data.name)
-        raise
+        else:
+            queryset.delete()
+            checkpoint.save(force_insert=True)
+        if summary is not None:
+            row, _ = PerpetualStatsData.objects.select_for_update().get_or_create(
+                symbol=symbol, frequency=60, timestamp=hour
+            )
+            row.json_data = {
+                **(row.json_data or {}),
+                "liquidation_exposure": summary,
+            }
+            row.save(update_fields=["json_data"])
+        if assert_lease_owned:
+            assert_lease_owned()
 
 
 def collect_parameters(symbol, *, assert_lease_owned=None):

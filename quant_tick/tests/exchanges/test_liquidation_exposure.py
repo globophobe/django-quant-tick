@@ -25,6 +25,8 @@ from quant_tick.exchanges.phoenix import risk_parameters as phoenix_parameters
 from quant_tick.exchanges.quicknode import liquidation as archive
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
+from .base import CheckpointTransactionTestCase
+
 
 def fixture(name):
     path = Path(__file__).parents[1] / "fixtures" / name
@@ -235,8 +237,9 @@ class PhoenixRiskParametersTest(SimpleTestCase):
                 phoenix_parameters.fetch_parameters()
 
 
-class LiquidationPersistenceTest(TestCase):
+class LiquidationFixture:
     def setUp(self):
+        super().setUp()
         self.enterContext(
             override_settings(
                 STORAGES={
@@ -263,6 +266,37 @@ class LiquidationPersistenceTest(TestCase):
             },
         }
 
+
+class LiquidationCommitTest(LiquidationFixture, CheckpointTransactionTestCase):
+    def test_replacement_and_summary_survive_lost_commit_reply(self):
+        snapshots.persist(self.symbol, self.state)
+        self.state["summary"]["long"]["coverage"] = Decimal("0.9")
+        with self.lost_commit_reply():
+            snapshots.persist(self.symbol, self.state)
+        saved = Checkpoint.objects.get().read_state()
+        self.assertEqual(saved["summary"]["long"]["coverage"], "0.9")
+        row = PerpetualStatsData.objects.get()
+        self.assertEqual(
+            row.json_data["liquidation_exposure"]["long"]["coverage"], Decimal("0.9")
+        )
+
+    def test_phoenix_parameters_survive_lost_commit_reply_and_retry(self):
+        self.symbol.exchange = Exchange.PHOENIX
+        self.symbol.save()
+        parameters, _, _ = phoenix_history_inputs(self.hour)
+        kind = CheckpointType.PHOENIX_RISK_PARAMETERS
+        with self.lost_commit_reply():
+            snapshots.persist(self.symbol, parameters, checkpoint_type=kind)
+        original = Checkpoint.objects.get()
+        snapshots.persist(self.symbol, parameters, checkpoint_type=kind)
+        checkpoint = Checkpoint.objects.get()
+        self.assertEqual(checkpoint.pk, original.pk)
+        self.assertEqual(
+            checkpoint.read_state(), json.loads(json.dumps(parameters, default=str))
+        )
+
+
+class LiquidationPersistenceTest(LiquidationFixture, TestCase):
     def test_checkpoint_and_summary_survive_statistics_updates(self):
         snapshots.persist(self.symbol, self.state)
         checkpoint = Checkpoint.objects.get()

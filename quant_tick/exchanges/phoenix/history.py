@@ -25,7 +25,6 @@ import gzip
 import hashlib
 import json
 from collections import Counter, defaultdict
-from contextlib import ExitStack
 from copy import deepcopy
 from datetime import timedelta
 from decimal import Decimal
@@ -37,7 +36,7 @@ from django.db import transaction
 
 from quant_tick.constants import CheckpointType
 from quant_tick.models import Checkpoint
-from quant_tick.signals.files import discard
+from quant_tick.signals.files import checkpoint_transaction, discard
 
 from ..position_metrics import minute_open_interest
 from ..quicknode.solana import address_transactions, latest_address_signature
@@ -264,15 +263,13 @@ class PhoenixPositionHistory:
         self.snapshot_id = None
 
     def save(self, timestamp, state, *, checkpoint_type=None):
-        with ExitStack() as cleanup:
-            with transaction.atomic():
-                checkpoint = self._save(timestamp, state, checkpoint_type, cleanup)
-            cleanup.pop_all()
+        with checkpoint_transaction() as track_upload:
+            checkpoint = self._save(timestamp, state, checkpoint_type, track_upload)
         if checkpoint_type is None:
             self.snapshot_id = None
         return checkpoint
 
-    def _save(self, timestamp, state, checkpoint_type, cleanup):
+    def _save(self, timestamp, state, checkpoint_type, track_upload):
         if self.assert_lease_owned is not None:
             self.assert_lease_owned()
         checkpoint, created = Checkpoint.objects.select_for_update().get_or_create(
@@ -310,9 +307,7 @@ class PhoenixPositionHistory:
             checkpoint.file_data.save(
                 "state.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
             )
-            cleanup.callback(
-                discard, checkpoint.file_data.storage, checkpoint.file_data.name
-            )
+            track_upload(checkpoint.file_data)
             checkpoint.json_data = {
                 **{
                     key: value
@@ -392,31 +387,29 @@ class PhoenixPositionHistory:
     def load(self, end):
         while True:
             selected = self._checkpoint(end)
-            with ExitStack() as cleanup:
-                with transaction.atomic():
-                    if self.assert_lease_owned is not None:
-                        self.assert_lease_owned()
-                    # Deletion removes the file on commit; hold its row through
-                    # the read and any conversion of an existing inline state.
-                    checkpoint = (
-                        Checkpoint.objects.select_for_update()
-                        .filter(pk=selected.pk)
-                        .first()
+            with checkpoint_transaction() as track_upload:
+                if self.assert_lease_owned is not None:
+                    self.assert_lease_owned()
+                # Deletion removes the file on commit. Hold its row through
+                # the read and any conversion of an existing inline state.
+                checkpoint = (
+                    Checkpoint.objects.select_for_update()
+                    .filter(pk=selected.pk)
+                    .first()
+                )
+                if checkpoint is None:
+                    continue
+                state = checkpoint.read_state()
+                if not state.get("history_head"):
+                    raise ValueError("Phoenix checkpoint lacks its ledger boundary")
+                replay = ReversePortfolios(state)
+                if not checkpoint.file_data:
+                    self._save(
+                        checkpoint.timestamp,
+                        state,
+                        checkpoint.checkpoint_type,
+                        track_upload,
                     )
-                    if checkpoint is None:
-                        continue
-                    state = checkpoint.read_state()
-                    if not state.get("history_head"):
-                        raise ValueError("Phoenix checkpoint lacks its ledger boundary")
-                    replay = ReversePortfolios(state)
-                    if not checkpoint.file_data:
-                        self._save(
-                            checkpoint.timestamp,
-                            state,
-                            checkpoint.checkpoint_type,
-                            cleanup,
-                        )
-                cleanup.pop_all()
             break
         self.boundary = checkpoint.timestamp
         self.transactions = iter(
@@ -573,12 +566,10 @@ class PhoenixPositionHistory:
         return {**flows, **values}
 
     def commit(self, write_statistics):
-        """Commit statistics and checkpoints together; discard uploads on rollback."""
-        with ExitStack() as cleanup:
-            with transaction.atomic():
-                write_statistics()
-                for timestamp, state in self.pending:
-                    self._save(timestamp, state, None, cleanup)
-            cleanup.pop_all()
+        """Commit statistics and both checkpoint boundaries together."""
+        with checkpoint_transaction() as track_upload:
+            write_statistics()
+            for timestamp, state in self.pending:
+                self._save(timestamp, state, None, track_upload)
         self.snapshot_id = None
         self.pending = []
