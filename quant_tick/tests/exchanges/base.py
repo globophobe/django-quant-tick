@@ -5,7 +5,7 @@ from django.db import OperationalError, connection
 from django.test import TransactionTestCase
 
 
-class CheckpointTransactionTestCase(TransactionTestCase):
+class FileTransactionTestCase(TransactionTestCase):
     @contextmanager
     def lost_commit_reply(self):
         """Commit the real transaction, then lose its acknowledgement."""

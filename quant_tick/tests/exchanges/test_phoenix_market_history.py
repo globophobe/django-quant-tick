@@ -33,7 +33,7 @@ from quant_tick.exchanges.phoenix.market_history import phoenix_market_history
 from quant_tick.exchanges.quicknode import solana
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
-from .base import CheckpointTransactionTestCase
+from .base import FileTransactionTestCase
 
 
 def observation(timestamp, **overrides):
@@ -1095,7 +1095,7 @@ class PhoenixHistoryFixture:
         return checkpoint, old
 
 
-class PhoenixHistoryCommitTest(PhoenixHistoryFixture, CheckpointTransactionTestCase):
+class PhoenixHistoryCommitTest(PhoenixHistoryFixture, FileTransactionTestCase):
     def test_position_upgrade_survives_lost_commit_reply(self):
         writer = self.replay_at_end()
         state = writer.replay.dump()

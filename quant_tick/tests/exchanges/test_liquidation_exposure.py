@@ -25,7 +25,7 @@ from quant_tick.exchanges.phoenix import risk_parameters as phoenix_parameters
 from quant_tick.exchanges.quicknode import liquidation as archive
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
-from .base import CheckpointTransactionTestCase
+from .base import FileTransactionTestCase
 
 
 def fixture(name):
@@ -267,7 +267,7 @@ class LiquidationFixture:
         }
 
 
-class LiquidationCommitTest(LiquidationFixture, CheckpointTransactionTestCase):
+class LiquidationCommitTest(LiquidationFixture, FileTransactionTestCase):
     def test_replacement_and_summary_survive_lost_commit_reply(self):
         snapshots.persist(self.symbol, self.state)
         self.state["summary"]["long"]["coverage"] = Decimal("0.9")
