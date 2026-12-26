@@ -5,6 +5,7 @@ import time_machine
 from django.urls import reverse
 
 from quant_tick.constants import Exchange
+from quant_tick.models import TaskState
 
 from .base import HOUR, MINUTE, PRODUCTS, START, CollectionRetryTestCase, ms
 
@@ -14,6 +15,116 @@ RESAMPLED_8H_SOURCES = {
     Exchange.DERIBIT: 2,
     Exchange.COINBASE: 1,
 }
+
+
+class ScheduledExchangeDataTest(CollectionRetryTestCase):
+    boundary = START + 16 * HOUR
+
+    def schedule(self, venue, at):
+        with (
+            time_machine.travel(at + pd.Timedelta(seconds=5), tick=False),
+            patch(
+                "quant_tick.views.fetch_exchange_data.enabled_perpetual_stats_exchanges",
+                return_value=(),
+            ),
+        ):
+            query = {"exchange": venue, "time_ago": "7d"}
+            return self.client.get(reverse("fetch_exchange_data"), query).json()
+
+    def start_collection(self, venue):
+        symbol = self.symbols[venue]
+        symbol.exchange_candle_resolution = "8h"
+        symbol.save()
+        interval = 4 * HOUR if venue == Exchange.PHOENIX else 8 * HOUR
+        start = START - 7 * 24 * HOUR
+        self.market.set_candles(start, (self.boundary - start) // interval, interval)
+        self.market.settlements = [
+            ms(start + i * HOUR) for i in range((self.boundary - start) // HOUR)
+        ]
+        self.assertTrue(self.schedule(venue, self.boundary - MINUTE)["ok"])
+        self.assertEqual(
+            self.rates(venue).latest("timestamp").timestamp, self.boundary - HOUR
+        )
+        self.assertEqual(self.candles(venue).latest("timestamp").timestamp, START)
+
+    def assert_recovered(self, venue):
+        result = self.schedule(venue, self.boundary + 10 * MINUTE)
+        self.assertEqual((result["funding"], result["exchange_candles"]), (1, 1))
+        self.assertEqual(self.rates(venue).latest("timestamp").timestamp, self.boundary)
+        self.assertEqual(
+            self.candles(venue).latest("timestamp").timestamp, self.boundary - 8 * HOUR
+        )
+        states = TaskState.objects.filter(exchange=venue)
+        self.assertFalse(
+            states.exclude(recent_error_count=0, next_fetch_at=None).exists()
+        )
+
+    def test_malformed_funding_does_not_block_completed_candles(self):
+        for venue, helper in (
+            (Exchange.PHOENIX, "phoenix.funding.get_phoenix_response"),
+            (
+                Exchange.HYPERLIQUID,
+                "hyperliquid.funding.get_hyperliquid_funding_response",
+            ),
+        ):
+            with self.subTest(venue=venue):
+                self.start_collection(venue)
+                with (
+                    patch(
+                        "quant_tick.exchanges." + helper,
+                        return_value={"error": "bad response"},
+                    ),
+                    self.assertLogs(
+                        "quant_tick.views.fetch_exchange_data", level="ERROR"
+                    ) as logs,
+                ):
+                    result = self.schedule(venue, self.boundary)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["failed"], 1)
+                self.assertEqual(result["exchange_candles"], 1)
+                self.assertEqual(
+                    self.candles(venue).latest("timestamp").timestamp,
+                    self.boundary - 8 * HOUR,
+                )
+                self.assertIn("fetch_funding", logs.records[0].getMessage())
+                self.assertIs(logs.records[0].exc_info[0], TypeError)
+
+                self.market.settlements.append(ms(self.boundary))
+                later = self.schedule(venue, self.boundary + MINUTE)
+                self.assertEqual((later["skipped"], later["exchange_candles"]), (1, 1))
+                self.assertFalse(
+                    self.rates(venue).filter(timestamp=self.boundary).exists()
+                )
+                self.assert_recovered(venue)
+
+    def test_malformed_candles_do_not_block_delayed_funding(self):
+        for venue in (Exchange.PHOENIX, Exchange.HYPERLIQUID):
+            with self.subTest(venue=venue):
+                self.start_collection(venue)
+                self.market.envelope = True
+                with self.assertLogs(
+                    "quant_tick.views.fetch_exchange_data", level="ERROR"
+                ) as logs:
+                    result = self.schedule(venue, self.boundary)
+                self.assertFalse(result["ok"])
+                self.assertEqual((result["failed"], result["funding"]), (1, 1))
+                self.assertIn("fetch_exchange_candles", logs.records[0].getMessage())
+                self.assertIsNotNone(logs.records[0].exc_info)
+                self.assertFalse(
+                    self.rates(venue).filter(timestamp=self.boundary).exists()
+                )
+
+                self.market.envelope = False
+                self.market.settlements.append(ms(self.boundary))
+                later = self.schedule(venue, self.boundary + MINUTE)
+                self.assertEqual((later["skipped"], later["funding"]), (1, 1))
+                self.assertTrue(
+                    self.rates(venue).filter(timestamp=self.boundary).exists()
+                )
+                self.assertEqual(
+                    self.candles(venue).latest("timestamp").timestamp, START
+                )
+                self.assert_recovered(venue)
 
 
 class CandleGapPlanningTest(CollectionRetryTestCase):

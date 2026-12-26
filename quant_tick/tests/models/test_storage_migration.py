@@ -9,6 +9,36 @@ from quant_tick.models import CandleData
 
 
 class StorageMigrationTest(TransactionTestCase):
+    def test_exchange_task_split_retires_only_obsolete_scheduler_state(self):
+        old = [("quant_tick", "0015_add_perpetual_stats_task")]
+        new = [("quant_tick", "0016_split_exchange_data_tasks")]
+        executor = MigrationExecutor(connection)
+        executor.migrate(old)
+        states = (
+            executor.loader.project_state(old)
+            .apps.get_model("quant_tick", "TaskState")
+            .objects
+        )
+        market = {"exchange": "hyperliquid", "api_symbol": "BTC"}
+        try:
+            stats = states.create(
+                task_type="fetch_perpetual_stats", recent_error_count=2, **market
+            )
+            states.create(
+                task_type="fetch_exchange_data", recent_error_count=1, **market
+            )
+            MigrationExecutor(connection).migrate(new)
+            self.assertEqual(list(states.values_list("pk", flat=True)), [stats.pk])
+            states.create(task_type="fetch_funding", **market)
+            states.create(task_type="fetch_exchange_candles", **market)
+            MigrationExecutor(connection).migrate(old)
+            self.assertEqual(list(states.values_list("pk", flat=True)), [stats.pk])
+            stats.refresh_from_db()
+            self.assertEqual(stats.recent_error_count, 2)
+        finally:
+            executor = MigrationExecutor(connection)
+            executor.migrate(executor.loader.graph.leaf_nodes("quant_tick"))
+
     def test_upgrade_from_0012_preserves_candles_and_updates_storage_schema(self):
         old = [("quant_tick", "0012_phoenix_risk_parameters")]
         new = [("quant_tick", "0013_trade_paths_and_candle_indexes")]

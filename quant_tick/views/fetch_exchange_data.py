@@ -88,8 +88,9 @@ class FetchExchangeDataView(View):
         *,
         current_timestamp_to,
         lease: TaskLease,
-    ) -> dict:
-        if lease.state.task_type == TaskType.FETCH_PERPETUAL_STATS:
+    ) -> str:
+        task = lease.state.task_type
+        if task == TaskType.FETCH_PERPETUAL_STATS:
             logger.info(f"{symbol!s}: perpetual stats data starting...")
             if symbol.exchange == Exchange.PHOENIX:
                 collect_snapshot(symbol, assert_lease_owned=lease.assert_owned)
@@ -100,13 +101,9 @@ class FetchExchangeDataView(View):
                 retry,
                 assert_lease_owned=lease.assert_owned,
             )
-            return {"perpetual_stats": 1}
+            return "perpetual_stats"
 
-        counts = {}
-        if (
-            symbol.exchange in FUNDING_SUPPORTED_EXCHANGES
-            and symbol.symbol_type == SymbolType.PERPETUAL
-        ):
+        if task == TaskType.FETCH_FUNDING:
             logger.info(f"{symbol!s}: funding starting...")
             fetch_symbol_funding(
                 symbol,
@@ -115,8 +112,8 @@ class FetchExchangeDataView(View):
                 retry,
                 assert_lease_owned=lease.assert_owned,
             )
-            counts["funding"] = 1
-        if symbol.exchange_candle_resolution:
+            return "funding"
+        if task == TaskType.FETCH_EXCHANGE_CANDLES:
             logger.info(f"{symbol!s}: exchange candles starting...")
             fetch_symbol_exchange_candles(
                 symbol,
@@ -126,15 +123,17 @@ class FetchExchangeDataView(View):
                 retry=retry,
                 assert_lease_owned=lease.assert_owned,
             )
-            counts["exchange_candles"] = 1
-        return counts
+            return "exchange_candles"
+        raise ValueError(f"Unexpected exchange data task: {task}")
 
     def fetch_with_lease(
         self, lease: TaskLease, symbol: Symbol, start, end, retry, current_timestamp_to
-    ) -> dict | None:
+    ) -> str:
+        if lease.skipped:
+            return "skipped"
         try:
             lease.start_heartbeat()
-            counts = self.fetch_symbol_exchange_data(
+            result = self.fetch_symbol_exchange_data(
                 symbol,
                 start,
                 end,
@@ -153,9 +152,9 @@ class FetchExchangeDataView(View):
                     state=lease.state, backoff=not is_transient_collection_error(exc)
                 )
                 logger.exception("%s: %s failed", symbol, lease.state.task_type)
-            return None
+            return "failed"
         clear_task_recent_error(state=lease.state)
-        return counts
+        return result
 
     def fetch_exchange_data(
         self,
@@ -167,10 +166,10 @@ class FetchExchangeDataView(View):
         *,
         current_timestamp_to,
     ) -> dict:
-        """Run statistics only after funding and candles succeed for the symbol.
+        """Collect funding and candles under independent leases and backoffs.
 
-        Count completed work even when the next task fails or is skipped.
-        Each task releases its lease before the next one starts.
+        Count each task separately. Run optional statistics only after all
+        configured native tasks for the symbol succeed on this pass.
         """
         counts = {
             "funding": 0,
@@ -181,14 +180,19 @@ class FetchExchangeDataView(View):
         }
         stats_enabled = exchange in enabled_perpetual_stats_exchanges()
         for symbol in self.get_symbols(exchange, api_symbol):
-            tasks = [TaskType.FETCH_EXCHANGE_DATA]
-            if stats_enabled and symbol.symbol_type == SymbolType.PERPETUAL:
+            perpetual = symbol.symbol_type == SymbolType.PERPETUAL
+            tasks = []
+            if perpetual and exchange in FUNDING_SUPPORTED_EXCHANGES:
+                tasks.append(TaskType.FETCH_FUNDING)
+            if symbol.exchange_candle_resolution:
+                tasks.append(TaskType.FETCH_EXCHANGE_CANDLES)
+            if perpetual and stats_enabled:
                 tasks.append(TaskType.FETCH_PERPETUAL_STATS)
+            native_ready = True
             for task in tasks:
+                if task == TaskType.FETCH_PERPETUAL_STATS and not native_ready:
+                    break
                 with TaskLease(TaskState.for_symbol(task, symbol)) as lease:
-                    if lease.skipped:
-                        counts["skipped"] += 1
-                        break
                     try:
                         result = self.fetch_with_lease(
                             lease,
@@ -200,12 +204,10 @@ class FetchExchangeDataView(View):
                         )
                     except TaskLeaseLost:
                         logger.exception("%s: %s lease ownership lost", symbol, task)
-                        result = None
-                    if result is None:
-                        counts["failed"] += 1
-                        break
-                    for key, count in result.items():
-                        counts[key] += count
+                        result = "failed"
+                counts[result] += 1
+                if result in ("failed", "skipped"):
+                    native_ready = False
         return counts
 
     def fetch_exchange_data_for_exchanges(

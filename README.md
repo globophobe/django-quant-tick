@@ -64,9 +64,15 @@ Deployment
 
 Version 0.2.5 drops `CandleData.realized_variance` in migration `0014`.
 Stop scheduling work, let active jobs finish and stop all older readers and
-writers, including admin sites. Apply the migration once per database, then
+writers, including admin sites. Apply all migrations once per database, then
 start the updated services. To roll back, reverse `0014` before starting
 older code. This restores a nullable column with no historical values.
+
+Migration `0016` retires the shared exchange data task and its retry timer.
+Funding and exchange candles now have separate locks and retry timers per
+market. The scheduler still logs malformed responses as errors. The other
+feed continues on the same run and during backoff. Optional perpetual
+statistics run after all configured native feeds for the symbol succeed.
 
 Version 0.2.5 reads checkpoint state from verified files. Before upgrading,
 check that any retained Phoenix position and snapshot checkpoints contain
