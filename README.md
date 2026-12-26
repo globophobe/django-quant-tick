@@ -23,13 +23,7 @@ Whenever possible, data is downloaded from the exchange's AWS S3 repositories. O
 
 A database, preferably PostgreSQL, is required. Data is saved to the database after aggregation and filtering. 
 
-Trade validation checks quantities against the exchange's minute candles and
-compares fill counts when available. A fill with both zero base quantity and
-zero quote value stays in the trade data for this check. Trade-derived candles
-exclude it from prices, tick counts, buy and sell totals, volume brackets and
-adaptive tick targets.
-A window containing only these records produces no candle. A zero price alone
-does not exclude a trade.
+Candles are aggregated at 1 minute intervals, and validated with the exchange's historical candle API.
 
 [Notes](https://github.com/globophobe/django-quant-tick/blob/main/NOTES.md).
 
@@ -61,27 +55,6 @@ pip install django-quant-tick
 
 Deployment
 ----------
-
-Version 0.2.5 has one migration after `0013`. Stop scheduling work, let active
-jobs finish and stop all older readers and writers, including admin sites.
-Apply `0014` once per database, then start the updated services. It drops
-`CandleData.realized_variance` and retires the shared exchange data task.
-
-Funding, exchange candles and perpetual statistics now have separate locks
-and retry timers per market. The scheduler still logs malformed responses
-as errors. Funding and candles continue independently during failures and
-backoff. Optional statistics run after all configured native feeds succeed.
-
-To roll back, stop the services and use 0.2.5 to migrate `quant_tick` back
-to `0013` before starting 0.2.4. This removes the three separate task states
-so their errors cannot cause stale alerts. It restores the nullable variance
-column without recovering its historical values.
-
-Version 0.2.5 reads checkpoint state from verified files. Before upgrading,
-check that any retained Phoenix position and snapshot checkpoints contain
-version 2 portfolios and have readable files. Use 0.2.4 to replay older
-positions while the required Solana history is available. Databases without
-Phoenix checkpoints need no checkpoint conversion.
 
 For deployment, there are Dockerfiles. As well, there are invoke tasks for deployment to Google Cloud Run. Just as easily, the demo could be deployed to a VPS or AWS.
 
