@@ -23,6 +23,8 @@ def get_next_cache(
         min_notional_exponent=min_notional_exponent,
         volume_brackets=volume_brackets,
     )
+    if values is None:
+        return cache_data
     if "next" in cache_data:
         previous_values = cache_data.pop("next")
         cache_data["next"] = merge_cache(previous_values, values)

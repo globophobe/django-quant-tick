@@ -197,11 +197,21 @@ class PerpetualStatsData(models.Model):
                 for field in PERPETUAL_STATS_VALUE_FIELDS
             }
             json_data = get_model_json_data(row, excluded)
-            if "mark_spot_basis_bps" in row:
-                # An undefined replacement basis must clear the previous value.
-                json_data["mark_spot_basis_bps"] = to_decimal_or_none(
-                    row["mark_spot_basis_bps"]
+            # Preserve explicit nulls so a replacement with an undefined ratio
+            # clears the old value when merging with an earlier snapshot.
+            nullable_fields = ("mark_spot_basis_bps",)
+            if symbol.exchange == Exchange.PHOENIX and json_data.get(
+                "cohort_replay_validated"
+            ):
+                nullable_fields += (
+                    "cohort_largest_long_share",
+                    "cohort_largest_short_share",
+                    "cohort_top_decile_long_share",
+                    "cohort_top_decile_short_share",
                 )
+            for field in nullable_fields:
+                if field in row:
+                    json_data[field] = to_decimal_or_none(row[field])
             rows.append(
                 cls(
                     symbol=symbol,

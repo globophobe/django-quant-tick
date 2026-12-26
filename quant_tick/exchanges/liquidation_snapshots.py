@@ -4,8 +4,7 @@ Both current collection and retries use the same backfillable estimate. Phoenix
 settings are small independent checkpoints: prefer preceding observations, or
 explicitly label the earliest recorded settings as a historical assumption.
 Inputs are uploaded before replacing a checkpoint and its hourly summary.
-Hyperliquid skips hours before decoded archive coverage; explicit retries remove
-unsupported estimates in the requested range without fetching their inputs.
+Hyperliquid collection and retries skip hours before decoded archive coverage.
 Without the optional Solana endpoint, Phoenix retains saved estimates while
 native REST statistics can still be collected.
 """
@@ -23,7 +22,7 @@ from django.db import transaction
 from quant_tick.constants import CheckpointType, Exchange
 from quant_tick.lib import get_current_time
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
-from quant_tick.signals.files import discard
+from quant_tick.signals.files import checkpoint_transaction, discard
 
 from .liquidation_exposure import VERSION
 from .phoenix import liquidation_history as phoenix_archive
@@ -67,46 +66,41 @@ def persist(
         timestamp=timestamp,
         json_data=meta,
     )
-    try:
+    if assert_lease_owned:
+        assert_lease_owned()
+    checkpoint.file_data.save(
+        "snapshot.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
+    )
+    with checkpoint_transaction(uploaded=checkpoint.file_data):
         if assert_lease_owned:
             assert_lease_owned()
-        checkpoint.file_data.save(
-            "snapshot.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
+        Symbol.objects.select_for_update().get(pk=symbol.pk)
+        queryset = Checkpoint.objects.filter(
+            symbol=symbol,
+            checkpoint_type=checkpoint_type,
+            timestamp__gte=hour,
+            timestamp__lt=hour + pd.Timedelta(hours=1),
         )
-        with transaction.atomic():
-            if assert_lease_owned:
-                assert_lease_owned()
-            Symbol.objects.select_for_update().get(pk=symbol.pk)
-            queryset = Checkpoint.objects.filter(
-                symbol=symbol,
-                checkpoint_type=checkpoint_type,
-                timestamp__gte=hour,
-                timestamp__lt=hour + pd.Timedelta(hours=1),
+        if parameters and queryset.exists():
+            transaction.on_commit(
+                partial(
+                    discard, checkpoint.file_data.storage, checkpoint.file_data.name
+                )
             )
-            if parameters and queryset.exists():
-                transaction.on_commit(
-                    partial(
-                        discard, checkpoint.file_data.storage, checkpoint.file_data.name
-                    )
-                )
-            else:
-                queryset.delete()
-                checkpoint.save(force_insert=True)
-            if summary is not None:
-                row, _ = PerpetualStatsData.objects.select_for_update().get_or_create(
-                    symbol=symbol, frequency=60, timestamp=hour
-                )
-                row.json_data = {
-                    **(row.json_data or {}),
-                    "liquidation_exposure": summary,
-                }
-                row.save(update_fields=["json_data"])
-            if assert_lease_owned:
-                assert_lease_owned()
-    except Exception:
-        if checkpoint.file_data.name:
-            discard(checkpoint.file_data.storage, checkpoint.file_data.name)
-        raise
+        else:
+            queryset.delete()
+            checkpoint.save(force_insert=True)
+        if summary is not None:
+            row, _ = PerpetualStatsData.objects.select_for_update().get_or_create(
+                symbol=symbol, frequency=60, timestamp=hour
+            )
+            row.json_data = {
+                **(row.json_data or {}),
+                "liquidation_exposure": summary,
+            }
+            row.save(update_fields=["json_data"])
+        if assert_lease_owned:
+            assert_lease_owned()
 
 
 def collect_parameters(symbol, *, assert_lease_owned=None):
@@ -135,30 +129,6 @@ def collect_parameters(symbol, *, assert_lease_owned=None):
     )
 
 
-def clear_unsupported_history(symbol, start, end, *, assert_lease_owned=None):
-    """Remove only liquidation summaries and inputs, preserving other statistics."""
-    with transaction.atomic():
-        if assert_lease_owned:
-            assert_lease_owned()
-        Symbol.objects.select_for_update().get(pk=symbol.pk)
-        rows = (
-            PerpetualStatsData.objects.in_range(symbol, 60, start, end)
-            .select_for_update()
-            .filter(json_data__has_key="liquidation_exposure")
-        )
-        for row in rows:
-            del row.json_data["liquidation_exposure"]
-            row.save(update_fields=["json_data"])
-        Checkpoint.objects.filter(
-            symbol=symbol,
-            checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE,
-            timestamp__gte=start,
-            timestamp__lt=end,
-        ).delete()
-        if assert_lease_owned:
-            assert_lease_owned()
-
-
 def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None):
     if symbol.api_symbol != "BTC":
         return
@@ -167,23 +137,14 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
     if symbol.exchange == Exchange.PHOENIX and not solana_available():
         return
     start = pd.Timestamp(start).ceil("h")
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        start = max(start, archive.HISTORY_START)
     end = min(
         pd.Timestamp(end),
         pd.Timestamp(get_current_time()).floor("h") + pd.Timedelta(hours=1),
     )
     if start >= end:
         return
-    if symbol.exchange == Exchange.HYPERLIQUID and start < archive.HISTORY_START:
-        if retry:
-            clear_unsupported_history(
-                symbol,
-                start,
-                min(end, archive.HISTORY_START),
-                assert_lease_owned=assert_lease_owned,
-            )
-        start = archive.HISTORY_START
-        if start >= end:
-            return
     pending = set(pd.date_range(start, end, freq="h", inclusive="left"))
     if not retry:
         completed = PerpetualStatsData.objects.in_range(symbol, 60, start, end).filter(
@@ -234,8 +195,8 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
                     "%s: no usable liquidation snapshot for %s", symbol, hour
                 )
         else:
-            # Position checkpoints can be converted concurrently; read under the
-            # same row lock as their writer. Risk parameters are immutable.
+            # A replay can replace the file when a funding basis becomes known.
+            # Keep its row locked through the read. Risk parameters are immutable.
             with transaction.atomic():
                 checkpoint = Checkpoint.objects.select_for_update().get(
                     pk=candidates[hour]

@@ -79,6 +79,8 @@ class AdaptiveCandle(ConstantCandle):
             source_ids.add(pk)
             if data is not None:
                 total += data["candle"][sample_type]
+                if sample_type == "ticks":
+                    total -= data.get("zero_ticks", 0)
         value = total / days / self.json_data["target_candles_per_day"]
         return DailyTarget(timestamp.date(), value, source_ids)
 

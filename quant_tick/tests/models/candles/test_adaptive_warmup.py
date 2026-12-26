@@ -196,21 +196,25 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
 
     def test_older_insert_only_rebuilds_newly_usable_adaptive_warmup(self):
         day = 24 * HOUR
-        for first_hour, quiet, failed in (
-            (0, False, False),
-            (12, False, False),
-            (24, False, False),
-            (1, True, False),
-            (1, False, True),
+        for first_hour, quiet, failed, sample_type in (
+            (0, False, False, "notional"),
+            (12, False, False, "notional"),
+            (24, False, False, "notional"),
+            (1, True, False, "notional"),
+            (1, False, True, "notional"),
+            (1, True, False, "ticks"),
+            (1, False, True, "ticks"),
         ):
-            with self.subTest(first_hour=first_hour, quiet=quiet, failed=failed):
+            with self.subTest(
+                first_hour=first_hour, quiet=quiet, failed=failed, sample=sample_type
+            ):
                 symbol = self.get_symbol(api_symbol=f"warmup-{first_hour}-{quiet}")
                 candle = AdaptiveCandle.objects.create(
                     symbol=symbol,
                     date_from=DAY.date(),
                     json_data={
                         "source_data": FileData.RAW,
-                        "sample_type": "notional",
+                        "sample_type": sample_type,
                         "moving_average_number_of_days": 1,
                         "target_candles_per_day": 1,
                     },
@@ -222,7 +226,9 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                     if hour != 36 and not (first_hour == 0 and hour in (12, 13)):
                         at = DAY - day + hour * HOUR
                         frame = ticks([100], start=at)
-                        if quiet and hour < 24:
+                        if sample_type == "ticks" and hour == 1:
+                            frame["volume"] = frame["notional"] = Decimal(0)
+                        elif quiet and hour < 24:
                             frame = frame.iloc[:0]
                         if failed and hour == 3:
                             reference = pd.DataFrame(
@@ -243,6 +249,8 @@ class AdaptiveWarmupTest(CandleCheckpointTestCase):
                 old = DAY - 40 * day
                 write(symbol, old, HOUR, ticks([50], start=old))
                 candle.refresh_from_db()
+                if quiet:
+                    self.assertEqual(self.state(candle), before)
                 if failed:
                     self.callback(symbol, DAY + 3 * day)
                     self.assertTrue(

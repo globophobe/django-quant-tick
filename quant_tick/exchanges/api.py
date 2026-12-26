@@ -7,7 +7,6 @@ from pandas import DataFrame
 from quant_tick.constants import Exchange, Frequency, SymbolType, TradeDataRetry
 from quant_tick.controllers.s3 import ArchiveRetry, get_archive_followup_start
 from quant_tick.lib import (
-    get_complete_interval_end,
     get_current_time,
     iter_chunks,
     parse_datetime,
@@ -584,13 +583,21 @@ def exchange_candles(
     *,
     assert_lease_owned: Callable[[], None] | None = None,
 ) -> None:
-    """Fetch and write missing candles, or replace completed coverage on a retry."""
+    """Fetch missing candles or refresh completed coverage on a retry.
+
+    When every constituent is required, only a complete aggregate can cover
+    an interval or replace its saved candle.
+    """
     resolution = resolution or symbol.exchange_candle_resolution
     if not resolution:
         raise ValueError("Exchange candle resolution is required.")
     frequency = parse_fixed_resolution_minutes(resolution)
-    windows = _exchange_candle_fetch_windows(
-        symbol, timestamp_from, timestamp_to, frequency, retry=retry
+    resampled = frequency not in NATIVE_CANDLE_RESOLUTIONS.get(
+        symbol.exchange, (frequency,)
+    )
+    planner = ExchangeCandlePlanner(symbol, frequency, resampled=resampled)
+    windows = planner.fetch_windows(
+        timestamp_from, timestamp_to, now=get_current_time(), retry=retry
     )
     for ts_from, ts_to in windows:
         data_frame = exchange_candles_api(
@@ -599,43 +606,18 @@ def exchange_candles(
             ts_to,
             resolution=resolution,
         )
-        data_frame.attrs["fetched_from"] = ts_from
-        data_frame.attrs["fetched_until"] = min(
-            ts_to, parse_datetime(data_frame.attrs.get("coverage_end", ts_to))
-        )
+        if not planner.requires_all_constituents:
+            data_frame.attrs["fetched_from"] = ts_from
+            data_frame.attrs["fetched_until"] = min(
+                ts_to, parse_datetime(data_frame.attrs.get("coverage_end", ts_to))
+            )
         ExchangeCandleData.write(
             symbol,
             frequency,
             ts_from,
             ts_to,
             data_frame,
-            replace_window=retry,
-            offset_minutes=(
-                0
-                if symbol.exchange == Exchange.BITFINEX
-                and frequency not in BITFINEX_TIME_FRAMES_BY_MINUTES
-                else None
-            ),
+            replace_window=retry and not planner.requires_all_constituents,
+            offset_minutes=0 if planner.sparse_buckets else None,
             assert_lease_owned=assert_lease_owned,
         )
-
-
-def _exchange_candle_fetch_windows(
-    symbol, timestamp_from, timestamp_to, frequency, *, retry
-):
-    requested = symbol.clamp_timestamp_range(timestamp_from, timestamp_to)
-    if requested is None:
-        return []
-    start, end = requested
-    end = min(end, get_current_time())
-    if retry:
-        return [(start, end)] if start < end else []
-
-    if frequency not in NATIVE_CANDLE_RESOLUTIONS.get(symbol.exchange, (frequency,)):
-        interval = timedelta(minutes=frequency)
-        bucket = get_complete_interval_end(start, frequency)
-        start = bucket + interval if bucket < start else bucket
-        end = get_complete_interval_end(end, frequency)
-    if start >= end:
-        return []
-    return ExchangeCandlePlanner(symbol, frequency).missing_windows(start, end)

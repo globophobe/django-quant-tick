@@ -45,14 +45,77 @@ from quant_tick.models import (
     TradeData,
     WebSocketData,
 )
+from quant_tick.services.trade_coverage import TradeWritePlan
+from quant_tick.services.trade_retries import DailyReplacement
 from quant_tick.storage import convert_trade_data
 
 from ..base import BaseWriteTradeDataTest
+from .base import FileTransactionTestCase
 
 START = pd.Timestamp("2026-01-05T00:00Z")
 MINUTE = timedelta(minutes=1)
 HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
+
+
+class TradeCommitTest(BaseWriteTradeDataTest, FileTransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.symbol = self.get_symbol(
+            exchange=Exchange.BINANCE, save_aggregated=True, significant_trade_filter=1
+        )
+        self.original = self.write(1)[0]
+        self.plan = TradeWritePlan(self.symbol)
+        self.plan.include(self.original)
+
+    def write(self, quantity, **kwargs):
+        raw = self.get_raw(
+            START, price=Decimal(100), notional=Decimal(quantity), tick_rule=1
+        )
+        return TradeData.write(
+            self.symbol,
+            START,
+            START + MINUTE,
+            raw[["timestamp", "notional"]].set_index("timestamp"),
+            raw_trades=raw,
+            protect_empty=True,
+            **kwargs,
+        )
+
+    def assert_replacement_readable(self):
+        saved = TradeData.objects.get(symbol=self.symbol)
+        self.assertNotEqual(saved.pk, self.original.pk)
+        for field in FileData:
+            with self.subTest(field=field):
+                self.assertEqual(saved.get_data_frame(field).notional.tolist(), [2])
+
+    def test_partition_survives_lost_commit_reply(self):
+        with self.lost_commit_reply():
+            self.write(2, plan=self.plan)
+        self.assert_replacement_readable()
+
+    def test_staged_retry_survives_lost_commit_reply(self):
+        replacement = DailyReplacement(self.plan, None, None)
+        self.write(2, stage=replacement.stage)
+        with self.lost_commit_reply():
+            replacement.commit(set())
+        self.assert_replacement_readable()
+
+    def test_staged_retry_discards_uploads_on_lost_lease_before_commit(self):
+        def check_lease():
+            if TradeData.objects.exclude(pk=self.original.pk).exists():
+                raise RuntimeError("lost lease after insert")
+
+        replacement = DailyReplacement(self.plan, None, check_lease)
+        self.write(2, stage=replacement.stage)
+        staged = replacement.pending[START]
+        with self.assertRaisesRegex(RuntimeError, "lost lease after insert"):
+            replacement.commit(set())
+        self.assertEqual(TradeData.objects.get(symbol=self.symbol), self.original)
+        for field in FileData:
+            upload = getattr(staged, field)
+            self.assertFalse(upload.storage.exists(upload.name))
+            self.assertEqual(self.original.get_data_frame(field).notional.tolist(), [1])
 
 
 class TradeRetryTest(BaseWriteTradeDataTest, TestCase):

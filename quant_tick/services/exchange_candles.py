@@ -1,4 +1,4 @@
-"""Plan ordinary exchange candle fetches from stored opens and coverage markers."""
+"""Plan exchange candle fetches from stored opens and coverage markers."""
 
 from datetime import datetime, timedelta
 
@@ -17,18 +17,56 @@ def _nearest_minute(timestamp: datetime) -> datetime:
 
 
 class ExchangeCandlePlanner:
-    """Scan stored candles oldest first and request missing windows newest first.
+    """Plan missing windows newest first, using the venue's coverage rules."""
 
-    Fetch markers can cover an empty prefix or tail. Between stored candles,
-    a missing opening always warrants another look.
-    """
-
-    def __init__(self, symbol: Symbol, frequency: int):
+    def __init__(self, symbol: Symbol, frequency: int, *, resampled: bool):
         self.symbol = symbol
         self.frequency = frequency
         self.interval = timedelta(minutes=frequency)
+        # Bitfinex omits zero-trade intervals from its source candles.
+        self.sparse_buckets = resampled and symbol.exchange == Exchange.BITFINEX
+        self.requires_all_constituents = resampled and not self.sparse_buckets
 
-    def missing_windows(self, start: datetime, end: datetime) -> list[Window]:
+    def fetch_windows(
+        self, start: datetime, end: datetime, *, now: datetime, retry: bool
+    ) -> list[Window]:
+        requested = self.symbol.clamp_timestamp_range(start, end)
+        if requested is None:
+            return []
+        start, end = requested
+        end = min(end, now)
+        if self.requires_all_constituents or (self.sparse_buckets and not retry):
+            bucket = get_complete_interval_end(start, self.frequency)
+            start = bucket + self.interval if bucket < start else bucket
+            end = get_complete_interval_end(end, self.frequency)
+        if start >= end:
+            return []
+        if retry:
+            return [(start, end)]
+        if self.requires_all_constituents:
+            return self._missing_buckets(start, end)
+        return self._missing_windows(start, end)
+
+    def _missing_buckets(self, start: datetime, end: datetime) -> list[Window]:
+        """Only saved aggregates cover a fixed grid, even with old fetch markers."""
+        openings = (
+            ExchangeCandleData.objects.in_range(self.symbol, self.frequency, start, end)
+            .order_by("-timestamp")
+            .values_list("timestamp", flat=True)
+        )
+        gaps = []
+        for opening in openings.iterator():
+            if (opening - start) % self.interval:
+                continue
+            if opening + self.interval < end:
+                gaps.append((opening + self.interval, end))
+            end = opening
+        if start < end:
+            gaps.append((start, end))
+        return gaps
+
+    def _missing_windows(self, start: datetime, end: datetime) -> list[Window]:
+        """Native and sparse feeds can have inspected empty prefixes and tails."""
         self.start = start
         self.end = end
         self.latest_opening = end - self.interval

@@ -7,6 +7,7 @@ import pandas as pd
 from django.test import SimpleTestCase
 
 from quant_tick.lib import (
+    aggregate_candles,
     aggregate_trades,
     get_next_cache,
     merge_cache,
@@ -89,6 +90,55 @@ class CandleTest(SimpleTestCase):
         result = aggregate_candle(df)
 
         self.assertEqual(result["timestamp"], datetime(2024, 1, 1, tzinfo=UTC))
+
+    def test_zero_fills_do_not_open_close_or_extend_a_candle(self):
+        df = self.get_data_frame(
+            [1, 100, 999, 110, 2], [0, 100, 0, 220, 0], [-1, 1, 1, -1, 1]
+        )
+        for brackets in (None, [150]):
+            with self.subTest(brackets=brackets):
+                expected = aggregate_candle(df.iloc[[1, 3]], volume_brackets=brackets)
+                self.assertEqual(
+                    aggregate_candle(df, volume_brackets=brackets), expected
+                )
+                pending = get_next_cache(df.iloc[:2], {}, volume_brackets=brackets)
+                for part in (df.iloc[2:3], df.iloc[3:]):
+                    pending = get_next_cache(part, pending, volume_brackets=brackets)
+                self.assertEqual(pending["next"], expected)
+
+        quiet = df.iloc[[0, 2, 4]]
+        self.assertIsNone(aggregate_candle(quiet, volume_brackets=[150]))
+        self.assertEqual(get_next_cache(quiet, {}), {})
+        start = df.iloc[0].timestamp
+        self.assertTrue(
+            aggregate_candles(quiet, start, start + pd.Timedelta("1min")).empty
+        )
+
+    def test_only_two_zero_quantities_are_excluded(self):
+        df = self.get_data_frame([100, 101], [100, 101])
+        df.loc[0, "volume"] = Decimal(0)
+        df.loc[1, "notional"] = Decimal(0)
+        self.assertEqual(aggregate_candle(df)["ticks"], 2)
+        with self.assertRaisesRegex(ValueError, "Invalid trade quantities"):
+            aggregate_candle(df, volume_brackets=[100])
+        for count in (0, -1, 1.5):
+            with (
+                self.subTest(count=count),
+                self.assertRaisesRegex(ValueError, "Invalid trade quantities"),
+            ):
+                invalid = self.get_data_frame([100, 100], [0, 100]).assign(
+                    ticks=[count, 1]
+                )
+                aggregate_candle(invalid, volume_brackets=[100])
+
+    def test_offsetting_signed_executions_remain_in_candles(self):
+        raw = self.get_data_frame([100, 100], [100, -100])
+        raw["uid"], raw["nanoseconds"] = [1, 2], 0
+        raw["timestamp"] = raw.timestamp.iloc[0]
+        grouped = aggregate_trades(raw)
+        for frame in (raw, grouped, volume_filter_with_time_window(grouped)):
+            bar = aggregate_candle(frame)
+            self.assertEqual((bar["ticks"], bar["volume"], bar["notional"]), (2, 0, 0))
 
     def test_timestamp_override(self):
         df = self.get_data_frame(prices=[100, 101])

@@ -10,7 +10,7 @@ from pandas import DataFrame
 
 from quant_tick.constants import Exchange
 
-from .aggregate import filter_by_timestamp
+from .aggregate import TOTAL_FIELDS, filter_by_timestamp, zero_quantity_rows
 from .calendar import get_min_time, iter_window
 from .dataframe import has_column_group, is_decimal_close
 from .volume_brackets import aggregate_volume_brackets, parse_volume_brackets
@@ -196,7 +196,7 @@ def validation_minutes(frame: DataFrame) -> DataFrame:
         return DataFrame()
     minutes = frame.timestamp.dt.floor("min")
     groups = frame.groupby(minutes)
-    if has_column_group(frame, _TOTAL_FIELDS):
+    if has_column_group(frame, TOTAL_FIELDS):
         return (
             groups[["totalVolume", "totalNotional", "totalTicks"]]
             .sum()
@@ -232,6 +232,14 @@ def conflicting_tick_minutes(totals: list[DataFrame]) -> set[datetime]:
     return conflicts
 
 
+def candle_trades(frame: DataFrame) -> DataFrame:
+    """Exclude records with zero base and quote amounts before sampling candles."""
+    if frame.empty or "price" not in frame:
+        return frame
+    zero = zero_quantity_rows(frame)
+    return frame.loc[~zero] if zero.any() else frame
+
+
 def aggregate_candles(
     data_frame: DataFrame,
     timestamp_from: datetime,
@@ -240,36 +248,24 @@ def aggregate_candles(
     as_data_frame: bool = True,
     min_volume_exponent: int | None = None,
     min_notional_exponent: int | None = None,
-) -> list[dict]:
+) -> DataFrame | list[dict]:
     """Return one candle per nonempty window, indexed by its opening time.
 
     Empty windows contribute no rows. Set as_data_frame=False to receive
     a list of records with the timestamp in each record.
     """
+    data_frame = candle_trades(data_frame)
     data = []
     for ts_from, ts_to in iter_window(timestamp_from, timestamp_to, window):
         df = filter_by_timestamp(data_frame, ts_from, ts_to)
         if len(df):
-            candle = aggregate_candle(
+            candle = summarize_trades(
                 df,
                 timestamp=ts_from,
                 min_volume_exponent=min_volume_exponent,
                 min_notional_exponent=min_notional_exponent,
             )
             data.append(candle)
-        else:
-            d = {"timestamp": ts_from}
-            for k in "open", "high", "low", "close":
-                d[k] = None
-            for k in (
-                "volume",
-                "buyVolume",
-                "notional",
-                "buyNotional",
-                "ticks",
-                "buyTicks",
-            ):
-                d[k] = ZERO
     if as_data_frame:
         df = DataFrame(data)
         if len(df):
@@ -285,8 +281,25 @@ def aggregate_candle(
     min_volume_exponent: int | None = None,
     min_notional_exponent: int | None = None,
     volume_brackets: list | None = None,
+) -> dict | None:
+    """Return the candle for executed trades, or None for a quiet interval."""
+    trades = candle_trades(data_frame)
+    if trades.empty:
+        parse_volume_brackets(volume_brackets)
+        return None
+    return summarize_trades(
+        trades, timestamp, min_volume_exponent, min_notional_exponent, volume_brackets
+    )
+
+
+def summarize_trades(
+    data_frame: DataFrame,
+    timestamp: datetime | None = None,
+    min_volume_exponent: int | None = None,
+    min_notional_exponent: int | None = None,
+    volume_brackets: list | None = None,
 ) -> dict:
-    """Summarize ordered rows, using the first timestamp unless one is supplied."""
+    """Summarize every supplied row. Trade storage needs all venue observations."""
     ts = timestamp if timestamp else data_frame.iloc[0].timestamp
     data = {"timestamp": ts}
     data.update(_aggregate_ohlc(data_frame))
@@ -300,6 +313,19 @@ def aggregate_candle(
     bounds = parse_volume_brackets(volume_brackets)
     if bounds:
         data["volumeBrackets"] = aggregate_volume_brackets(data_frame, bounds, data)
+    return data
+
+
+def trade_partition_summary(frame: DataFrame, *, compacted: bool) -> dict:
+    """Keep the full coverage summary and track ticks excluded from candles."""
+    exponent = 1 if compacted else None
+    summary = summarize_trades(
+        frame, min_volume_exponent=exponent, min_notional_exponent=exponent
+    )
+    data = {"candle": summary}
+    zero_ticks = int(zero_quantity_rows(frame).sum())
+    if zero_ticks:
+        data["zero_ticks"] = zero_ticks
     return data
 
 
@@ -320,16 +346,6 @@ def _aggregate_ohlc(df: DataFrame) -> dict:
     }
 
 
-_TOTAL_FIELDS = (
-    "totalBuyVolume",
-    "totalVolume",
-    "totalBuyNotional",
-    "totalNotional",
-    "totalBuyTicks",
-    "totalTicks",
-)
-
-
 def _aggregate_totals(
     df: DataFrame,
     min_volume_exponent: int | None = None,
@@ -337,7 +353,7 @@ def _aggregate_totals(
 ) -> dict:
     """Use all six totals together so filtered trades still count toward the candle."""
     data = {}
-    if has_column_group(df, _TOTAL_FIELDS):
+    if has_column_group(df, TOTAL_FIELDS):
         data["volume"] = df.totalVolume.sum()
         data["buyVolume"] = df.totalBuyVolume.sum()
         data["notional"] = df.totalNotional.sum()

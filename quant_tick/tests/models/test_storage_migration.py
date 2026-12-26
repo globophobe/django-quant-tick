@@ -5,8 +5,46 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
 
+from quant_tick.models import CandleData
+
+RELEASE_025 = [("quant_tick", "0014_remove_variance_and_split_exchange_tasks")]
+
 
 class StorageMigrationTest(TransactionTestCase):
+    def test_exchange_task_split_retires_only_obsolete_scheduler_state(self):
+        old = [("quant_tick", "0013_trade_paths_and_candle_indexes")]
+        executor = MigrationExecutor(connection)
+        executor.migrate(old)
+        apps = executor.loader.project_state(old).apps
+        states = apps.get_model("quant_tick", "TaskState").objects
+        market = {"exchange": "hyperliquid", "api_symbol": "BTC"}
+        try:
+            trades = states.create(
+                task_type="aggregate_trades", recent_error_count=2, **market
+            )
+            states.create(
+                task_type="fetch_exchange_data", recent_error_count=1, **market
+            )
+            executor = MigrationExecutor(connection)
+            executor.migrate(RELEASE_025)
+            self.assertEqual(list(states.values_list("pk", flat=True)), [trades.pk])
+
+            apps = executor.loader.project_state(RELEASE_025).apps
+            upgraded = apps.get_model("quant_tick", "TaskState").objects
+            for task in (
+                "fetch_funding",
+                "fetch_exchange_candles",
+                "fetch_perpetual_stats",
+            ):
+                upgraded.create(task_type=task, recent_error_count=1, **market)
+            MigrationExecutor(connection).migrate(old)
+            self.assertEqual(list(states.values_list("pk", flat=True)), [trades.pk])
+            trades.refresh_from_db()
+            self.assertEqual(trades.recent_error_count, 2)
+        finally:
+            executor = MigrationExecutor(connection)
+            executor.migrate(executor.loader.graph.leaf_nodes("quant_tick"))
+
     def test_upgrade_from_0012_preserves_candles_and_updates_storage_schema(self):
         old = [("quant_tick", "0012_phoenix_risk_parameters")]
         new = [("quant_tick", "0013_trade_paths_and_candle_indexes")]
@@ -135,5 +173,27 @@ class StorageMigrationTest(TransactionTestCase):
                     cursor, "quant_tick_candle"
                 )
             self.assertNotIn("rebuild_from", {column.name for column in columns})
-        finally:
+
+            previous = apps.get_model("quant_tick", "CandleData")
+            retained = list(previous.objects.order_by("pk").values())
+            for item in retained:
+                del item["realized_variance"]
+
+            MigrationExecutor(connection).migrate(RELEASE_025)
+            with connection.cursor() as cursor:
+                columns = connection.introspection.get_table_description(
+                    cursor, CandleData._meta.db_table
+                )
+            self.assertNotIn("realized_variance", {column.name for column in columns})
+            self.assertEqual(list(CandleData.objects.order_by("pk").values()), retained)
+            CandleData.objects.create(candle_id=candle.pk, timestamp=start, **totals)
+
+            # Reversal restores the column for old readers without recovering values.
             MigrationExecutor(connection).migrate(new)
+            self.assertEqual(
+                list(previous.objects.values_list("realized_variance", flat=True)),
+                [None] * (len(retained) + 1),
+            )
+        finally:
+            executor = MigrationExecutor(connection)
+            executor.migrate(executor.loader.graph.leaf_nodes("quant_tick"))

@@ -10,12 +10,12 @@ import pandas as pd
 
 from quant_tick.constants import FileData, Frequency
 from quant_tick.lib import (
-    aggregate_candle,
     get_existing,
     get_min_time,
     has_timestamps,
     is_decimal_close,
 )
+from quant_tick.lib.candles import summarize_trades
 
 if TYPE_CHECKING:
     from quant_tick.models import TradeData
@@ -140,7 +140,7 @@ def _frame_candle(frame, partition):
         ):
             raise ValueError("Trade file timestamps exceed its partition.")
     return (
-        aggregate_candle(frame, min_volume_exponent=1, min_notional_exponent=1)
+        summarize_trades(frame, min_volume_exponent=1, min_notional_exponent=1)
         if len(frame)
         else {}
     )

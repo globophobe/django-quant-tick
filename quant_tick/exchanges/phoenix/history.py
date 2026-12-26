@@ -8,13 +8,10 @@ Before replay, the indexed head must match the latest successful transaction in
 the native finalized ledger through the snapshot slot. A snapshot awaiting index
 catch-up is stored separately and cannot be used as reconstructed hour-end state.
 
-Checkpoints retain full replay state in compressed files, with cursor metadata
-and a checksum in the database. Existing inline states move to files when reused.
-Position-only checkpoints cannot seed portfolio replay; rebuild from a full
-snapshot and replace each old checkpoint only after its positions reconcile.
-Requested hours commit checkpoints with their statistics; intervening hours can
-save progress independently without publishing an observation. Hourly cohorts use
-the native bucket's mark price for size tiers, not the present snapshot's price.
+Checkpoints retain full portfolio state in compressed files, with cursor metadata
+and a checksum in the database. Requested hours commit checkpoints with their
+statistics. Intervening hours can save progress independently without publishing
+an observation. Hourly cohorts use the native bucket's mark price for size tiers.
 Exported position flows include transfers and forced closes and reconcile both
 hour boundaries; taker flow and liquidation executions remain trade-only.
 Minute-sampled OI includes every replayed position change, including transfers,
@@ -25,7 +22,6 @@ import gzip
 import hashlib
 import json
 from collections import Counter, defaultdict
-from contextlib import ExitStack
 from copy import deepcopy
 from datetime import timedelta
 from decimal import Decimal
@@ -37,7 +33,7 @@ from django.db import transaction
 
 from quant_tick.constants import CheckpointType
 from quant_tick.models import Checkpoint
-from quant_tick.signals.files import discard
+from quant_tick.signals.files import checkpoint_transaction, discard
 
 from ..position_metrics import minute_open_interest
 from ..quicknode.solana import address_transactions, latest_address_signature
@@ -117,13 +113,11 @@ def decode_transaction(tx, address):
     return groups, clocks.pop()
 
 
-class ReversePositions:
-    version = 1
+class MarketReplay:
+    """Rewind positions and the transaction cursor for the target market."""
 
     def __init__(self, state):
         self.state = deepcopy(state)
-        if self.state.get("version") != self.version:
-            raise ValueError("Unsupported Phoenix position checkpoint version")
         self.positions = {
             bytes.fromhex(key): value for key, value in self.state["positions"].items()
         }
@@ -213,10 +207,16 @@ class ReversePositions:
             self.state["clock"] = clock
 
 
-class ReversePortfolios(ReversePositions):
-    version = VERSION
+def _require_portfolio_state(state):
+    if state.get("version") != VERSION:
+        raise ValueError("Unsupported Phoenix portfolio checkpoint version")
+    if "portfolios" not in state or "assets" not in state:
+        raise ValueError("Incomplete Phoenix portfolio checkpoint")
 
+
+class ReversePortfolios(MarketReplay):
     def __init__(self, state):
+        _require_portfolio_state(state)
         super().__init__(state)
         self.portfolios = PortfolioReplay(
             self.state.pop("portfolios"), self.state.pop("assets")
@@ -264,15 +264,14 @@ class PhoenixPositionHistory:
         self.snapshot_id = None
 
     def save(self, timestamp, state, *, checkpoint_type=None):
-        with ExitStack() as cleanup:
-            with transaction.atomic():
-                checkpoint = self._save(timestamp, state, checkpoint_type, cleanup)
-            cleanup.pop_all()
+        with checkpoint_transaction() as track_upload:
+            checkpoint = self._save(timestamp, state, checkpoint_type, track_upload)
         if checkpoint_type is None:
             self.snapshot_id = None
         return checkpoint
 
-    def _save(self, timestamp, state, checkpoint_type, cleanup):
+    def _save(self, timestamp, state, checkpoint_type, track_upload):
+        _require_portfolio_state(state)
         if self.assert_lease_owned is not None:
             self.assert_lease_owned()
         checkpoint, created = Checkpoint.objects.select_for_update().get_or_create(
@@ -281,18 +280,19 @@ class PhoenixPositionHistory:
             timestamp=timestamp,
             defaults={"json_data": {}},
         )
-        stored = state if created else checkpoint.read_state()
-        upgrading = (
-            not created and stored.get("version") == 1 and state["version"] == VERSION
-        )
-        keys = ["positions", "asset_id", "base_lot_decimals"]
-        if not upgrading:
-            keys += ["version", "history_address"]
-        if not created and any(stored[key] != state[key] for key in keys):
-            raise ValueError(
-                "Phoenix replay disagrees with a saved position checkpoint"
+        stored = None if created else checkpoint.read_state()
+        if stored is not None:
+            keys = (
+                "version",
+                "history_address",
+                "positions",
+                "asset_id",
+                "base_lot_decimals",
             )
-        if not created and not upgrading:
+            if any(stored[key] != state[key] for key in keys):
+                raise ValueError(
+                    "Phoenix replay disagrees with a saved position checkpoint"
+                )
             PortfolioReplay.reconcile(stored["portfolios"], state["portfolios"])
             assets = {
                 asset
@@ -303,16 +303,13 @@ class PhoenixPositionHistory:
                 stored["assets"].get(key) != state["assets"].get(key) for key in assets
             ):
                 raise ValueError("Phoenix replay disagrees with saved market units")
-        improved = not created and stored.get("portfolios") != state["portfolios"]
-        if not checkpoint.file_data or upgrading or improved:
+        if stored is None or stored["portfolios"] != state["portfolios"]:
             previous_file = checkpoint.file_data.name
             raw = json.dumps(state, separators=(",", ":")).encode()
             checkpoint.file_data.save(
                 "state.json.gz", ContentFile(gzip.compress(raw, mtime=0)), save=False
             )
-            cleanup.callback(
-                discard, checkpoint.file_data.storage, checkpoint.file_data.name
-            )
+            track_upload(checkpoint.file_data)
             checkpoint.json_data = {
                 **{
                     key: value
@@ -392,32 +389,22 @@ class PhoenixPositionHistory:
     def load(self, end):
         while True:
             selected = self._checkpoint(end)
-            with ExitStack() as cleanup:
-                with transaction.atomic():
-                    if self.assert_lease_owned is not None:
-                        self.assert_lease_owned()
-                    # Deletion removes the file on commit; hold its row through
-                    # the read and any conversion of an existing inline state.
-                    checkpoint = (
-                        Checkpoint.objects.select_for_update()
-                        .filter(pk=selected.pk)
-                        .first()
-                    )
-                    if checkpoint is None:
-                        continue
-                    state = checkpoint.read_state()
-                    if not state.get("history_head"):
-                        raise ValueError("Phoenix checkpoint lacks its ledger boundary")
-                    replay = ReversePortfolios(state)
-                    if not checkpoint.file_data:
-                        self._save(
-                            checkpoint.timestamp,
-                            state,
-                            checkpoint.checkpoint_type,
-                            cleanup,
-                        )
-                cleanup.pop_all()
+            with transaction.atomic():
+                if self.assert_lease_owned is not None:
+                    self.assert_lease_owned()
+                # Hold the row through the read so a replacement cannot delete its file.
+                checkpoint = (
+                    Checkpoint.objects.select_for_update()
+                    .filter(pk=selected.pk)
+                    .first()
+                )
+                if checkpoint is None:
+                    continue
+                state = checkpoint.read_state()
             break
+        if not state.get("history_head"):
+            raise ValueError("Phoenix checkpoint lacks its ledger boundary")
+        replay = ReversePortfolios(state)
         self.boundary = checkpoint.timestamp
         self.transactions = iter(
             address_transactions(
@@ -573,12 +560,10 @@ class PhoenixPositionHistory:
         return {**flows, **values}
 
     def commit(self, write_statistics):
-        """Commit statistics and checkpoints together; discard uploads on rollback."""
-        with ExitStack() as cleanup:
-            with transaction.atomic():
-                write_statistics()
-                for timestamp, state in self.pending:
-                    self._save(timestamp, state, None, cleanup)
-            cleanup.pop_all()
+        """Commit statistics and both checkpoint boundaries together."""
+        with checkpoint_transaction() as track_upload:
+            write_statistics()
+            for timestamp, state in self.pending:
+                self._save(timestamp, state, None, track_upload)
         self.snapshot_id = None
         self.pending = []

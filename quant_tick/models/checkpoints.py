@@ -36,9 +36,9 @@ class Checkpoint(models.Model):
     )
 
     def read_state(self):
-        """Read verified files or inline state; storage may decompress on download."""
+        """Verify the stored state file, allowing storage to decompress on download."""
         if not self.file_data:
-            return self.json_data
+            raise ValueError("Checkpoint has no state file")
         with self.file_data.open("rb") as source:
             raw = source.read()
         if raw.startswith(b"\x1f\x8b"):

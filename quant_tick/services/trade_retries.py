@@ -298,27 +298,23 @@ class DailyReplacement:
         self.pending.clear()
 
     def _replace(self, start, end, originals, parts):
-        try:
-            with _locked_originals(
-                self.symbol,
-                start,
-                end,
-                originals,
-                self.assert_lease_owned,
-            ) as locked:
-                if locked is None:
-                    return False
-                Candle.invalidate_from(self.symbol, start, end)
-                locked._delete_locked()
-                for row in parts:
-                    row.save(force_insert=True)
-                if self.assert_lease_owned:
-                    self.assert_lease_owned()
-            return True
-        except Exception:
+        with _locked_originals(
+            self.symbol,
+            start,
+            end,
+            originals,
+            self.assert_lease_owned,
+            uploads=parts,
+        ) as locked:
+            if locked is None:
+                return False
+            Candle.invalidate_from(self.symbol, start, end)
+            locked._delete_locked()
             for row in parts:
-                row.discard_uploads()
-            raise
+                row.save(force_insert=True)
+            if self.assert_lease_owned:
+                self.assert_lease_owned()
+        return True
 
 
 @dataclass
@@ -520,9 +516,9 @@ def _merge(row, saved, replacements, failed):
 
 
 @contextmanager
-def _locked_originals(symbol, start, end, originals, assert_lease_owned):
+def _locked_originals(symbol, start, end, originals, assert_lease_owned, *, uploads=()):
     close_old_task_connections()
-    with TradeData.storage_transaction(symbol, assert_lease_owned):
+    with TradeData.storage_transaction(symbol, assert_lease_owned, uploads=uploads):
         locked = TradeData.objects.select_for_update().overlapping(
             symbol,
             start,

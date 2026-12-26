@@ -48,6 +48,9 @@ class TimeBasedCandle(Candle):
             return None
         if trade_data.json_data is None or "candle" not in trade_data.json_data:
             return None
+        if trade_data.json_data.get("zero_ticks"):
+            # The coverage summary includes prices of non-executing records.
+            return None
         payload = trade_data.json_data["candle"]
         if not {
             "roundVolume",

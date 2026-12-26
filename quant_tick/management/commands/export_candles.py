@@ -1,9 +1,9 @@
 import re
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 from django.core.management.base import CommandParser
 from django.db.models import Max, Min, QuerySet
 from pandas import DataFrame
@@ -14,6 +14,7 @@ from quant_tick.models import AdaptiveCandle, Candle, ConstantCandle, TimeBasedC
 from quant_tick.models.candles import CandleData
 
 from ..base import BaseDateCommand
+from ..parquet import write_parquet
 
 
 def _convert_decimals(val: object) -> object:
@@ -200,10 +201,22 @@ class Command(BaseDateCommand):
         output_path = get_output_path(candle, today)
         self.stdout.write(f"Exporting candles for '{candle.code_name}'...")
 
-        writer = None
-        total_rows = 0
-        cur = datetime(ts_min.year, 1, 1, tzinfo=UTC)
+        total_rows = write_parquet(
+            output_path, self.iter_tables(candle, ts_min, ts_max)
+        )
+        if total_rows:
+            self.stdout.write(
+                self.style.SUCCESS(f"Exported {total_rows} candles to {output_path}")
+            )
+        else:
+            self.stdout.write(
+                self.style.WARNING(f"No data found for '{candle.code_name}'.")
+            )
 
+    def iter_tables(
+        self, candle: Candle, ts_min: datetime, ts_max: datetime
+    ) -> Iterator[pa.Table]:
+        cur = datetime(ts_min.year, 1, 1, tzinfo=UTC)
         while cur < ts_max:
             next_year = datetime(cur.year + 1, 1, 1, tzinfo=UTC)
             chunk_from = max(cur, ts_min)
@@ -219,23 +232,9 @@ class Command(BaseDateCommand):
                 for col in df.columns:
                     if df[col].dtype == object:
                         df[col] = df[col].apply(_convert_decimals)
-                table = pa.Table.from_pandas(df, preserve_index=False)
-                if writer is None:
-                    writer = pq.ParquetWriter(output_path, table.schema)
-                writer.write_table(table)
-                total_rows += len(df)
+                yield pa.Table.from_pandas(df, preserve_index=False)
                 self.stdout.write(f"  {cur.year}: {len(df)} candles")
             cur = next_year
-
-        if writer:
-            writer.close()
-            self.stdout.write(
-                self.style.SUCCESS(f"Exported {total_rows} candles to {output_path}")
-            )
-        else:
-            self.stdout.write(
-                self.style.WARNING(f"No data found for '{candle.code_name}'.")
-            )
 
     def handle(self, *args, **options) -> None:
         date_from = (

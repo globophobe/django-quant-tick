@@ -1,5 +1,5 @@
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import httpx2
@@ -9,7 +9,6 @@ from django.urls import reverse
 
 from quant_tick.constants import Exchange, SymbolType, TaskType
 from quant_tick.models import Symbol, TaskState
-from quant_tick.views.fetch_exchange_data import FetchExchangeDataView
 
 
 class FetchExchangeDataViewTest(TestCase):
@@ -77,10 +76,86 @@ class FetchExchangeDataViewTest(TestCase):
     def get_url(self) -> str:
         return reverse("fetch_exchange_data")
 
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
+    @patch("quant_tick.views.fetch_exchange_data.collect_snapshot")
+    def test_phoenix_snapshot_backoff_leaves_native_collection_runnable(
+        self, snapshot, funding, candles
+    ):
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            exchange_candle_resolution="8h",
+        )
+        query = {"exchange": symbol.exchange}
+        snapshot.side_effect = [ValueError("snapshot is stale"), None]
+        now = datetime(2026, 5, 2, 16, 0, 5, tzinfo=UTC)
+        with patch("django.utils.timezone.now", return_value=now) as clock:
+            with self.assertLogs("quant_tick.views.fetch_exchange_data", level="ERROR"):
+                first = self.client.get(self.get_url(), query).json()
+            self.assertFalse(first["ok"])
+            self.assertEqual(first["failed"], 1)
+            self.assertEqual(first["funding"], 1)
+            self.assertEqual(first["exchange_candles"], 1)
+            self.assertEqual(first["perpetual_stats"], 0)
+            self.mock_perpetual_stats.assert_not_called()
+
+            clock.return_value = now + timedelta(minutes=1)
+            second = self.client.get(self.get_url(), query).json()
+            self.assertEqual(second["skipped"], 1)
+            self.assertEqual((funding.call_count, candles.call_count), (2, 2))
+            snapshot.assert_called_once()
+            self.mock_perpetual_stats.assert_not_called()
+            stats = TaskState.objects.get(task_type=TaskType.FETCH_PERPETUAL_STATS)
+            self.assertEqual(stats.next_fetch_at, now + timedelta(minutes=10))
+            self.assertIsNone(stats.lock_token)
+            self.assertEqual(stats.recent_error_count, 1)
+
+            clock.return_value = stats.next_fetch_at
+            third = self.client.get(self.get_url(), query).json()
+            self.assertTrue(third["ok"])
+            self.assertEqual(third["perpetual_stats"], 1)
+            self.assertEqual(snapshot.call_count, 2)
+            self.mock_perpetual_stats.assert_called_once()
+            stats.refresh_from_db()
+            self.assertEqual(stats.recent_error_count, 0)
+            self.assertIsNone(stats.next_fetch_at)
+
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test-key"})
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
+    def test_statistics_failure_and_lock_do_not_hold_native_lease(
+        self, funding, candles
+    ):
+        query = {"exchange": Exchange.HYPERLIQUID, "api_symbol": "BTC"}
+        overlapping = []
+
+        def fail_during_next_run(*args, assert_lease_owned):
+            overlapping.append(self.client.get(self.get_url(), query).json())
+            assert_lease_owned()
+            raise ValueError("missing price context")
+
+        self.mock_perpetual_stats.side_effect = fail_during_next_run
+        with self.assertLogs("quant_tick.views.fetch_exchange_data", level="ERROR"):
+            first = self.client.get(self.get_url(), query).json()
+        self.assertFalse(first["ok"])
+        self.assertEqual(overlapping[0]["skipped"], 1)
+        self.assertEqual((funding.call_count, candles.call_count), (2, 2))
+        after_failure = self.client.get(self.get_url(), query).json()
+        self.assertEqual(after_failure["skipped"], 1)
+        self.assertEqual((funding.call_count, candles.call_count), (3, 3))
+        self.mock_perpetual_stats.assert_called_once()
+        for task in (TaskType.FETCH_FUNDING, TaskType.FETCH_EXCHANGE_CANDLES):
+            native = TaskState.objects.get(task_type=task)
+            self.assertIsNone(native.next_fetch_at)
+            self.assertEqual(native.recent_error_count, 0)
+            self.assertIsNone(native.lock_token)
+        stats = TaskState.objects.get(task_type=TaskType.FETCH_PERPETUAL_STATS)
+        self.assertIsNotNone(stats.next_fetch_at)
+        self.assertIsNone(stats.lock_token)
+
     def test_optional_positioning_runs_after_native_data_and_only_with_key(self):
-        symbol = Symbol.objects.get(exchange=Exchange.HYPERLIQUID, api_symbol="BTC")
-        start = datetime(2026, 5, 1, tzinfo=UTC)
-        end = datetime(2026, 5, 2, tzinfo=UTC)
         for key in ("", "test-key"):
             events = []
             with (
@@ -105,13 +180,20 @@ class FetchExchangeDataViewTest(TestCase):
                     ),
                 ),
             ):
-                counts = FetchExchangeDataView().fetch_symbol_exchange_data(
-                    symbol, start, end, False, current_timestamp_to=end
-                )
+                counts = self.client.get(
+                    self.get_url(),
+                    {"exchange": Exchange.HYPERLIQUID, "api_symbol": "BTC"},
+                ).json()
             self.assertEqual(
                 events, ["funding", "candles"] + (["positioning"] if key else [])
             )
             self.assertEqual(counts["perpetual_stats"], int(bool(key)))
+            self.assertEqual(
+                TaskState.objects.filter(
+                    task_type=TaskType.FETCH_PERPETUAL_STATS
+                ).exists(),
+                bool(key),
+            )
 
     @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
     def test_collection_selects_only_active_symbols(self, mock_funding):
@@ -208,11 +290,14 @@ class FetchExchangeDataViewTest(TestCase):
         configured = funding | candles.keys()
         exchanges = sorted({exchange for exchange, _ in configured})
         self.assertEqual(list(data["exchanges"]), exchanges)
-        states = TaskState.objects.filter(task_type=TaskType.FETCH_EXCHANGE_DATA)
-        self.assertCountEqual(
-            [(state.exchange, state.api_symbol) for state in states], configured
-        )
-        for state in states:
+        for task, markets in (
+            (TaskType.FETCH_FUNDING, funding),
+            (TaskType.FETCH_EXCHANGE_CANDLES, candles),
+            (TaskType.FETCH_PERPETUAL_STATS, stats),
+        ):
+            states = TaskState.objects.filter(task_type=task)
+            self.assertCountEqual(states.values_list("exchange", "api_symbol"), markets)
+        for state in TaskState.objects.all():
             self.assertEqual(state.recent_error_count, 0)
             self.assertIsNone(state.locked_until)
 
@@ -280,9 +365,11 @@ class FetchExchangeDataViewTest(TestCase):
 
     @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
     @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
-    def test_get_skips_backed_off_symbol_only(self, mock_funding, mock_candles):
+    def test_funding_backoff_defers_stats_only_for_its_market(
+        self, mock_funding, mock_candles
+    ):
         TaskState.objects.create(
-            task_type=TaskType.FETCH_EXCHANGE_DATA,
+            task_type=TaskType.FETCH_FUNDING,
             exchange=Exchange.BINANCE_FUTURES,
             api_symbol="BTCUSDT",
             next_fetch_at=datetime(2099, 1, 1, tzinfo=UTC),
@@ -329,9 +416,9 @@ class FetchExchangeDataViewTest(TestCase):
         self.assertFalse(response.json()["ok"])
         self.assertEqual(response.json()["failed"], 1)
         self.assertEqual(response.json()["funding"], 4)
-        self.assertEqual(response.json()["exchange_candles"], 4)
+        self.assertEqual(response.json()["exchange_candles"], 5)
         failed_task = TaskState.objects.get(
-            task_type=TaskType.FETCH_EXCHANGE_DATA,
+            task_type=TaskType.FETCH_FUNDING,
             exchange=Exchange.HYPERLIQUID,
             api_symbol="BTC",
         )
@@ -339,23 +426,47 @@ class FetchExchangeDataViewTest(TestCase):
         self.assertIsNone(failed_task.locked_until)
         self.assertTrue(
             TaskState.objects.filter(
-                task_type=TaskType.FETCH_EXCHANGE_DATA,
+                task_type=TaskType.FETCH_EXCHANGE_CANDLES,
                 exchange=Exchange.COINBASE,
                 api_symbol="BTC-USD",
             ).exists()
         )
 
-    def test_heartbeat_renewal_error_leaves_next_symbol_runnable(self):
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test-key"})
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
+    def test_locked_native_task_does_not_block_the_other_feed(self, funding, candles):
+        query = {"exchange": Exchange.HYPERLIQUID, "api_symbol": "BTC"}
+        symbol = Symbol.objects.get(**query)
+        for task, blocked, available in (
+            (TaskType.FETCH_FUNDING, funding, candles),
+            (TaskType.FETCH_EXCHANGE_CANDLES, candles, funding),
+        ):
+            with self.subTest(task=task):
+                state = TaskState.for_symbol(task, symbol)
+                self.assertTrue(state.acquire())
+                blocked.reset_mock()
+                available.reset_mock()
+                response = self.client.get(self.get_url(), query).json()
+                self.assertEqual(response["skipped"], 1)
+                blocked.assert_not_called()
+                available.assert_called_once()
+                self.mock_perpetual_stats.assert_not_called()
+                token = state.lock_token
+                state.refresh_from_db()
+                self.assertEqual(state.lock_token, token)
+                state.release()
+
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_exchange_candles")
+    @patch("quant_tick.views.fetch_exchange_data.fetch_symbol_funding")
+    def test_funding_heartbeat_error_leaves_both_candle_tasks_runnable(
+        self, funding, candles
+    ):
         with (
             patch(
                 "quant_tick.services.task_lease.renew_task_lease",
-                side_effect=[OperationalError("connection lost"), None],
+                side_effect=[OperationalError("connection lost"), None, None],
             ),
-            patch.object(
-                FetchExchangeDataView,
-                "fetch_symbol_exchange_data",
-                return_value={"exchange_candles": 1},
-            ) as fetch,
             self.assertLogs("quant_tick.views.fetch_exchange_data", level="ERROR"),
         ):
             response = self.client.get(
@@ -363,9 +474,12 @@ class FetchExchangeDataViewTest(TestCase):
             )
 
         self.assertEqual(response.json()["failed"], 1)
-        self.assertEqual(response.json()["exchange_candles"], 1)
-        self.assertEqual(fetch.call_args.args[0].api_symbol, "SOL")
-        state = TaskState.objects.get(exchange=Exchange.HYPERLIQUID, api_symbol="BTC")
+        self.assertEqual(response.json()["exchange_candles"], 2)
+        funding.assert_not_called()
+        self.assertCountEqual(
+            [call.args[0].api_symbol for call in candles.call_args_list], ["BTC", "SOL"]
+        )
+        state = TaskState.objects.get(task_type=TaskType.FETCH_FUNDING)
         self.assertIsNone(state.lock_token)
         self.assertEqual(state.recent_error_count, 1)
         self.assertIsNone(state.next_fetch_at)
@@ -395,7 +509,7 @@ class FetchExchangeDataViewTest(TestCase):
         self.assertFalse(response.json()["ok"])
         self.assertEqual(response.json()["failed"], 1)
         task_state = TaskState.objects.get(
-            task_type=TaskType.FETCH_EXCHANGE_DATA,
+            task_type=TaskType.FETCH_FUNDING,
             exchange=Exchange.BINANCE_FUTURES,
             api_symbol="BTCUSDT",
         )
@@ -422,7 +536,7 @@ class FetchExchangeDataViewTest(TestCase):
         self.assertFalse(response.json()["ok"])
         self.assertEqual(response.json()["failed"], 1)
         task_state = TaskState.objects.get(
-            task_type=TaskType.FETCH_EXCHANGE_DATA,
+            task_type=TaskType.FETCH_FUNDING,
             exchange=Exchange.BINANCE_FUTURES,
             api_symbol="BTCUSDT",
         )

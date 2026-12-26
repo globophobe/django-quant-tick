@@ -6,10 +6,8 @@ from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 from django.core.management.base import CommandError, CommandParser
 from django.db.models import Max, Min, QuerySet
 
@@ -22,6 +20,7 @@ from quant_tick.models.perpetual_stats import (
 )
 
 from ..base import BaseDateCommand
+from ..parquet import write_parquet
 
 EXPORTABLE_FIELDS = (*PERPETUAL_STATS_VALUE_FIELDS, "open_interest_unit", "json_data")
 EXPORT_BATCH_SIZE = 50_000
@@ -224,33 +223,11 @@ class Command(BaseDateCommand):
             .iterator(chunk_size=EXPORT_BATCH_SIZE)
         )
 
-        writer = None
-        staged_path = None
-        total_rows = 0
-        try:
-            try:
-                for batch in _iter_batches(rows, batch_size=EXPORT_BATCH_SIZE):
-                    table = _build_table(batch, fields)
-                    if writer is None:
-                        with NamedTemporaryFile(
-                            prefix=f".{output_path.name}.",
-                            suffix=".tmp",
-                            dir=output_path.parent,
-                            delete=False,
-                        ) as staged:
-                            staged_path = Path(staged.name)
-                        writer = pq.ParquetWriter(staged_path, table.schema)
-                    writer.write_table(table)
-                    total_rows += len(batch)
-            finally:
-                if writer is not None:
-                    writer.close()
-        except Exception:
-            if staged_path is not None:
-                staged_path.unlink(missing_ok=True)
-            raise
-
-        if staged_path is None:
+        batches = _iter_batches(rows, batch_size=EXPORT_BATCH_SIZE)
+        total_rows = write_parquet(
+            output_path, (_build_table(batch, fields) for batch in batches)
+        )
+        if not total_rows:
             self.stdout.write(
                 self.style.WARNING(
                     f"No matching perpetual stats found for '{symbol.code_name}' "
@@ -258,12 +235,6 @@ class Command(BaseDateCommand):
                 )
             )
             return
-        try:
-            staged_path.replace(output_path)
-        except Exception:
-            staged_path.unlink(missing_ok=True)
-            raise
-
         self.stdout.write(
             self.style.SUCCESS(
                 f"Exported {total_rows} perpetual stats rows to {output_path}"

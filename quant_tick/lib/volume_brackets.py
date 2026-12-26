@@ -4,8 +4,8 @@ volume_brackets is a strictly increasing list of positive cutoffs. For example,
 [10000, 100000] creates [0, 10000), [10000, 100000), and [100000, infinity).
 volumeBrackets.buckets stores minVolume (inclusive), maxVolume (exclusive;
 None for the last bracket), and the usual volume/notional/tick buy and total
-fields. Sell amounts are total minus buy. Ticks count underlying fills, not
-aggregated records. Raw inputs classify fills; aggregated/filtered inputs
+fields. Sell amounts are total minus buy. Ticks count underlying executions.
+Raw inputs classify individual fills. Aggregated and filtered inputs
 classify retained execution aggregates, not account positions or whole orders.
 
 Filtered records retain an execution's own quantities alongside totals that can

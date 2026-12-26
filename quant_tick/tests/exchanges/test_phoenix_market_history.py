@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pandas as pd
@@ -32,6 +33,8 @@ from quant_tick.exchanges.phoenix import (
 from quant_tick.exchanges.phoenix.market_history import phoenix_market_history
 from quant_tick.exchanges.quicknode import solana
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
+
+from .base import FileTransactionTestCase
 
 
 def observation(timestamp, **overrides):
@@ -306,6 +309,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
                     "cohort_available_at": self.hour + timedelta(minutes=2),
                     "cohort_timestamp": self.hour + timedelta(minutes=1),
                     "cohort_snapshot_validated": True,
+                    "cohort_largest_long_share": Decimal("0.4"),
                     "long_account_ratio": Decimal("0.7"),
                     "short_account_ratio": Decimal("0.3"),
                     "long_short_account_ratio": Decimal(7) / 3,
@@ -340,6 +344,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
         saved = PerpetualStatsData.objects.get(symbol=self.symbol)
         self.assertEqual(saved.open_interest, Decimal("24.4222"))
         self.assertEqual(saved.long_account_ratio, Decimal("0.7"))
+        self.assertEqual(saved.json_data["cohort_largest_long_share"], Decimal("0.4"))
         self.assertTrue(saved.json_data["cohort_snapshot_validated"])
         self.assertTrue(saved.json_data["trade_position_flow_validated"])
 
@@ -686,14 +691,14 @@ class PhoenixMarketHistoryCollectionTest(TestCase):
         api.assert_not_called()
 
 
-class PhoenixReversePositionsTest(SimpleTestCase):
+class PhoenixMarketReplayTest(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.fixture = replay_fixture()
 
     def replay(self, transactions, state=None):
-        replay = history.ReversePositions(state or self.fixture["end_state"])
+        replay = history.MarketReplay(state or self.fixture["end_state"])
         for tx in transactions:
             groups, clock = history.decode_transaction(
                 tx, replay.state["history_address"]
@@ -767,7 +772,7 @@ class PhoenixReversePositionsTest(SimpleTestCase):
                 (b"s" * 32).hex(): -48,
             },
         }
-        replay = history.ReversePositions(state)
+        replay = history.MarketReplay(state)
         replay.undo({**tx, "transactionIndex": 0}, groups, 1)
         self.assertEqual(replay.positions, {sender: 48, b"s" * 32: -48})
         forced = positioning.nontrade_flows(groups, transfer["asset_id"], 1)
@@ -807,7 +812,7 @@ class PhoenixReversePositionsTest(SimpleTestCase):
                 },
             ]
             with self.subTest(kind=kind):
-                replay = history.ReversePositions(
+                replay = history.MarketReplay(
                     {**state, "positions": {sender.hex(): 6, short.hex(): -6}}
                 )
                 replay.undo({**tx, "transactionIndex": 0}, [group], 1)
@@ -849,7 +854,7 @@ class PhoenixReversePositionsTest(SimpleTestCase):
             for item in group
             if item["kind"] == "MarketSummary"
         )
-        replay = history.ReversePositions(
+        replay = history.MarketReplay(
             {
                 **state,
                 "asset_id": adl["asset_id"],
@@ -956,11 +961,16 @@ class PhoenixReversePositionsTest(SimpleTestCase):
                 solana.latest_address_signature("buffer", 140)
 
 
-@override_settings(
-    STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
-)
-class PhoenixHistoryCollectionTest(TestCase):
+class PhoenixHistoryFixture:
     def setUp(self):
+        super().setUp()
+        self.enterContext(
+            override_settings(
+                STORAGES={
+                    "default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}
+                }
+            )
+        )
         self.enterContext(
             patch("quant_tick.exchanges.liquidation_snapshots.collect_parameters")
         )
@@ -1062,6 +1072,70 @@ class PhoenixHistoryCollectionTest(TestCase):
             )
         )
 
+    def replay_at_end(self):
+        writer = history.PhoenixPositionHistory(self.symbol)
+        writer.load(self.end)
+        writer.rewind(self.end)
+        return writer
+
+    def save_unknown_funding(self, writer, state):
+        previous = deepcopy(state)
+        previous["portfolios"][self.accounts[0].hex()]["positions"]["2"][2] = None
+        return writer.save(self.end, previous), previous
+
+
+class PhoenixHistoryCommitTest(PhoenixHistoryFixture, FileTransactionTestCase):
+    def test_funding_basis_replacement_survives_lost_commit_reply(self):
+        writer = self.replay_at_end()
+        state = writer.replay.dump()
+        checkpoint, _ = self.save_unknown_funding(writer, state)
+        old_name = checkpoint.file_data.name
+        with self.lost_commit_reply():
+            writer.save(self.end, state)
+        checkpoint.refresh_from_db()
+        self.assertNotEqual(checkpoint.file_data.name, old_name)
+        self.assertEqual(checkpoint.read_state(), state)
+        resumed = history.PhoenixPositionHistory(self.symbol)
+        resumed.load(self.end)
+        self.assertEqual(resumed.replay.dump(), state)
+        self.snapshot.assert_called_once()
+
+    def test_hourly_statistics_and_both_boundaries_survive_lost_commit_reply(self):
+        writer = self.replay_at_end()
+        start = self.end - timedelta(hours=1)
+        frame = phoenix_market_history(
+            self.symbol.api_symbol, start, self.end, position_history=writer
+        )
+        boundaries = dict(writer.pending)
+        self.assertEqual(set(boundaries), {start, self.end})
+
+        def write_statistics():
+            PerpetualStatsData.write(self.symbol, 60, start, self.end, frame)
+
+        with self.lost_commit_reply():
+            writer.commit(write_statistics)
+        self.assertEqual(PerpetualStatsData.objects.get().timestamp, start)
+        self.assertEqual(Checkpoint.objects.count(), 2)
+        for timestamp, state in boundaries.items():
+            checkpoint = Checkpoint.objects.get(timestamp=timestamp)
+            self.assertEqual(checkpoint.read_state(), state)
+        self.rpc.return_value = {"data": self.txs[2:], "paginationToken": None}
+        perpetual_stats(self.symbol, self.start, self.end)
+        self.snapshot.assert_called_once()
+        self.assertEqual(PerpetualStatsData.objects.count(), 2)
+
+    def test_initial_snapshot_survives_lost_commit_reply(self):
+        writer = history.PhoenixPositionHistory(self.symbol)
+        with self.lost_commit_reply():
+            writer.load(self.end)
+        checkpoint = Checkpoint.objects.get()
+        self.assertEqual(checkpoint.checkpoint_type, CheckpointType.PHOENIX_SNAPSHOT)
+        writer.load(self.end)
+        self.assertEqual(writer.replay.dump(), checkpoint.read_state())
+        self.snapshot.assert_called_once()
+
+
+class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
     def test_newest_first_collection_backfills_ratios_and_resumes_after_a_failure(self):
         self.rpc.side_effect = [
             {"data": self.txs[:3], "paginationToken": "110:0"},
@@ -1073,6 +1147,8 @@ class PhoenixHistoryCollectionTest(TestCase):
         self.assertEqual(saved.timestamp, self.start + timedelta(hours=1))
         self.assertEqual(saved.json_data["long_accounts"], 2)
         self.assertEqual(saved.json_data["short_accounts"], 1)
+        self.assertEqual(saved.json_data["cohort_largest_long_share"], Decimal("0.6"))
+        self.assertEqual(saved.json_data["cohort_top_decile_short_share"], 1)
         self.assertAlmostEqual(saved.long_account_ratio, Decimal(2) / 3, places=12)
         self.assertEqual(saved.json_data["cohort_available_at"], self.end)
         self.assertEqual(saved.json_data["cohort_price_source"], "native_hourly_mark")
@@ -1107,6 +1183,7 @@ class PhoenixHistoryCollectionTest(TestCase):
         self.assertEqual(older.long_account_ratio, Decimal("0.5"))
         self.assertEqual(older.json_data["long_accounts"], 1)
         self.assertTrue(older.json_data["cohort_replay_validated"])
+        self.assertEqual(older.json_data["cohort_replay_version"], 2)
         self.assertEqual(self.flows.call_args.kwargs["replayed_groups"], {})
         self.native.reset_mock()
         perpetual_stats(self.symbol, self.start, self.end)
@@ -1313,25 +1390,10 @@ class PhoenixHistoryCollectionTest(TestCase):
         self.snapshot.assert_not_called()
         self.assertEqual(PerpetualStatsData.objects.count(), 2)
 
-    def test_position_only_checkpoint_is_replaced_only_after_successful_replay(self):
-        writer = history.PhoenixPositionHistory(self.symbol)
-        writer.load(self.end)
-        writer.rewind(self.end)
+    def test_saved_funding_basis_only_changes_on_a_successful_improvement(self):
+        writer = self.replay_at_end()
         state = writer.replay.dump()
-        old = {
-            key: value
-            for key, value in state.items()
-            if key not in {"portfolios", "assets"}
-        }
-        old.update(version=1, history_address="old-buffer")
-        raw = json.dumps(old).encode()
-        checkpoint = Checkpoint.objects.create(
-            symbol=self.symbol,
-            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
-            timestamp=self.end,
-            json_data={"version": 1, "sha256": hashlib.sha256(raw).hexdigest()},
-        )
-        checkpoint.file_data.save("state.json.gz", ContentFile(gzip.compress(raw)))
+        checkpoint, old = self.save_unknown_funding(writer, state)
         old_name = checkpoint.file_data.name
         with (
             patch.object(Checkpoint, "save", side_effect=RuntimeError("failed write")),
@@ -1346,6 +1408,7 @@ class PhoenixHistoryCollectionTest(TestCase):
             self.assertTrue(default_storage.exists(old_name))
         checkpoint.refresh_from_db()
         self.assertEqual(checkpoint.read_state(), state)
+        self.assertNotEqual(checkpoint.file_data.name, old_name)
         self.assertNotIn("portfolios", checkpoint.json_data)
         self.assertNotIn("assets", checkpoint.json_data)
         self.assertFalse(default_storage.exists(old_name))
@@ -1366,12 +1429,48 @@ class PhoenixHistoryCollectionTest(TestCase):
         checkpoint.refresh_from_db()
         self.assertEqual(checkpoint.read_state(), state)
 
-    def test_inline_checkpoints_move_to_files_without_losing_resume_state(self):
-        history.PhoenixPositionHistory(self.symbol).load(self.end)
-        saved = Checkpoint.objects.get()
-        state = saved.read_state()
+    def test_unsupported_portfolio_state_cannot_start_replay_or_create_a_file(self):
+        writer = self.replay_at_end()
+        state = writer.replay.dump()
+        incomplete = state.copy()
+        del incomplete["portfolios"]
+        for invalid in ({**state, "version": 1}, incomplete):
+            with self.subTest(version=invalid["version"]):
+                with self.assertRaisesRegex(ValueError, "portfolio checkpoint"):
+                    history.ReversePortfolios(invalid)
+                with self.assertRaisesRegex(ValueError, "portfolio checkpoint"):
+                    writer.save(self.end, invalid)
+        self.assertEqual(
+            Checkpoint.objects.get().checkpoint_type, CheckpointType.PHOENIX_SNAPSHOT
+        )
+
+    def test_replay_rejects_a_saved_position_only_file(self):
+        writer = self.replay_at_end()
+        state = writer.replay.dump()
+        legacy = {
+            key: value
+            for key, value in state.items()
+            if key not in ("portfolios", "assets")
+        }
+        legacy["version"] = 1
+        raw = json.dumps(legacy).encode()
+        checkpoint = Checkpoint(
+            symbol=self.symbol,
+            checkpoint_type=CheckpointType.PHOENIX_POSITIONS,
+            timestamp=self.end,
+            json_data={"version": 1, "sha256": hashlib.sha256(raw).hexdigest()},
+        )
+        checkpoint.file_data.save("state.json.gz", ContentFile(gzip.compress(raw)))
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            writer.save(self.end, state)
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.read_state(), legacy)
+
+    def test_inline_state_cannot_resume_or_be_replaced_during_collection(self):
+        writer = self.replay_at_end()
+        state = writer.replay.dump()
         with self.captureOnCommitCallbacks(execute=True):
-            saved.delete()
+            Checkpoint.objects.all().delete()
         for kind in (CheckpointType.PHOENIX_POSITIONS, CheckpointType.PHOENIX_SNAPSHOT):
             with self.subTest(checkpoint_type=kind):
                 checkpoint = Checkpoint.objects.create(
@@ -1381,32 +1480,20 @@ class PhoenixHistoryCollectionTest(TestCase):
                     json_data=state,
                 )
                 self.snapshot.reset_mock()
-                with (
-                    patch.object(
-                        default_storage, "save", side_effect=OSError("upload failed")
-                    ),
-                    self.assertRaisesRegex(OSError, "upload failed"),
-                ):
-                    history.PhoenixPositionHistory(self.symbol).load(self.end)
+                with patch.object(default_storage, "save") as upload:
+                    with self.assertRaisesRegex(ValueError, "no state file"):
+                        history.PhoenixPositionHistory(self.symbol).load(self.end)
+                    with self.assertRaisesRegex(ValueError, "no state file"):
+                        writer.save(checkpoint.timestamp, state, checkpoint_type=kind)
+                    upload.assert_not_called()
+                self.snapshot.assert_not_called()
                 checkpoint.refresh_from_db()
                 self.assertEqual(checkpoint.json_data, state)
                 self.assertFalse(checkpoint.file_data)
-
-                resumed = history.PhoenixPositionHistory(self.symbol)
-                resumed.load(self.end)
-                self.snapshot.assert_not_called()
-                self.assertEqual(resumed.replay.dump(), state)
-                checkpoint.refresh_from_db()
-                self.assertTrue(checkpoint.file_data)
-                self.assertNotIn("positions", checkpoint.json_data)
-                self.assertEqual(checkpoint.read_state(), state)
-                with self.captureOnCommitCallbacks(execute=True):
-                    checkpoint.delete()
+                checkpoint.delete()
 
     def test_concurrent_snapshot_replacement_reselects_the_committed_checkpoint(self):
-        writer = history.PhoenixPositionHistory(self.symbol)
-        writer.load(self.end)
-        writer.rewind(self.end)
+        writer = self.replay_at_end()
         snapshot = Checkpoint.objects.get()
         reader = history.PhoenixPositionHistory(self.symbol)
         first = QuerySet.first
@@ -1610,42 +1697,70 @@ class PhoenixHistoryCollectionTest(TestCase):
             2,
         )
 
-    def test_empty_reconstruction_clears_old_account_ratios(self):
-        PerpetualStatsData.objects.create(
-            symbol=self.symbol,
-            timestamp=self.start,
-            frequency=60,
-            open_interest=1,
-            open_interest_value=1,
-            long_account_ratio=Decimal("0.7"),
-            short_account_ratio=Decimal("0.3"),
-            long_short_account_ratio=Decimal(7) / 3,
-        )
-        PerpetualStatsData.write(
-            self.symbol,
-            60,
-            self.start,
-            self.end,
-            pd.DataFrame(
-                [
-                    {
-                        "timestamp": self.start,
-                        "open_interest": 0,
-                        "open_interest_value": 0,
-                        "long_account_ratio": None,
-                        "short_account_ratio": None,
-                        "long_short_account_ratio": None,
-                        "long_accounts": 0,
-                        "short_accounts": 0,
-                        "cohort_replay_validated": True,
-                    }
-                ]
+    def test_last_positions_closing_clears_snapshot_ratios_on_replay_and_retry(self):
+        hour = self.end - timedelta(hours=1)
+        long, short = self.accounts[:2]
+        initial = {
+            "slot": 110,
+            "price": Decimal(60000),
+            "base_lot_decimals": 4,
+            "open_interest_lots": 10,
+            "positions": {long: 10, short: -10},
+        }
+        with (
+            patch.object(snapshots, "get_current_time", return_value=hour),
+            patch.object(
+                snapshots, "fetch_position_snapshot", return_value=(initial, hour, hour)
             ),
+        ):
+            snapshots.collect_snapshot(self.symbol)
+        shares = (
+            "cohort_largest_long_share",
+            "cohort_largest_short_share",
+            "cohort_top_decile_long_share",
+            "cohort_top_decile_short_share",
         )
-        saved = PerpetualStatsData.objects.get()
-        self.assertIsNone(saved.long_account_ratio)
-        self.assertIsNone(saved.short_account_ratio)
-        self.assertIsNone(saved.long_short_account_ratio)
+        snapshot = PerpetualStatsData.objects.get()
+        self.assertEqual([snapshot.json_data[key] for key in shares], [1] * 4)
+
+        self.snapshot.return_value[0].update(positions={}, portfolios={})
+        self.txs[1] = history_transaction(
+            120,
+            hour + timedelta(minutes=30),
+            [(long, 10, 0), (short, -10, 0)],
+            adl=(long, short, short, 10),
+        )
+        self.native.side_effect = None
+        self.native.return_value = response([observation(hour, open_interest=0)])
+        for retry in (False, True):
+            if retry:
+                self.rpc.return_value = {"data": self.txs[1:], "paginationToken": None}
+            perpetual_stats(self.symbol, hour, self.end, retry=retry)
+            saved = PerpetualStatsData.objects.get()
+            self.assertTrue(saved.json_data["cohort_replay_validated"])
+            self.assertEqual(saved.open_interest, 0)
+            self.assertEqual(saved.json_data["long_accounts"], 0)
+            self.assertEqual(saved.json_data["short_accounts"], 0)
+            self.assertIsNone(saved.long_account_ratio)
+            self.assertIsNone(saved.short_account_ratio)
+            self.assertIsNone(saved.long_short_account_ratio)
+            for key in shares:
+                self.assertIsNone(saved.json_data[key])
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "phoenix.parquet"
+            call_command(
+                "export_perpetual_stats",
+                "--code-name",
+                self.symbol.code_name,
+                "--output",
+                str(output),
+                stdout=StringIO(),
+            )
+            exported = json.loads(pd.read_parquet(output)["json_data"].item())
+        self.assertEqual(exported["long_accounts"], 0)
+        for key in shares:
+            self.assertIsNone(exported[key])
 
 
 class PhoenixPositioningTest(SimpleTestCase):

@@ -1,7 +1,7 @@
 import datetime
 import logging
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cached_property, partial
 from pathlib import Path
 from uuid import uuid4
@@ -16,7 +16,6 @@ from pandas import DataFrame
 
 from quant_tick.constants import Exchange, FileData, Frequency
 from quant_tick.lib import (
-    aggregate_candle,
     filter_by_timestamp,
     get_existing,
     get_min_time,
@@ -29,6 +28,7 @@ from quant_tick.lib.candles import (
     CandleValidation,
     compare_aggregated_candles,
     conflicting_tick_minutes,
+    trade_partition_summary,
     validation_minutes,
 )
 from quant_tick.lib.trade_partition import TradePartition
@@ -242,18 +242,25 @@ class TradeData(AbstractDataStorage):
 
     @staticmethod
     @contextmanager
-    def storage_transaction(symbol: Symbol, assert_lease_owned=None):
+    def storage_transaction(symbol: Symbol, assert_lease_owned=None, *, uploads=()):
         """Serialize uploads, replacements, compaction and orphan checks per symbol.
 
         Take task leases before the symbol lock and trade-row locks after it.
         The no-op update also takes a write lock on SQLite, where SELECT FOR
         UPDATE cannot protect an uploaded file awaiting its database commit.
+
+        Pass only new, unsaved rows in uploads. Discard their files on failure
+        before commit, including partial uploads during a failed save.
         """
-        with transaction.atomic():
+        with ExitStack() as cleanup, transaction.atomic():
             if assert_lease_owned is not None:
                 assert_lease_owned()
             Symbol.objects.filter(pk=symbol.pk).update(is_active=models.F("is_active"))
+            for row in uploads:
+                cleanup.callback(row.discard_uploads)
             yield
+            # A lost COMMIT reply can still mean the rows reference these files.
+            cleanup.pop_all()
 
     @cached_property
     def file_token(self):
@@ -548,12 +555,7 @@ class TradeData(AbstractDataStorage):
         )
         frame = prepared.validation_frame
         if len(frame):
-            exponent = 1 if compacted else None
-            obj.json_data = {
-                "candle": aggregate_candle(
-                    frame, min_volume_exponent=exponent, min_notional_exponent=exponent
-                )
-            }
+            obj.json_data = trade_partition_summary(frame, compacted=compacted)
         totals = cls._validation_totals(symbol, prepared)
         obj.ok = cls._validate_minutes(
             symbol, timestamp_from, timestamp_to, candles, totals
@@ -577,43 +579,39 @@ class TradeData(AbstractDataStorage):
                 obj._staged_totals = totals
             stage(obj)
             return None
-        try:
-            with cls.storage_transaction(symbol, assert_lease_owned):
-                existing = cls.objects.overlapping(
-                    symbol,
-                    timestamp_from,
-                    timestamp_to,
-                    (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
-                )
-                if plan is not None:
-                    originals = plan.originals(timestamp_from, timestamp_to)
-                    if not existing.matches_plan(originals):
-                        return None
-                if (protect_empty and frame.empty) or unverified_phoenix:
-                    if frame.empty and not cls.can_store_empty(
-                        existing, frequency, empty_retries
-                    ):
-                        return None
-                    if unverified_phoenix and existing.exists():
-                        logger.warning(
-                            "Keeping saved Phoenix trades for %s at %s",
-                            symbol,
-                            timestamp_from,
-                        )
-                        return None
-                # Evaluate adaptive warmups before replacing the original history.
-                apps.get_model("quant_tick", "Candle").invalidate_from(
-                    symbol, timestamp_from, timestamp_to
-                )
-                existing._delete_locked()
-                obj._prepare_trade_data(prepared)
-                obj.save()
-                if plan is not None:
-                    plan.written(obj, originals)
-                return obj
-        except Exception:
-            obj.discard_uploads()
-            raise
+        with cls.storage_transaction(symbol, assert_lease_owned, uploads=(obj,)):
+            existing = cls.objects.overlapping(
+                symbol,
+                timestamp_from,
+                timestamp_to,
+                (Frequency.MINUTE, Frequency.HOUR, Frequency.DAY),
+            )
+            if plan is not None:
+                originals = plan.originals(timestamp_from, timestamp_to)
+                if not existing.matches_plan(originals):
+                    return None
+            if (protect_empty and frame.empty) or unverified_phoenix:
+                if frame.empty and not cls.can_store_empty(
+                    existing, frequency, empty_retries
+                ):
+                    return None
+                if unverified_phoenix and existing.exists():
+                    logger.warning(
+                        "Keeping saved Phoenix trades for %s at %s",
+                        symbol,
+                        timestamp_from,
+                    )
+                    return None
+            # Evaluate adaptive warmups before replacing the original history.
+            apps.get_model("quant_tick", "Candle").invalidate_from(
+                symbol, timestamp_from, timestamp_to
+            )
+            existing._delete_locked()
+            obj._prepare_trade_data(prepared)
+            obj.save()
+            if plan is not None:
+                plan.written(obj, originals)
+            return obj
 
     def discard_uploads(self):
         """Release newly uploaded files after their database write rolled back."""
