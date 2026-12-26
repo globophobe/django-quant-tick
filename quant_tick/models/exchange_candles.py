@@ -83,8 +83,8 @@ class ExchangeCandleData(models.Model):
     ) -> None:
         """Save returned candles that open in the request and close by the covered end.
 
-        Ordinary gap fetches update observed opens. A retry (replace_window=True)
-        also removes missing candles where the provider could have returned them.
+        Gap fetches and retries requiring every constituent update only returned
+        opens. Set replace_window to remove missing candles in provider coverage.
         If the provider omits coverage_start, coverage begins at the request start.
         Either fetch can displace a fallback that overlaps a native candle.
         """
@@ -146,7 +146,6 @@ class ExchangeCandleData(models.Model):
 
             rows_to_replace = plan.replaceable
             if not replace_window:
-                # Gap fetches include neighbors for context, so omissions can be incidental.
                 rows_to_replace = rows_to_replace.filter(
                     timestamp__in=[row.timestamp for row in plan.incoming]
                 )
