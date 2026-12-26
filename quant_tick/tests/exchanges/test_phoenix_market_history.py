@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pandas as pd
@@ -308,6 +309,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
                     "cohort_available_at": self.hour + timedelta(minutes=2),
                     "cohort_timestamp": self.hour + timedelta(minutes=1),
                     "cohort_snapshot_validated": True,
+                    "cohort_largest_long_share": Decimal("0.4"),
                     "long_account_ratio": Decimal("0.7"),
                     "short_account_ratio": Decimal("0.3"),
                     "long_short_account_ratio": Decimal(7) / 3,
@@ -342,6 +344,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
         saved = PerpetualStatsData.objects.get(symbol=self.symbol)
         self.assertEqual(saved.open_interest, Decimal("24.4222"))
         self.assertEqual(saved.long_account_ratio, Decimal("0.7"))
+        self.assertEqual(saved.json_data["cohort_largest_long_share"], Decimal("0.4"))
         self.assertTrue(saved.json_data["cohort_snapshot_validated"])
         self.assertTrue(saved.json_data["trade_position_flow_validated"])
 
@@ -1144,6 +1147,8 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         self.assertEqual(saved.timestamp, self.start + timedelta(hours=1))
         self.assertEqual(saved.json_data["long_accounts"], 2)
         self.assertEqual(saved.json_data["short_accounts"], 1)
+        self.assertEqual(saved.json_data["cohort_largest_long_share"], Decimal("0.6"))
+        self.assertEqual(saved.json_data["cohort_top_decile_short_share"], 1)
         self.assertAlmostEqual(saved.long_account_ratio, Decimal(2) / 3, places=12)
         self.assertEqual(saved.json_data["cohort_available_at"], self.end)
         self.assertEqual(saved.json_data["cohort_price_source"], "native_hourly_mark")
@@ -1692,42 +1697,70 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
             2,
         )
 
-    def test_empty_reconstruction_clears_old_account_ratios(self):
-        PerpetualStatsData.objects.create(
-            symbol=self.symbol,
-            timestamp=self.start,
-            frequency=60,
-            open_interest=1,
-            open_interest_value=1,
-            long_account_ratio=Decimal("0.7"),
-            short_account_ratio=Decimal("0.3"),
-            long_short_account_ratio=Decimal(7) / 3,
-        )
-        PerpetualStatsData.write(
-            self.symbol,
-            60,
-            self.start,
-            self.end,
-            pd.DataFrame(
-                [
-                    {
-                        "timestamp": self.start,
-                        "open_interest": 0,
-                        "open_interest_value": 0,
-                        "long_account_ratio": None,
-                        "short_account_ratio": None,
-                        "long_short_account_ratio": None,
-                        "long_accounts": 0,
-                        "short_accounts": 0,
-                        "cohort_replay_validated": True,
-                    }
-                ]
+    def test_last_positions_closing_clears_snapshot_ratios_on_replay_and_retry(self):
+        hour = self.end - timedelta(hours=1)
+        long, short = self.accounts[:2]
+        initial = {
+            "slot": 110,
+            "price": Decimal(60000),
+            "base_lot_decimals": 4,
+            "open_interest_lots": 10,
+            "positions": {long: 10, short: -10},
+        }
+        with (
+            patch.object(snapshots, "get_current_time", return_value=hour),
+            patch.object(
+                snapshots, "fetch_position_snapshot", return_value=(initial, hour, hour)
             ),
+        ):
+            snapshots.collect_snapshot(self.symbol)
+        shares = (
+            "cohort_largest_long_share",
+            "cohort_largest_short_share",
+            "cohort_top_decile_long_share",
+            "cohort_top_decile_short_share",
         )
-        saved = PerpetualStatsData.objects.get()
-        self.assertIsNone(saved.long_account_ratio)
-        self.assertIsNone(saved.short_account_ratio)
-        self.assertIsNone(saved.long_short_account_ratio)
+        snapshot = PerpetualStatsData.objects.get()
+        self.assertEqual([snapshot.json_data[key] for key in shares], [1] * 4)
+
+        self.snapshot.return_value[0].update(positions={}, portfolios={})
+        self.txs[1] = history_transaction(
+            120,
+            hour + timedelta(minutes=30),
+            [(long, 10, 0), (short, -10, 0)],
+            adl=(long, short, short, 10),
+        )
+        self.native.side_effect = None
+        self.native.return_value = response([observation(hour, open_interest=0)])
+        for retry in (False, True):
+            if retry:
+                self.rpc.return_value = {"data": self.txs[1:], "paginationToken": None}
+            perpetual_stats(self.symbol, hour, self.end, retry=retry)
+            saved = PerpetualStatsData.objects.get()
+            self.assertTrue(saved.json_data["cohort_replay_validated"])
+            self.assertEqual(saved.open_interest, 0)
+            self.assertEqual(saved.json_data["long_accounts"], 0)
+            self.assertEqual(saved.json_data["short_accounts"], 0)
+            self.assertIsNone(saved.long_account_ratio)
+            self.assertIsNone(saved.short_account_ratio)
+            self.assertIsNone(saved.long_short_account_ratio)
+            for key in shares:
+                self.assertIsNone(saved.json_data[key])
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "phoenix.parquet"
+            call_command(
+                "export_perpetual_stats",
+                "--code-name",
+                self.symbol.code_name,
+                "--output",
+                str(output),
+                stdout=StringIO(),
+            )
+            exported = json.loads(pd.read_parquet(output)["json_data"].item())
+        self.assertEqual(exported["long_accounts"], 0)
+        for key in shares:
+            self.assertIsNone(exported[key])
 
 
 class PhoenixPositioningTest(SimpleTestCase):
