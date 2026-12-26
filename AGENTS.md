@@ -39,7 +39,7 @@ live in `demo/`.
   data-quality filters require an explicit request.
 - Preserve fills with zero base and quote quantities for venue validation.
   Keep them separate from executions in stored groups and exclude them from
-  [trade-derived candles](README.md#how).
+  trade-derived candles.
 - Verify [trade timestamp precision](NOTES.md) against raw venue responses
   when investigating timestamp mismatches during compaction.
 - Preserve source order and distinct trades with equal timestamps. Sort or
