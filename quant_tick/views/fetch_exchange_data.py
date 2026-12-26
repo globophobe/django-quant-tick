@@ -1,5 +1,4 @@
 import logging
-from collections.abc import Callable
 
 from django.db.models import Q
 from django.http import HttpRequest, JsonResponse
@@ -88,13 +87,22 @@ class FetchExchangeDataView(View):
         retry: bool,
         *,
         current_timestamp_to,
-        assert_lease_owned: Callable[[], None] | None = None,
+        lease: TaskLease,
     ) -> dict:
-        counts = {
-            "funding": 0,
-            "perpetual_stats": 0,
-            "exchange_candles": 0,
-        }
+        if lease.state.task_type == TaskType.FETCH_PERPETUAL_STATS:
+            logger.info(f"{symbol!s}: perpetual stats data starting...")
+            if symbol.exchange == Exchange.PHOENIX:
+                collect_snapshot(symbol, assert_lease_owned=lease.assert_owned)
+            fetch_symbol_perpetual_stats(
+                symbol,
+                timestamp_from,
+                current_timestamp_to,
+                retry,
+                assert_lease_owned=lease.assert_owned,
+            )
+            return {"perpetual_stats": 1}
+
+        counts = {}
         if (
             symbol.exchange in FUNDING_SUPPORTED_EXCHANGES
             and symbol.symbol_type == SymbolType.PERPETUAL
@@ -105,7 +113,7 @@ class FetchExchangeDataView(View):
                 timestamp_from,
                 current_timestamp_to,
                 retry,
-                assert_lease_owned=assert_lease_owned,
+                assert_lease_owned=lease.assert_owned,
             )
             counts["funding"] = 1
         if symbol.exchange_candle_resolution:
@@ -116,24 +124,9 @@ class FetchExchangeDataView(View):
                 timestamp_to,
                 resolution=symbol.exchange_candle_resolution,
                 retry=retry,
-                assert_lease_owned=assert_lease_owned,
+                assert_lease_owned=lease.assert_owned,
             )
             counts["exchange_candles"] = 1
-        if (
-            symbol.exchange in enabled_perpetual_stats_exchanges()
-            and symbol.symbol_type == SymbolType.PERPETUAL
-        ):
-            logger.info(f"{symbol!s}: perpetual stats data starting...")
-            if symbol.exchange == Exchange.PHOENIX:
-                collect_snapshot(symbol, assert_lease_owned=assert_lease_owned)
-            fetch_symbol_perpetual_stats(
-                symbol,
-                timestamp_from,
-                current_timestamp_to,
-                retry,
-                assert_lease_owned=assert_lease_owned,
-            )
-            counts["perpetual_stats"] = 1
         return counts
 
     def fetch_with_lease(
@@ -147,19 +140,19 @@ class FetchExchangeDataView(View):
                 end,
                 retry,
                 current_timestamp_to=current_timestamp_to,
-                assert_lease_owned=lease.assert_owned,
+                lease=lease,
             )
         except TaskLeaseLost:
             raise
         except Exception as exc:
             if is_soft_collection_error(exc):
                 lease.assert_owned()
-                logger.warning("%s: fetch exchange data skipped: %s", symbol, exc)
+                logger.warning("%s: %s skipped: %s", symbol, lease.state.task_type, exc)
             else:
                 mark_task_recent_error(
                     state=lease.state, backoff=not is_transient_collection_error(exc)
                 )
-                logger.exception("%s: fetch exchange data failed", symbol)
+                logger.exception("%s: %s failed", symbol, lease.state.task_type)
             return None
         clear_task_recent_error(state=lease.state)
         return counts
@@ -174,6 +167,11 @@ class FetchExchangeDataView(View):
         *,
         current_timestamp_to,
     ) -> dict:
+        """Run statistics only after funding and candles succeed for the symbol.
+
+        Count completed work even when the next task fails or is skipped.
+        Each task releases its lease before the next one starts.
+        """
         counts = {
             "funding": 0,
             "perpetual_stats": 0,
@@ -181,28 +179,32 @@ class FetchExchangeDataView(View):
             "failed": 0,
             "skipped": 0,
         }
+        stats_enabled = exchange in enabled_perpetual_stats_exchanges()
         for symbol in self.get_symbols(exchange, api_symbol):
-            task_state = TaskState.for_symbol(TaskType.FETCH_EXCHANGE_DATA, symbol)
-            with TaskLease(task_state) as lease:
-                if lease.skipped:
-                    counts["skipped"] += 1
-                    continue
-                try:
-                    symbol_counts = self.fetch_with_lease(
-                        lease,
-                        symbol,
-                        timestamp_from,
-                        timestamp_to,
-                        retry,
-                        current_timestamp_to,
-                    )
-                except TaskLeaseLost:
-                    logger.exception("%s: task lease ownership lost", symbol)
-                    symbol_counts = None
-                if symbol_counts is None:
-                    counts["failed"] += 1
-                else:
-                    for key, count in symbol_counts.items():
+            tasks = [TaskType.FETCH_EXCHANGE_DATA]
+            if stats_enabled and symbol.symbol_type == SymbolType.PERPETUAL:
+                tasks.append(TaskType.FETCH_PERPETUAL_STATS)
+            for task in tasks:
+                with TaskLease(TaskState.for_symbol(task, symbol)) as lease:
+                    if lease.skipped:
+                        counts["skipped"] += 1
+                        break
+                    try:
+                        result = self.fetch_with_lease(
+                            lease,
+                            symbol,
+                            timestamp_from,
+                            timestamp_to,
+                            retry,
+                            current_timestamp_to,
+                        )
+                    except TaskLeaseLost:
+                        logger.exception("%s: %s lease ownership lost", symbol, task)
+                        result = None
+                    if result is None:
+                        counts["failed"] += 1
+                        break
+                    for key, count in result.items():
                         counts[key] += count
         return counts
 

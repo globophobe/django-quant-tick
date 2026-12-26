@@ -49,6 +49,7 @@ class TaskType(models.TextChoices):
     AGGREGATE_TRADES = "aggregate_trades", "Aggregate trades"
     AGGREGATE_CANDLES = "aggregate_candles", "Aggregate candles"
     FETCH_EXCHANGE_DATA = "fetch_exchange_data", "Fetch exchange data"
+    FETCH_PERPETUAL_STATS = "fetch_perpetual_stats", "Fetch perpetual statistics"
     COMPACT = "compact", "Compact"
 
 
