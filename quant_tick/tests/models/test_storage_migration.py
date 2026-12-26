@@ -7,34 +7,40 @@ from django.test import TransactionTestCase
 
 from quant_tick.models import CandleData
 
+RELEASE_025 = [("quant_tick", "0014_remove_variance_and_split_exchange_tasks")]
+
 
 class StorageMigrationTest(TransactionTestCase):
     def test_exchange_task_split_retires_only_obsolete_scheduler_state(self):
-        old = [("quant_tick", "0015_add_perpetual_stats_task")]
-        new = [("quant_tick", "0016_split_exchange_data_tasks")]
+        old = [("quant_tick", "0013_trade_paths_and_candle_indexes")]
         executor = MigrationExecutor(connection)
         executor.migrate(old)
-        states = (
-            executor.loader.project_state(old)
-            .apps.get_model("quant_tick", "TaskState")
-            .objects
-        )
+        apps = executor.loader.project_state(old).apps
+        states = apps.get_model("quant_tick", "TaskState").objects
         market = {"exchange": "hyperliquid", "api_symbol": "BTC"}
         try:
-            stats = states.create(
-                task_type="fetch_perpetual_stats", recent_error_count=2, **market
+            trades = states.create(
+                task_type="aggregate_trades", recent_error_count=2, **market
             )
             states.create(
                 task_type="fetch_exchange_data", recent_error_count=1, **market
             )
-            MigrationExecutor(connection).migrate(new)
-            self.assertEqual(list(states.values_list("pk", flat=True)), [stats.pk])
-            states.create(task_type="fetch_funding", **market)
-            states.create(task_type="fetch_exchange_candles", **market)
+            executor = MigrationExecutor(connection)
+            executor.migrate(RELEASE_025)
+            self.assertEqual(list(states.values_list("pk", flat=True)), [trades.pk])
+
+            apps = executor.loader.project_state(RELEASE_025).apps
+            upgraded = apps.get_model("quant_tick", "TaskState").objects
+            for task in (
+                "fetch_funding",
+                "fetch_exchange_candles",
+                "fetch_perpetual_stats",
+            ):
+                upgraded.create(task_type=task, recent_error_count=1, **market)
             MigrationExecutor(connection).migrate(old)
-            self.assertEqual(list(states.values_list("pk", flat=True)), [stats.pk])
-            stats.refresh_from_db()
-            self.assertEqual(stats.recent_error_count, 2)
+            self.assertEqual(list(states.values_list("pk", flat=True)), [trades.pk])
+            trades.refresh_from_db()
+            self.assertEqual(trades.recent_error_count, 2)
         finally:
             executor = MigrationExecutor(connection)
             executor.migrate(executor.loader.graph.leaf_nodes("quant_tick"))
@@ -173,9 +179,7 @@ class StorageMigrationTest(TransactionTestCase):
             for item in retained:
                 del item["realized_variance"]
 
-            MigrationExecutor(connection).migrate(
-                [("quant_tick", "0014_remove_candledata_realized_variance")]
-            )
+            MigrationExecutor(connection).migrate(RELEASE_025)
             with connection.cursor() as cursor:
                 columns = connection.introspection.get_table_description(
                     cursor, CandleData._meta.db_table

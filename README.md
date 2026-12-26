@@ -62,17 +62,20 @@ pip install django-quant-tick
 Deployment
 ----------
 
-Version 0.2.5 drops `CandleData.realized_variance` in migration `0014`.
-Stop scheduling work, let active jobs finish and stop all older readers and
-writers, including admin sites. Apply all migrations once per database, then
-start the updated services. To roll back, reverse `0014` before starting
-older code. This restores a nullable column with no historical values.
+Version 0.2.5 has one migration after `0013`. Stop scheduling work, let active
+jobs finish and stop all older readers and writers, including admin sites.
+Apply `0014` once per database, then start the updated services. It drops
+`CandleData.realized_variance` and retires the shared exchange data task.
 
-Migration `0016` retires the shared exchange data task and its retry timer.
-Funding and exchange candles now have separate locks and retry timers per
-market. The scheduler still logs malformed responses as errors. The other
-feed continues on the same run and during backoff. Optional perpetual
-statistics run after all configured native feeds for the symbol succeed.
+Funding, exchange candles and perpetual statistics now have separate locks
+and retry timers per market. The scheduler still logs malformed responses
+as errors. Funding and candles continue independently during failures and
+backoff. Optional statistics run after all configured native feeds succeed.
+
+To roll back, stop the services and use 0.2.5 to migrate `quant_tick` back
+to `0013` before starting 0.2.4. This removes the three separate task states
+so their errors cannot cause stale alerts. It restores the nullable variance
+column without recovering its historical values.
 
 Version 0.2.5 reads checkpoint state from verified files. Before upgrading,
 check that any retained Phoenix position and snapshot checkpoints contain

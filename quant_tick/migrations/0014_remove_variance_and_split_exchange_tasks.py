@@ -14,15 +14,25 @@ def retire_separate_tasks(apps, schema_editor):
     states = apps.get_model("quant_tick", "TaskState").objects.using(
         schema_editor.connection.alias
     )
-    states.filter(task_type__in=("fetch_funding", "fetch_exchange_candles")).delete()
+    states.filter(
+        task_type__in=(
+            "fetch_funding",
+            "fetch_exchange_candles",
+            "fetch_perpetual_stats",
+        )
+    ).delete()
 
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("quant_tick", "0015_add_perpetual_stats_task"),
+        ("quant_tick", "0013_trade_paths_and_candle_indexes"),
     ]
 
     operations = [
+        migrations.RemoveField(
+            model_name="candledata",
+            name="realized_variance",
+        ),
         migrations.AlterField(
             model_name="taskstate",
             name="task_type",
