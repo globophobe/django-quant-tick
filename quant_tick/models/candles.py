@@ -17,7 +17,6 @@ from quant_tick.constants import FileData, PartitionAction
 from quant_tick.controllers.candle_invalidation import CandleInvalidator
 from quant_tick.controllers.candles import AggregationConflict, CandleAggregator
 from quant_tick.lib import (
-    aggregate_candle,
     filter_by_timestamp,
     get_current_time,
     get_min_time,
@@ -26,6 +25,7 @@ from quant_tick.lib import (
     parse_datetime,
     to_utc_datetime,
 )
+from quant_tick.lib.candles import candle_trades, summarize_trades
 
 from .base import AbstractCodeName, BigDecimalField, JSONField
 from .trades import TradeData
@@ -567,12 +567,12 @@ class Candle(AbstractCodeName, PolymorphicModel):
         raise NotImplementedError
 
     def _preprocess_data(self, data_frame: DataFrame, cache_data: dict) -> DataFrame:
-        return data_frame
+        return candle_trades(data_frame)
 
     def _aggregate_candle(
         self, df: DataFrame, timestamp: datetime | None = None
     ) -> dict:
-        return aggregate_candle(
+        return summarize_trades(
             df,
             timestamp=timestamp,
             min_volume_exponent=self.json_data.get("min_volume_exponent"),

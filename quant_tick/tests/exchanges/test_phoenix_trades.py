@@ -5,11 +5,22 @@ from unittest.mock import patch
 import pandas as pd
 from django.test import SimpleTestCase, TestCase, override_settings
 
-from quant_tick.constants import RETRY_INDETERMINATE, Exchange, SymbolType
+from quant_tick.constants import RETRY_INDETERMINATE, Exchange, FileData, SymbolType
 from quant_tick.exchanges.api import api
 from quant_tick.exchanges.phoenix.controllers import PhoenixTrades
 from quant_tick.exchanges.phoenix.trades import get_trades, has_trades
-from quant_tick.models import Symbol, TradeData
+from quant_tick.lib.candles import validation_minutes
+from quant_tick.models import (
+    AdaptiveCandle,
+    CandleCache,
+    CandleData,
+    ConstantCandle,
+    Symbol,
+    TimeBasedCandle,
+    TradeData,
+)
+from quant_tick.services.aggregate_candles import aggregate_candle_data
+from quant_tick.storage import convert_trade_data
 
 
 def fill(timestamp, *, base="0.1", quote="-100", signature="same-transaction"):
@@ -72,6 +83,182 @@ class PhoenixTradePageTest(SimpleTestCase):
     STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
 )
 class PhoenixTradeCollectionTest(TestCase):
+    def collect_zero_fills(self, *, save_files=True):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        minute = timedelta(minutes=1)
+        end = start + 2 * minute
+        symbol = Symbol.objects.create(
+            exchange=Exchange.PHOENIX,
+            api_symbol="BTC",
+            symbol_type=SymbolType.PERPETUAL,
+            save_raw=save_files,
+            save_aggregated=save_files,
+            significant_trade_filter=150 if save_files else 0,
+        )
+        zero = fill(start, base="0", quote="0") | {"price": "1"}
+        sell = fill(start, base="-0.1", quote="100")
+        rows = [
+            zero,
+            fill(start),
+            zero,
+            fill(start),
+            sell,
+            zero,
+            zero | {"timestamp": (start + minute).isoformat()},
+        ]
+        reference = pd.DataFrame(
+            {"notional": [Decimal("0.3"), Decimal(0)], "trades": [6, 1]},
+            index=[start, start + minute],
+        )
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.controllers.phoenix_candles",
+                return_value=reference,
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+                return_value={"data": rows[::-1], "hasMore": False},
+            ),
+        ):
+            api(symbol, start, end)
+        return symbol, start, end
+
+    def test_zero_fills_validate_but_only_executions_form_candles(self):
+        symbol, start, end = self.collect_zero_fills()
+        first, quiet = TradeData.objects.filter(symbol=symbol)
+        self.assertTrue(first.ok and quiet.ok)
+        self.assertEqual(
+            first.get_data_frame(FileData.RAW).price.tolist(),
+            [1, 1000, 1, 1000, 1000, 1],
+        )
+        candles = {}
+        for source in FileData:
+            options = {
+                "source_data": source,
+                "window": "1min",
+                "volume_brackets": [150],
+            }
+            candles[source] = TimeBasedCandle.objects.create(
+                symbol=symbol, json_data=options
+            )
+        for now in (end, end + timedelta(minutes=1)):
+            with patch(
+                "quant_tick.services.aggregate_candles.get_current_time",
+                return_value=now,
+            ):
+                result = aggregate_candle_data(
+                    [{"exchange": Exchange.PHOENIX, "api_symbol": "BTC"}]
+                )
+            self.assertEqual(result, {"ok": True, "processed": 3})
+
+        for source, candle in candles.items():
+            with self.subTest(source=source):
+                for part, count in ((first, 6), (quiet, 1)):
+                    frame = part.get_data_frame(source)
+                    self.assertEqual(validation_minutes(frame).ticks.item(), count)
+                    self.assertEqual(part.json_data["candle"]["ticks"], count)
+                for retry in (False, True):
+                    if retry:
+                        candle.candles(start, end, retry=True)
+                    bar = CandleData.objects.get(candle=candle)
+                    self.assertEqual(
+                        (bar.open, bar.high, bar.low, bar.close), (1000,) * 4
+                    )
+                    self.assertEqual(
+                        (bar.ticks, bar.buy_ticks, bar.volume), (3, 2, 300)
+                    )
+                    brackets = bar.extra_data["volumeBrackets"]
+                    self.assertEqual(
+                        brackets["buckets"][1]["ticks"],
+                        0 if source == FileData.RAW else 2,
+                    )
+                    self.assertEqual(
+                        brackets["unclassified"]["ticks"],
+                        int(source == FileData.FILTERED),
+                    )
+
+    def test_zero_fills_do_not_close_a_tick_candle(self):
+        symbol, start, end = self.collect_zero_fills()
+        for source in FileData:
+            with self.subTest(source=source):
+                threshold = ConstantCandle.objects.create(
+                    symbol=symbol,
+                    json_data={
+                        "source_data": source,
+                        "sample_type": "ticks",
+                        "target_value": 4,
+                    },
+                )
+                threshold.candles(start, end)
+                self.assertFalse(CandleData.objects.filter(candle=threshold).exists())
+                checkpoint = CandleCache.objects.filter(candle=threshold).latest(
+                    "timestamp"
+                )
+                self.assertEqual(checkpoint.json_data["sample_value"], 3)
+
+    def test_compaction_preserves_venue_counts_and_adaptive_activity(self):
+        for save_files in (False, True):
+            with self.subTest(save_files=save_files):
+                symbol, start, _ = self.collect_zero_fills(save_files=save_files)
+                day = start + timedelta(days=1)
+                TradeData.objects.bulk_create(
+                    [
+                        TradeData(
+                            symbol=symbol,
+                            timestamp=start + timedelta(minutes=i),
+                            frequency=1,
+                            ok=True,
+                        )
+                        for i in range(2, 60)
+                    ]
+                )
+                convert_trade_data(
+                    symbol,
+                    TradeData.objects.filter(symbol=symbol),
+                    start,
+                    start + timedelta(hours=1),
+                )
+                compacted = TradeData.objects.get(symbol=symbol)
+                self.assertEqual(compacted.json_data["candle"]["ticks"], 7)
+                adaptive = AdaptiveCandle(
+                    symbol=symbol,
+                    json_data={
+                        "sample_type": "ticks",
+                        "moving_average_number_of_days": 1,
+                        "target_candles_per_day": 1,
+                    },
+                )
+                self.assertEqual(adaptive.get_moving_average_value(day), 3)
+                if save_files:
+                    self.check_daily_candle(symbol, start, day)
+
+    def check_daily_candle(self, symbol, start, day):
+        TradeData.objects.bulk_create(
+            [
+                TradeData(
+                    symbol=symbol,
+                    timestamp=start + timedelta(hours=i),
+                    frequency=60,
+                    ok=True,
+                )
+                for i in range(1, 24)
+            ]
+        )
+        daily = TimeBasedCandle.objects.create(
+            symbol=symbol,
+            json_data={
+                "window": "1d",
+                "source_data": FileData.FILTERED,
+                "min_volume_exponent": 1,
+                "min_notional_exponent": 1,
+            },
+        )
+        daily.candles(start, day)
+        bar = CandleData.objects.get(candle=daily)
+        self.assertEqual(
+            (bar.ticks, bar.buy_ticks, bar.low, bar.close), (3, 2, 1000, 1000)
+        )
+
     def test_missing_count_preserves_active_minute_until_all_fills_are_confirmed(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         first = fill(start)

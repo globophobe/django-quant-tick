@@ -10,7 +10,8 @@ from django.db.models import QuerySet
 from django.utils.translation import gettext_lazy as _
 
 from quant_tick.constants import FileData, Frequency
-from quant_tick.lib import aggregate_candle, is_decimal_close, merge_cache
+from quant_tick.lib import is_decimal_close, merge_cache
+from quant_tick.lib.candles import trade_partition_summary
 from quant_tick.models import Symbol, TradeData
 from quant_tick.models.task_state import close_old_task_connections
 from quant_tick.services.trade_coverage import (
@@ -133,10 +134,9 @@ class TradeCompactor:
             ok=self._validation_state(),
         )
         if self.candle_frame is not None:
-            summary = aggregate_candle(
-                self.candle_frame, min_volume_exponent=1, min_notional_exponent=1
+            target.json_data = trade_partition_summary(
+                self.candle_frame, compacted=True
             )
-            target.json_data = {"candle": summary}
         elif not self._merge_summaries(target):
             return None
         return target
@@ -166,6 +166,11 @@ class TradeCompactor:
             logger.warning("Preserving %s incompatible trade summaries", self.symbol)
             return False
         target.json_data = {"candle": summary}
+        zero_ticks = sum(
+            (row.json_data or {}).get("zero_ticks", 0) for row in self.partitions
+        )
+        if zero_ticks:
+            target.json_data["zero_ticks"] = zero_ticks
         return True
 
     def _validation_state(self) -> bool | None:

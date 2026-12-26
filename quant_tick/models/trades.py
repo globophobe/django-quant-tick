@@ -16,7 +16,6 @@ from pandas import DataFrame
 
 from quant_tick.constants import Exchange, FileData, Frequency
 from quant_tick.lib import (
-    aggregate_candle,
     filter_by_timestamp,
     get_existing,
     get_min_time,
@@ -29,6 +28,7 @@ from quant_tick.lib.candles import (
     CandleValidation,
     compare_aggregated_candles,
     conflicting_tick_minutes,
+    trade_partition_summary,
     validation_minutes,
 )
 from quant_tick.lib.trade_partition import TradePartition
@@ -555,12 +555,7 @@ class TradeData(AbstractDataStorage):
         )
         frame = prepared.validation_frame
         if len(frame):
-            exponent = 1 if compacted else None
-            obj.json_data = {
-                "candle": aggregate_candle(
-                    frame, min_volume_exponent=exponent, min_notional_exponent=exponent
-                )
-            }
+            obj.json_data = trade_partition_summary(frame, compacted=compacted)
         totals = cls._validation_totals(symbol, prepared)
         obj.ok = cls._validate_minutes(
             symbol, timestamp_from, timestamp_to, candles, totals

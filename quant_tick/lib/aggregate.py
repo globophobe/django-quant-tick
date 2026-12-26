@@ -8,81 +8,63 @@ from quant_tick.constants import ZERO
 from .calendar import iter_once, iter_window
 from .dataframe import has_column_group, is_decimal_close
 
+TOTAL_FIELDS = (
+    "totalBuyVolume",
+    "totalVolume",
+    "totalBuyNotional",
+    "totalNotional",
+    "totalBuyTicks",
+    "totalTicks",
+)
+
 
 def aggregate_trades(data_frame: DataFrame) -> DataFrame:
     """Combine consecutive trades with matching timestamps, nanoseconds and sides.
 
     When present, the symbol must also match. Each group keeps the first
     trade ID and last price, sums both quantities and counts the input rows.
+    Keep zero-size observations separate for validation. They neither update
+    nor interrupt a group of executions.
     """
     if not len(data_frame):
         return pd.DataFrame([])
 
     has_symbol = "symbol" in data_frame.columns
     samples = []
-    iterator = data_frame.itertuples(index=False)
-
-    first_row = next(iterator)
-    uid = first_row.uid
-    timestamp = first_row.timestamp
-    nanoseconds = first_row.nanoseconds
-    tick_rule = first_row.tickRule
-    price = first_row.price
-    volume = first_row.volume
-    notional = first_row.notional
-    ticks = 1
-    symbol = first_row.symbol if has_symbol else None
-    for row in iterator:
-        is_same_sample = (
-            row.timestamp == timestamp
-            and row.nanoseconds == nanoseconds
-            and row.tickRule == tick_rule
-            and (not has_symbol or row.symbol == symbol)
-        )
-        if is_same_sample:
-            price = row.price
-            volume += row.volume
-            notional += row.notional
-            ticks += 1
+    execution = None
+    for row in data_frame.itertuples(index=False):
+        symbol = row.symbol if has_symbol else None
+        zero = row.volume == 0 and row.notional == 0
+        if (
+            not zero
+            and execution is not None
+            and row.timestamp == execution["timestamp"]
+            and row.nanoseconds == execution["nanoseconds"]
+            and row.tickRule == execution["tickRule"]
+            and symbol == execution.get("symbol")
+        ):
+            execution["price"] = row.price
+            execution["volume"] += row.volume
+            execution["notional"] += row.notional
+            execution["ticks"] += 1
             continue
 
         data = {
-            "uid": uid,
-            "timestamp": timestamp,
-            "nanoseconds": nanoseconds,
-            "price": price,
-            "volume": volume,
-            "notional": notional,
-            "ticks": ticks,
-            "tickRule": tick_rule,
+            "uid": row.uid,
+            "timestamp": row.timestamp,
+            "nanoseconds": row.nanoseconds,
+            "price": row.price,
+            "volume": row.volume,
+            "notional": row.notional,
+            "ticks": 1,
+            "tickRule": row.tickRule,
         }
         if has_symbol:
             data["symbol"] = symbol
         samples.append(data)
-        uid = row.uid
-        timestamp = row.timestamp
-        nanoseconds = row.nanoseconds
-        tick_rule = row.tickRule
-        price = row.price
-        volume = row.volume
-        notional = row.notional
-        ticks = 1
-        if has_symbol:
-            symbol = row.symbol
+        if not zero:
+            execution = data
 
-    data = {
-        "uid": uid,
-        "timestamp": timestamp,
-        "nanoseconds": nanoseconds,
-        "price": price,
-        "volume": volume,
-        "notional": notional,
-        "ticks": ticks,
-        "tickRule": tick_rule,
-    }
-    if has_symbol:
-        data["symbol"] = symbol
-    samples.append(data)
     aggregated = pd.DataFrame(samples)
     is_close = is_decimal_close(data_frame.volume.sum(), aggregated.volume.sum())
     assert is_close, "Volume is not equal."
@@ -118,6 +100,7 @@ def volume_filter_with_time_window(
 
     Totals include the smaller trades since the last group. Flush any
     remaining trades at the window end, even if none met the threshold.
+    Keep zero-size observations out of group totals and prices.
     """
     samples = []
     if len(data_frame):
@@ -131,20 +114,42 @@ def volume_filter_with_time_window(
         for ts_from, ts_to in iterator:
             df = filter_by_timestamp(data_frame, ts_from, ts_to)
             if len(df):
-                start = 0
-                df = df.reset_index(drop=True)
-                for index, volume in enumerate(df.volume):
-                    is_min_volume = volume >= min_volume if min_volume else True
-                    if is_min_volume:
-                        sample = df.iloc[start : index + 1]
-                        samples.append(
-                            volume_filter(sample, is_min_volume=is_min_volume)
-                        )
-                        start = index + 1
-                if start < len(df):
-                    sample = df.iloc[start:]
-                    samples.append(volume_filter(sample))
+                samples.extend(_filter_window(df.reset_index(drop=True), min_volume))
     return pd.DataFrame(samples)
+
+
+def _filter_window(df, min_volume):
+    """Emit each group at its last source row, preserving ties in venue order."""
+    zero = zero_quantity_rows(df)
+    groups = {}
+    if zero.any():
+        for index in df.index[zero]:
+            groups[index] = volume_filter(df.iloc[index : index + 1])
+        df = df.loc[~zero]
+    start = 0
+    for index, volume in enumerate(df.volume):
+        if not min_volume or volume >= min_volume:
+            groups[df.index[index]] = volume_filter(
+                df.iloc[start : index + 1], is_min_volume=True
+            )
+            start = index + 1
+    if start < len(df):
+        groups[df.index[-1]] = volume_filter(df.iloc[start:])
+    return [groups[i] for i in sorted(groups)]
+
+
+def zero_quantity_rows(df: DataFrame) -> pd.Series:
+    """Identify single zero-size observations in any stored representation.
+
+    Several signed trades can net to zero. The writers keep individual
+    zero-size fills separate so only a single tick can be excluded.
+    """
+    if has_column_group(df, TOTAL_FIELDS):
+        return df.totalVolume.eq(0) & df.totalNotional.eq(0) & df.totalTicks.eq(1)
+    zero = df.volume.eq(0) & df.notional.eq(0)
+    if "ticks" in df:
+        zero &= df.ticks.fillna(1).eq(1)
+    return zero
 
 
 def volume_filter(df: DataFrame, is_min_volume: bool = False) -> dict:
@@ -179,18 +184,7 @@ def volume_filter(df: DataFrame, is_min_volume: bool = False) -> dict:
                 "ticks": None,
             }
         )
-    has_totals = has_column_group(
-        df,
-        (
-            "totalBuyVolume",
-            "totalVolume",
-            "totalBuyNotional",
-            "totalNotional",
-            "totalBuyTicks",
-            "totalTicks",
-        ),
-    )
-    if has_totals:
+    if has_column_group(df, TOTAL_FIELDS):
         data.update(
             {
                 "high": df.high.max(),

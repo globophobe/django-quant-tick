@@ -23,7 +23,13 @@ Whenever possible, data is downloaded from the exchange's AWS S3 repositories. O
 
 A database, preferably PostgreSQL, is required. Data is saved to the database after aggregation and filtering. 
 
-Candles are aggregated at 1 minute intervals, and validated with the exchange's historical candle API.
+Trade validation checks quantities against the exchange's minute candles and
+compares fill counts when available. A fill with both zero base quantity and
+zero quote value stays in the trade data for this check. Trade-derived candles
+exclude it from prices, tick counts, buy and sell totals, volume brackets and
+adaptive tick targets.
+A window containing only these records produces no candle. A zero price alone
+does not exclude a trade.
 
 [Notes](https://github.com/globophobe/django-quant-tick/blob/main/NOTES.md).
 

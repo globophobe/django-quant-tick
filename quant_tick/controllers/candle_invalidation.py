@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from django.db.models import Sum
 from django.db.models.fields.json import KeyTextTransform
-from django.db.models.functions import Cast
+from django.db.models.functions import Cast, Coalesce
 
 from quant_tick.constants import MAX_CALLBACK_CANDLE_GAP
 from quant_tick.lib import get_min_time, parse_datetime
@@ -127,17 +127,20 @@ class _AdaptiveRepairHistory:
             return False
         key = lower, upper, sample_type
         if key not in self._activity:
+            activity = Cast(
+                KeyTextTransform.from_lookup(f"json_data__candle__{sample_type}"),
+                BigDecimalField("total"),
+            )
+            if sample_type == "ticks":
+                activity -= Coalesce(
+                    Cast(
+                        KeyTextTransform("zero_ticks", "json_data"),
+                        BigDecimalField("zero_ticks"),
+                    ),
+                    Decimal(0),
+                )
             totals = TradeData.objects.filter(
                 symbol=self.symbol, timestamp__gte=lower, timestamp__lt=upper
-            ).aggregate(
-                total=Sum(
-                    Cast(
-                        KeyTextTransform.from_lookup(
-                            f"json_data__candle__{sample_type}"
-                        ),
-                        BigDecimalField("total"),
-                    )
-                )
-            )
+            ).aggregate(total=Sum(activity))
             self._activity[key] = totals["total"] or Decimal(0)
         return self._activity[key] > 0
