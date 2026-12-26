@@ -3,7 +3,6 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 from django.core.management.base import CommandParser
 from django.db.models import Max, Min, QuerySet
 from pandas import DataFrame
@@ -11,6 +10,7 @@ from pandas import DataFrame
 from quant_tick.models import FundingData, Symbol
 
 from ..base import BaseDateCommand
+from ..parquet import write_parquet
 
 
 def _token(value: object) -> str:
@@ -112,8 +112,7 @@ class Command(BaseDateCommand):
                 df[col] = df[col].apply(_convert_decimals)
         output_path = get_output_path(symbol, today)
         table = pa.Table.from_pandas(df, preserve_index=False)
-        with pq.ParquetWriter(output_path, table.schema) as writer:
-            writer.write_table(table)
+        write_parquet(output_path, (table,))
         self.stdout.write(
             self.style.SUCCESS(f"Exported {len(df)} funding rows to {output_path}")
         )
