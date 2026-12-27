@@ -429,6 +429,7 @@ def get_workflow(
                                         "call": "http.post",
                                         "args": {
                                             "url": "${callbackTarget.url}",
+                                            "timeout": 1800,
                                             "auth": {"type": "OIDC"},
                                             "body": {
                                                 "as_of": "${runTime}",
