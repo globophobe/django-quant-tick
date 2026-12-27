@@ -95,6 +95,7 @@ class WorkflowTest(SimpleTestCase):
         )
         callback_step = callback_fanout["steps"][0]["callbackStrategy"]
         self.assertEqual(callback_step["args"]["url"], "${callbackTarget.url}")
+        self.assertEqual(callback_step["args"]["timeout"], 1800)
         self.assertEqual(
             callback_step["args"]["body"],
             {
