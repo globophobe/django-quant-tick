@@ -68,6 +68,11 @@ def replay_fixture():
     return json.loads(gzip.decompress(path.read_bytes()))
 
 
+def twap_cases():
+    path = Path(__file__).parents[1] / "fixtures/phoenix/twap.json.gz"
+    return json.loads(gzip.decompress(path.read_bytes()))["cases"]
+
+
 def encode58(data):
     number, result = int.from_bytes(data, "big"), ""
     while number:
@@ -1249,6 +1254,8 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
                     taker_long_short_volume_ratio=Decimal(7),
                     json_data={
                         "liquidated_size": "99",
+                        "taker_twap_buy_size": "1",
+                        "taker_twap_sell_size": "2",
                         "taker_flow_concentration": {
                             "accounts": 1,
                             "buy": {"top1_share": "1"},
@@ -1301,6 +1308,8 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
                         "liquidated_size",
                         "taker_buy_size",
                         "taker_sell_size",
+                        "taker_twap_buy_size",
+                        "taker_twap_sell_size",
                     ):
                         self.assertEqual(Decimal(row[field]), 0)
                     self.assertTrue(row["liquidation_flow_validated"])
@@ -1770,15 +1779,18 @@ class PhoenixPositioningTest(SimpleTestCase):
         self.start = datetime(2026, 11, 17, 9, tzinfo=UTC)
         self.end = self.start + timedelta(hours=1)
 
-    def collect(self, signatures, data=None, *, replayed=False):
+    def collect(
+        self, signatures, data=None, *, replayed=False, symbol="BTC", start=None
+    ):
         data = data or self.fixture["transactions"]
+        start = start or self.start
         rows = [
             row for sig in reversed(signatures) for row in data[sig]["native_fills"]
         ]
         candle = pd.DataFrame(
             [
                 {
-                    "timestamp": self.start,
+                    "timestamp": start,
                     "notional": sum(abs(Decimal(row["baseQty"])) for row in rows),
                     "volume": sum(abs(Decimal(row["quoteQty"])) for row in rows),
                     "trades": len(rows),
@@ -1803,11 +1815,67 @@ class PhoenixPositioningTest(SimpleTestCase):
                 else None
             )
             result = positioning.phoenix_positioning(
-                "BTC", self.start, self.end, replayed_groups=groups
+                symbol, start, start + timedelta(hours=1), replayed_groups=groups
             )
             if replayed:
                 request.assert_not_called()
             return result
+
+    def test_only_native_twap_children_count_toward_executed_twap_size(self):
+        cases = twap_cases()
+        for name, buy, sell in (
+            ("placement", "0", "0.001"),
+            ("execution", "0.1", "0"),
+            ("direct", "0", "0"),
+        ):
+            case = cases[name]
+            (fill,) = case["native_fills"]
+            self.assertEqual(fill["instructionType"], "PlaceMarketOrderDelegated")
+            signature = fill["transactionSignature"]
+            for replayed in (False, True):
+                with self.subTest(name=name, replayed=replayed):
+                    row = self.collect(
+                        [signature],
+                        {signature: case},
+                        replayed=replayed,
+                        symbol=fill["marketSymbol"],
+                        start=pd.Timestamp(fill["timestamp"]).floor("h"),
+                    )
+                    self.assertEqual(row["taker_twap_buy_size"], Decimal(buy))
+                    self.assertEqual(row["taker_twap_sell_size"], Decimal(sell))
+                    self.assertEqual(
+                        row["taker_buy_size"] - row["taker_sell_size"],
+                        Decimal(fill["baseQty"]),
+                    )
+
+    def test_twap_origin_is_scoped_to_the_delegated_market_invocation(self):
+        tx = twap_cases()["execution"]["transaction"]
+        signature = tx["transaction"]["signatures"][0]
+        instructions = tx["transaction"]["message"]["instructions"]
+        groups = tx["meta"]["innerInstructions"]
+        # Repeat the delegated order outside Flicker in the same transaction.
+        order, lengths, log = groups[0]["instructions"][1:4]
+        groups.append(
+            {
+                "index": len(instructions),
+                "instructions": [{**ix, "stackHeight": 2} for ix in (lengths, log)],
+            }
+        )
+        instructions.append({**order, "stackHeight": 1})
+
+        def origins():
+            return [
+                item.get("twap", False)
+                for group in events.transaction_events(tx, signature)
+                for item in group
+                if item["kind"] == "TradeSummary"
+            ]
+
+        self.assertEqual(origins(), [True, False])
+        instructions[0]["data"] = encode58(
+            hashlib.sha256(b"global:cancel_twap_order").digest()[:8]
+        )
+        self.assertEqual(origins(), [False, False])
 
     def test_real_transactions_match_the_official_decoder_and_native_fills(self):
         for kind, signature in self.fixture["cases"].items():
@@ -1837,6 +1905,7 @@ class PhoenixPositioningTest(SimpleTestCase):
                 concentration = result["taker_flow_concentration"]
                 self.assertEqual(concentration["accounts"], 1)
                 for side in ("buy", "sell"):
+                    self.assertEqual(result["taker_twap_" + side + "_size"], 0)
                     active = result["taker_" + side + "_size"] > 0
                     self.assertEqual(concentration[side]["accounts"], int(active))
                     self.assertEqual(
@@ -1985,6 +2054,7 @@ class PhoenixPositioningTest(SimpleTestCase):
                         "trader": "taker",
                         "side": "bid" if sign == 1 else "ask",
                         "trade_sequence_number": 1,
+                        "twap": True,
                         "base_lots_filled": 350,
                         "quote_lots_filled": 35000,
                         "base_lot_position": sign * 150,
@@ -2024,6 +2094,7 @@ class PhoenixPositioningTest(SimpleTestCase):
                 row = positioning.aggregate([trade])
                 small, medium = row["position_size_flows"][:2]
                 side = "buy" if sign == 1 else "sell"
+                self.assertEqual(row["taker_twap_" + side + "_size"], 350)
                 closed = "short" if sign == 1 else "long"
                 opened = "long" if sign == 1 else "short"
                 self.assertEqual(medium["taker_" + side + "_size"], 150)

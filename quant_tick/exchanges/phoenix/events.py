@@ -11,6 +11,11 @@ import struct
 PROGRAM = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih"
 LOG = 0xAACFD109F2D6E68D
 LENGTHS = 0x479947B5CB8607F7
+# phoenix-rise-ix 0.21.2, FlickerInstruction and PhoenixInstruction.
+FLICKER_PROGRAM = "FLickryJ5sBSyBRj7sSzMnsP93jvPxEqNKjvG49q9CEU"
+PLACE_TWAP_ORDER = 0xADE52646C5568C00
+EXECUTE_TWAP_ORDER = 0xCF37928024D64591
+PLACE_MARKET_ORDER_DELEGATED = 0x41F5B66EEB1523A0
 ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 NONTRADE_EVENTS = {
     "LiquidationTransfer",
@@ -289,7 +294,12 @@ def decode_logs(logs):
 
 
 def transaction_events(tx, signature):
-    """Return each emitting invocation's relevant events, in execution order."""
+    """Return each emitting invocation's relevant events in execution order.
+
+    A delegated market order is a native TWAP child only when called directly
+    by Flicker during placement or scheduled execution. Other orders in the
+    same transaction retain their own origin.
+    """
     if (
         tx.get("meta") is None
         or tx["meta"].get("err") is not None
@@ -304,6 +314,7 @@ def transaction_events(tx, signature):
         message["accountKeys"] + loaded.get("writable", []) + loaded.get("readonly", [])
     )
     groups = {}
+    twap_parents, twap_orders = set(), set()
     inner = meta.get("innerInstructions")
     if inner is None:
         raise ValueError("Missing Phoenix inner instructions")
@@ -312,18 +323,24 @@ def transaction_events(tx, signature):
         index = ix["programIdIndex"]
         if not 0 <= index < len(keys):
             raise ValueError("Invalid Solana program index")
-        if keys[index] != PROGRAM:
+        program = keys[index]
+        if program not in (PROGRAM, FLICKER_PROGRAM):
             return
         data = decode58(ix["data"])
         if len(data) < 8:
             raise ValueError("Truncated Phoenix instruction")
         tag = int.from_bytes(data[:8], "little")
-        if tag in (LOG, LENGTHS):
+        if program == FLICKER_PROGRAM:
+            if tag in (PLACE_TWAP_ORDER, EXECUTE_TWAP_ORDER):
+                twap_parents.add(path)
+        elif tag in (LOG, LENGTHS):
             if path[:-1] not in groups:
                 raise ValueError("Orphan Phoenix event log")
             groups[path[:-1]].append((tag, data[8:]))
         else:
             groups[path] = []
+            if tag == PLACE_MARKET_ORDER_DELEGATED and path[:-1] in twap_parents:
+                twap_orders.add(path)
 
     by_index = {}
     for group in inner:
@@ -346,11 +363,13 @@ def transaction_events(tx, signature):
                 path[-1] += 1
             append(child, (index, *path))
     result = []
-    for logs in groups.values():
+    for path, logs in groups.items():
         events = decode_logs(logs)
         for item in events:
             if item["kind"] == "SlotContext" and item["slot"] != tx["slot"]:
                 raise ValueError("Phoenix event slot does not match transaction")
+            if item["kind"] == "TradeSummary" and path in twap_orders:
+                item["twap"] = True
         if events:
             result.append(events)
     if not result:
