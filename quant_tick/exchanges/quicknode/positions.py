@@ -10,6 +10,7 @@ from decimal import Decimal
 
 import pandas as pd
 
+from ..position_metrics import cohort_concentration
 from .api import coin_literal, number, query, time_literal, timestamp
 from .trades import TRADE_COLUMNS, ordered_blocks
 
@@ -21,13 +22,17 @@ def funding_points(coin, start, end, bounds):
         first, last = bounds
         block_filter = f"AND block_number BETWEEN {first} AND {last} "
     rows = query(
+        "WITH arrayReverseSort(groupArrayIf(szi,szi>0)) AS by_long, "
+        "arrayReverseSort(groupArrayIf(-szi,szi<0)) AS by_short "
         "SELECT block_number, min(time) AS funding_time, max(time) AS last_time, "
         "count() AS records, uniqExact(user) AS users, "
         "countIf(szi>0) AS long_accounts, countIf(szi<0) AS short_accounts, "
         "sumIf(szi,szi>0) AS long_size, -sumIf(szi,szi<0) AS short_size, "
         "min(funding_rate) AS rate, max(funding_rate) AS last_rate, "
-        "arraySum(arraySlice(arrayReverseSort(groupArrayIf(szi,szi>0)),1,10)) AS top10_long, "
-        "arraySum(arraySlice(arrayReverseSort(groupArrayIf(-szi,szi<0)),1,10)) AS top10_short "
+        "arraySum(arraySlice(by_long,1,10)) AS top10_long, by_long[1] AS largest_long, "
+        "arraySum(arraySlice(by_long,1,intDiv(length(by_long)+9,10))) AS decile_long, "
+        "arraySum(arraySlice(by_short,1,10)) AS top10_short, by_short[1] AS largest_short, "
+        "arraySum(arraySlice(by_short,1,intDiv(length(by_short)+9,10))) AS decile_short "
         "FROM hyperliquid_funding FINAL "
         f"WHERE coin={market} {block_filter}AND block_time >= {lower} "
         f"AND block_time < {upper} AND time >= {lower} AND time < {upper} "
@@ -47,6 +52,10 @@ def funding_points(coin, start, end, bounds):
             "last_rate",
             "top10_long",
             "top10_short",
+            "largest_long",
+            "largest_short",
+            "decile_long",
+            "decile_short",
         ):
             row[key] = number(row[key])
         if (
@@ -63,12 +72,27 @@ def funding_points(coin, start, end, bounds):
             or int(row["long_accounts"]) <= 0
             or int(row["short_accounts"]) <= 0
             or row["rate"] != row["last_rate"]
-            or not 0 < row["top10_long"] <= row["long_size"]
-            or not 0 < row["top10_short"] <= row["short_size"]
         ):
             raise ValueError("QuickNode funding positions do not reconcile")
+        concentration = {}
+        for side in ("long", "short"):
+            concentration.update(
+                cohort_concentration(
+                    side,
+                    accounts=int(row[side + "_accounts"]),
+                    size=row[side + "_size"],
+                    largest=row["largest_" + side],
+                    top10=row["top10_" + side],
+                    top_decile=row["decile_" + side],
+                )
+            )
         previous = block
-        points[hour] = {**row, "block_number": block, "time": moment}
+        points[hour] = {
+            **row,
+            "block_number": block,
+            "time": moment,
+            "concentration": concentration,
+        }
     if len(rows) == 100:
         raise ValueError("QuickNode funding snapshot limit reached")
     return points
@@ -204,8 +228,7 @@ def cohort_values(point, price, tiers):
         "cohort_price": price,
         "cohort_price_source": "last_trade_before_funding",
         "cohort_open_interest": point["long_size"] * 2,
-        "cohort_top10_long_size": point["top10_long"],
-        "cohort_top10_short_size": point["top10_short"],
+        **point["concentration"],
         "cohorts": tiers,
         **{
             "large_" + side + "_size": sum(

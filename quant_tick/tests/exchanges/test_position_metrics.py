@@ -6,6 +6,7 @@ from quant_tick.exchanges.position_metrics import (
     PNL_FIELDS,
     add_realized_pnl,
     add_taker_fill,
+    cohort_concentration,
     concentration_values,
     empty_flow_tiers,
     minute_open_interest,
@@ -86,6 +87,26 @@ class PositionMetricsTest(SimpleTestCase):
         row["maker_long_realized_loss"] += 1
         with self.assertRaisesRegex(ValueError, "reconcile"):
             validate_realized_pnl(row)
+
+    def test_position_decile_rounds_up_and_respects_ties_and_equal_ranks(self):
+        # One position of five and ten positions of one.
+        ranks = {
+            "accounts": 11,
+            "size": D(15),
+            "largest": D(5),
+            "top10": D(14),
+            "top_decile": D(6),
+        }
+        result = cohort_concentration("long", **ranks)
+        self.assertEqual(result["cohort_largest_long_share"], D(5) / 15)
+        self.assertEqual(result["cohort_top_decile_long_share"], D("0.4"))
+        self.assertEqual(result["cohort_top10_long_size"], 14)
+        for change in ({"top10": D(13)}, {"accounts": 10}, {"top_decile": D(5)}):
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(ValueError, "reconcile"),
+            ):
+                cohort_concentration("long", **{**ranks, **change})
 
     def test_concentration_handles_empty_sides_and_rejects_inconsistent_counts(self):
         zero = {"accounts": 0, "size": D(0), "top1_size": D(0), "top5_size": D(0)}

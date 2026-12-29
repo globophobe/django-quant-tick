@@ -14,6 +14,7 @@ from decimal import Decimal
 
 import pyarrow as pa
 
+from ..position_metrics import cohort_concentration
 from .events import PROGRAM, decode58
 from .portfolios import LOCKED_DEPOSIT, compact
 
@@ -282,10 +283,15 @@ def cohort_values(snapshot):
             tiers[tier][side + "Sz"] += size
             tiers[tier][side + "Accounts"] += 1
         result[side + "_accounts"] = len(sizes)
-        result["cohort_top10_" + side + "_size"] = sum(sizes[:10], Decimal(0))
-        result["cohort_largest_" + side + "_share"] = sizes[0] / oi if oi else None
-        result["cohort_top_decile_" + side + "_share"] = (
-            sum(sizes[: (len(sizes) + 9) // 10], Decimal(0)) / oi if oi else None
+        result.update(
+            cohort_concentration(
+                side,
+                accounts=len(sizes),
+                size=oi,
+                largest=sizes[0] if sizes else Decimal(0),
+                top10=sum(sizes[:10], Decimal(0)),
+                top_decile=sum(sizes[: (len(sizes) + 9) // 10], Decimal(0)),
+            )
         )
         result["large_" + side + "_size"] = sum(
             (tier[side + "Sz"] for tier in tiers if tier["tier"] >= 4), Decimal(0)
