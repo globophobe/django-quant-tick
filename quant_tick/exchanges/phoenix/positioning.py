@@ -16,6 +16,8 @@ before each individual fill at its quote/base execution price, splitting multi-f
 orders across tiers as the position changes. Its liquidation subset reuses those
 same fills. Account concentration and gross realized PnL reuse the validated
 TradeSummary/PnL events; they do not request additional transactions.
+Taker TWAP sizes are the subset of executed base quantities from native
+Flicker child orders, including any fill during initial placement.
 """
 
 from collections import Counter, defaultdict
@@ -48,6 +50,8 @@ DECIMAL_FIELDS = (
     "taker_short_close_size",
     "taker_buy_size",
     "taker_sell_size",
+    "taker_twap_buy_size",
+    "taker_twap_sell_size",
     "taker_buy_value",
     "taker_sell_value",
     "liquidated_size",
@@ -310,6 +314,8 @@ def aggregate(trades, *, replayed=False):
         participants[side][summary["trader"]] += size
         row["trades"] += len(trade["fills"])
         row["taker_" + side + "_size"] += size
+        if summary.get("twap"):
+            row["taker_twap_" + side + "_size"] += size
         row["taker_" + side + "_value"] += value
         row["taker_fees"] += summary["fee_in_quote_lots"] * quote
         before = next(

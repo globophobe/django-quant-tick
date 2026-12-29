@@ -10,8 +10,8 @@ liquidation subset contains market executions involving a liquidated account;
 the taker is not necessarily that account. Subtract it to obtain executions
 without liquidation involvement. Backstop transfers and ADL are excluded.
 
-Concentration uses each account's gross aggressive buy/sell base quantity during
-the interval, not net flow or wallet wealth. An account can appear on both sides.
+Taker concentration uses each account's gross aggressive buy/sell base quantity
+during the interval. An account can appear on both sides.
 Profit/loss magnitudes split reported execution PnL by maker/taker and the old
 position's direction, including reversals and market liquidations. Fees, funding
 and nontrade position events remain in their separate fields.
@@ -128,6 +128,41 @@ def validate_realized_pnl(row):
         )
         if net != row[role + "_realized_pnl"]:
             raise ValueError("Realized profits and losses do not reconcile")
+
+
+def cohort_concentration(side, *, accounts, size, largest, top10, top_decile):
+    """Measure positions against one side's size at the cohort timestamp.
+
+    The top decile includes the largest ceil(accounts / 10) positions.
+    The top ten is a separate absolute size. Flat markets have no shares.
+    """
+    ranks = (
+        (min(1, accounts), largest),
+        (min(10, accounts), top10),
+        ((accounts + 9) // 10, top_decile),
+        (accounts, size),
+    )
+    # Equal ranks must agree. Each successive group of positions must
+    # average no more than the preceding group, including ties.
+    count, total = 0, Decimal(0)
+    previous_count, previous_size = 1, largest
+    for rank, cumulative in sorted(ranks):
+        if rank == count and cumulative == total:
+            continue
+        group_count, group_size = rank - count, cumulative - total
+        if (
+            group_count <= 0
+            or group_size <= 0
+            or group_size * previous_count > previous_size * group_count
+        ):
+            raise ValueError("Position concentration does not reconcile")
+        count, total = rank, cumulative
+        previous_count, previous_size = group_count, group_size
+    return {
+        f"cohort_top10_{side}_size": top10,
+        f"cohort_largest_{side}_share": largest / size if size else None,
+        f"cohort_top_decile_{side}_share": top_decile / size if size else None,
+    }
 
 
 def concentration_values(accounts, sides, totals):

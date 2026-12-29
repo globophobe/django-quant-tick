@@ -29,9 +29,21 @@ def flow_details(name):
     return json.loads(gzip.decompress(path.read_bytes()))[name]
 
 
-def fixture():
-    path = Path(__file__).parent.parent / "fixtures/quicknode/positioning.json"
+def positioning_data(filename):
+    """Supply synthetic concentration subtotals absent from the old captures."""
+    path = Path(__file__).parent.parent / "fixtures/quicknode" / filename
     data = json.loads(path.read_text())
+    for row in data["funding"]:
+        for side in ("long", "short"):
+            top10 = Decimal(str(row["top10_" + side]))
+            size = Decimal(str(row[side + "_size"]))
+            row["largest_" + side] = top10 / 5
+            row["decile_" + side] = (top10 + size) / 2
+    return data
+
+
+def fixture():
+    data = positioning_data("positioning.json")
     for row, details in zip(data["flows"], flow_details("crash"), strict=True):
         row.update(details)
     return data
@@ -199,6 +211,35 @@ class QuickNodePricesTest(SimpleTestCase):
 
 
 class QuickNodeStatsTest(SimpleTestCase):
+    def test_position_shares_use_each_side_of_the_opening_cohort(self):
+        data = fixture()
+        data["funding"][0].update(
+            largest_long="1000",
+            largest_short="3000",
+            decile_long="16000",
+            decile_short="18000",
+        )
+        row = collect(data)[0]
+        opening_size = Decimal("19039.12946")
+        self.assertEqual(row["cohort_largest_long_share"], 1000 / opening_size)
+        self.assertEqual(row["cohort_largest_short_share"], 3000 / opening_size)
+        self.assertEqual(row["cohort_top_decile_long_share"], 16000 / opening_size)
+        self.assertEqual(row["cohort_top_decile_short_share"], 18000 / opening_size)
+        self.assertEqual(row["cohort_top10_long_size"], Decimal("4785.16192"))
+        self.assertEqual(row["cohort_top10_short_size"], Decimal("13634.52187"))
+
+    def test_invalid_position_subtotals_cannot_become_shares(self):
+        for field, value in (
+            ("largest_long", "NaN"),
+            ("largest_short", "1"),
+            ("decile_long", "4700"),
+            ("decile_short", "20000"),
+        ):
+            data = fixture()
+            data["funding"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                collect(data)
+
     def test_crash_hour_positions_flows_and_cohorts_reconcile(self):
         rows = collect()
         self.assertEqual(len(rows), 4)
@@ -273,10 +314,7 @@ class QuickNodeStatsTest(SimpleTestCase):
             collect(data)
 
     def test_complete_fill_pairs_reconcile_missing_derived_trades(self):
-        path = (
-            Path(__file__).parent.parent / "fixtures/quicknode/missing_trade_pairs.json"
-        )
-        data = json.loads(path.read_text())
+        data = positioning_data("missing_trade_pairs.json")
         for row, details in zip(
             data["fill_flows"], flow_details("missing-pairs"), strict=True
         ):
@@ -769,13 +807,14 @@ class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
                 self.symbol, START, START + pd.Timedelta(hours=1), retry=True
             )
         self.assertEqual(PerpetualStatsData.objects.count(), 2)
-        self.assertEqual(
-            PerpetualStatsData.objects.get(timestamp=old).json_data[
-                "market_history_source"
-            ],
-            "femtos",
-        )
+        historical = PerpetualStatsData.objects.get(timestamp=old).json_data
+        self.assertEqual(historical["market_history_source"], "femtos")
+        self.assertNotIn("cohort_largest_long_share", historical)
         stored = PerpetualStatsData.objects.get(timestamp=START).to_row()
+        for side in ("long", "short"):
+            for group in ("largest", "top_decile"):
+                key = f"cohort_{group}_{side}_share"
+                self.assertEqual(stored[key], row[key])
         self.assertEqual(stored["position_size_flows"], row["position_size_flows"])
         self.assertEqual(
             stored["taker_flow_concentration"], row["taker_flow_concentration"]
