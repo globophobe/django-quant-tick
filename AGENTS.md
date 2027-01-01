@@ -69,11 +69,16 @@ live in `demo/`.
   samples at hour end and uses the hourly mark. For a 12:00 row the Phoenix
   cohort is available at 13:00 at the earliest. In research, wait until
   the observation is available before using it in a decision.
-- [BTC liquidation exposure](quant_tick/exchanges/liquidation_exposure.py)
-  estimates positions at risk under cumulative 1–5% mark moves. Check
-  coverage and collateral assumptions. [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
-  uses archived margin data for selected accounts. [Phoenix](quant_tick/exchanges/phoenix/liquidation_history.py)
-  reconstructs portfolios without spot collateral or resting-order reserves.
+- [Liquidation exposure](quant_tick/exchanges/liquidation_exposure.py)
+  estimates positions at risk under cumulative 1–5% moves in the selected
+  mark. Check [market selection](README.md#liquidation-exposure), coverage,
+  base units and collateral assumptions. Earlier version 4 estimates without
+  an explicit target refer to BTC. [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
+  uses archived margin data for selected accounts. Keep the native calculation
+  on the target's clearinghouse and the shared calculation across USDC markets.
+  [Phoenix](quant_tick/exchanges/phoenix/liquidation_history.py) reconstructs
+  portfolios without spot collateral or resting-order reserves. Match asset
+  IDs when available to avoid mixing market listings.
 - Compare backstop transfers and ADL by event count and base quantity.
   [Hyperliquid](quant_tick/exchanges/quicknode/flows.py) also reports quote
   values at event prices. [Phoenix](quant_tick/exchanges/phoenix/positioning.py)
@@ -81,7 +86,7 @@ live in `demo/`.
 
 Treat missing fields as unknown. Ordinary collection skips complete historical
 rows when new optional metrics are added. A [statistics retry](quant_tick/exchanges/perpetual_stats.py)
-also retries eligible BTC liquidation estimates and can consume additional credits.
+also retries eligible liquidation estimates and can consume additional credits.
 
 ### WebSocket collection
 

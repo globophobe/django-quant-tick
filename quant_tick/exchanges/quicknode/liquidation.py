@@ -1,4 +1,4 @@
-"""Recoverable hourly BTC stress estimates from one archived node-state block.
+"""Recoverable hourly USDC perpetual stress estimates from one archived block.
 
 Use the larger maintenance headroom under native and shared-USDC collateral
 interpretations. Account abstraction modes are absent from SQL: this is an
@@ -6,8 +6,8 @@ estimate, not a venue liquidation price or validated portfolio-margin coverage.
 It can understate exposure when collateral is not shared. Cash on unoccupied
 DEXes is unavailable in older snapshots and is omitted consistently.
 
-Only BTC's mark moves. Decode the archived margin-table ID, using the metadata
-table definition rather than today's asset assignment; table zero uses flat 20x.
+Only the target mark moves. Look up each position's archived margin-table ID
+in the saved metadata. Table zero uses flat 20x.
 Null margin mode denotes default cross only in decoded rows with global and
 local asset indices. Older rows omit these fields and isolated collateral, so
 their margin mode is unknown. Decoded inputs begin at block 1162110000 on
@@ -35,7 +35,7 @@ from quant_tick.lib import get_current_time
 from ..hyperliquid.api import post_hyperliquid_info
 from ..hyperliquid.liquidation import maintenance, selection_coverage
 from ..liquidation_exposure import BANDS, VERSION, summarize
-from .api import number, query, time_literal, timestamp
+from .api import coin_literal, number, query, time_literal, timestamp
 
 METHOD = "balance_aware_archive"
 TABLES = (
@@ -70,7 +70,33 @@ def risk_metadata(day):
     }
 
 
-def anchors(start, end):
+class Market:
+    """Resolve a native or builder-deployed coin once for an archive window."""
+
+    def __init__(self, coin):
+        literal = coin_literal(coin)
+        if coin.startswith("@"):
+            raise ValueError("Liquidation exposure requires a perpetual market")
+        self.metadata = risk_metadata(get_current_time().date())
+        metas = self.metadata["metas"]
+        matches = [
+            dex
+            for dex, meta in enumerate(metas)
+            for asset in meta["universe"]
+            if asset["name"] == coin
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one Hyperliquid perpetual market for {coin}")
+        self.clearinghouse = matches[0]
+        if metas[self.clearinghouse]["collateralToken"] != 0:
+            raise ValueError(
+                f"Liquidation exposure requires USDC collateral for {coin}"
+            )
+        self.coin = coin
+        self.predicate = f"clearinghouse={self.clearinghouse} AND coin={literal}"
+
+
+def anchors(start, end, market: Market):
     """List fresh candidate states newest first for each observation boundary.
 
     Wait for every table to advance beyond each block before reading its rows.
@@ -79,7 +105,7 @@ def anchors(start, end):
     """
     rows = query(
         "SELECT block_number,snapshot_time,indexed_at "
-        "FROM hyperliquid_oracle_prices FINAL WHERE clearinghouse=0 AND coin='BTC' "
+        f"FROM hyperliquid_oracle_prices FINAL WHERE {market.predicate} "
         f"AND snapshot_time >= {time_literal(start - MAX_AGE)} "
         f"AND snapshot_time < {time_literal(end)} ORDER BY block_number DESC LIMIT 1001"
     )
@@ -147,20 +173,20 @@ class Portfolio:
             raise ValueError("missing_margin_table")
         return size, price, tiers
 
-    def buffers(self, btc, shared):
-        mode = margin_mode(btc)
-        size, price, tiers = self.position(btc)
+    def buffers(self, target, shared):
+        mode = margin_mode(target)
+        size, price, tiers = self.position(target)
         target_margin = maintenance(size, price, tiers)
         if mode == "isolated":
-            if btc.get("isolated_margin_raw") is None:
+            if target.get("isolated_margin_raw") is None:
                 raise ValueError("missing_isolated_margin")
-            equity = number(btc["isolated_margin_raw"]) / 10**6 + size * price
+            equity = number(target["isolated_margin_raw"]) / 10**6 + size * price
             required = target_margin
         else:
-            indices = self.usdc_dexes if shared else {0}
-            equity = self.spot.get(btc["user"], Decimal(0)) if shared else Decimal(0)
+            indices = self.usdc_dexes if shared else {target["clearinghouse"]}
+            equity = self.spot.get(target["user"], Decimal(0)) if shared else Decimal(0)
             required, cash = Decimal(0), {}
-            for row in self.positions[btc["user"]]:
+            for row in self.positions[target["user"]]:
                 dex = row["clearinghouse"]
                 if dex not in indices:
                     # Metadata is required even to decide which collateral applies.
@@ -190,10 +216,10 @@ class Portfolio:
             )
         return values
 
-    def observe(self, btc):
+    def observe(self, target):
         try:
-            size, price, _ = self.position(btc)
-            native, shared = self.buffers(btc, False), self.buffers(btc, True)
+            size, price, _ = self.position(target)
+            native, shared = self.buffers(target, False), self.buffers(target, True)
             return {
                 "size": size,
                 "price": price,
@@ -205,7 +231,7 @@ class Portfolio:
             return {"unknown": str(exc)}
 
 
-def fetch_snapshot(hour, anchor):
+def fetch_snapshot(hour, anchor, market: Market):
     """Match archived state by block, with each row fresh and observed by hour.
 
     QuickNode's snapshot_time can differ across dates within the same block.
@@ -219,7 +245,7 @@ def fetch_snapshot(hour, anchor):
         "SELECT sumIf(size,size>0) AS long_size,-sumIf(size,size<0) AS short_size,"
         "countIf(size>0) AS long_accounts,countIf(size<0) AS short_accounts "
         f"FROM {TABLES[0]} FINAL WHERE block_number={block} "
-        "AND clearinghouse=0 AND coin='BTC' LIMIT 1"
+        f"AND {market.predicate} LIMIT 1"
     )
     if len(totals) != 1:
         raise ValueError("QuickNode omitted the liquidation position census")
@@ -236,7 +262,7 @@ def fetch_snapshot(hour, anchor):
         return None
     cohort = query(
         f"SELECT * FROM {TABLES[0]} FINAL WHERE block_number={block} "
-        "AND clearinghouse=0 AND coin='BTC' AND size!=0 "
+        f"AND {market.predicate} AND size!=0 "
         f"ORDER BY abs(size) DESC,user LIMIT {ACCOUNT_LIMIT}"
     )
     users = {r["user"] for r in cohort}
@@ -246,6 +272,10 @@ def fetch_snapshot(hour, anchor):
     if (
         len(cohort) != count
         or len(users) != count
+        or any(
+            r["clearinghouse"] != market.clearinghouse or r["coin"] != market.coin
+            for r in cohort
+        )
         or any(not re.fullmatch(r"0x[0-9a-f]{40}", user) for user in users)
     ):
         raise ValueError("QuickNode returned an incomplete liquidation cohort")
@@ -289,22 +319,25 @@ def fetch_snapshot(hour, anchor):
             or ("user" in row and row["user"] not in users)
         ):
             raise ValueError("QuickNode mixed liquidation snapshot inputs")
-    position_btc = {
+    selected = {
         r["user"]: r
         for r in positions
-        if r["clearinghouse"] == 0 and r["coin"] == "BTC"
+        if r["clearinghouse"] == market.clearinghouse and r["coin"] == market.coin
     }
-    if any(position_btc.get(r["user"]) != r for r in cohort):
-        raise ValueError("QuickNode omitted selected BTC portfolio positions")
+    if any(selected.get(r["user"]) != r for r in cohort):
+        raise ValueError(
+            f"QuickNode omitted selected {market.coin} portfolio positions"
+        )
     available = max(timestamp(r["indexed_at"]) for r in [*inputs, *spot_index])
     if any(
         not pd.Timedelta(0) <= hour - timestamp(r["snapshot_time"]) <= MAX_AGE
         for r in inputs
     ):
         return None
-    metadata = risk_metadata(get_current_time().date())
     state = {
         "version": VERSION,
+        "target_symbol": market.coin,
+        "target_clearinghouse": market.clearinghouse,
         "timestamp": hour,
         "available_at": available,
         "collected_at": get_current_time(),
@@ -314,17 +347,20 @@ def fetch_snapshot(hour, anchor):
         "positions": positions,
         "spot": spot,
         "marks": marks,
-        "metas": metadata["metas"],
-        "metadata_fetched_at": metadata["fetched_at"],
+        "metas": market.metadata["metas"],
+        "metadata_fetched_at": market.metadata["fetched_at"],
     }
     portfolio = Portfolio(state)
-    scale = Decimal(10) ** int(portfolio.assets[0, "BTC"]["szDecimals"])
+    asset = portfolio.assets[market.clearinghouse, market.coin]
+    scale = Decimal(10) ** int(asset["szDecimals"])
     sizes = {r["user"]: number(r["size"]) / scale for r in cohort}
     observations = {
         r["user"]: {"size": sizes[r["user"]], **portfolio.observe(r)} for r in cohort
     }
     summary = summarize(sizes, observations)
     summary.update(
+        target_symbol=market.coin,
+        target_clearinghouse=market.clearinghouse,
         method=METHOD,
         reference_timestamp=moment,
         reference_block=block,

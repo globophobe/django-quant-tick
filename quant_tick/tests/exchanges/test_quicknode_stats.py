@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from quant_tick.constants import Exchange, SymbolType
 from quant_tick.exchanges.hyperliquid import prices as native_prices
@@ -610,12 +610,10 @@ class QuickNodeStatsTest(SimpleTestCase):
             market_history.market_window("BTC", START, END)
 
 
+@override_settings(QUANT_TICK_LIQUIDATION_MARKETS={})
 class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
     def setUp(self):
         super().setUp()
-        self.enterContext(
-            patch("quant_tick.exchanges.quicknode.liquidation.anchors", return_value={})
-        )
         self.symbol = self.get_symbol(
             exchange=Exchange.HYPERLIQUID,
             api_symbol="BTC",

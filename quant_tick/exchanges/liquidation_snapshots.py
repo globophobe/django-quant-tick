@@ -16,14 +16,17 @@ import logging
 from functools import partial
 
 import pandas as pd
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.db import transaction
 
-from quant_tick.constants import CheckpointType, Exchange
+from quant_tick.constants import CheckpointType, Exchange, SymbolType
 from quant_tick.lib import get_current_time
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 from quant_tick.signals.files import checkpoint_transaction, discard
 
+from .hyperliquid.api import normalize_coin
 from .liquidation_exposure import VERSION
 from .phoenix import liquidation_history as phoenix_archive
 from .phoenix.portfolios import VERSION as PHOENIX_REPLAY_VERSION
@@ -32,6 +35,28 @@ from .quicknode import liquidation as archive
 from .quicknode.solana import available as solana_available
 
 logger = logging.getLogger(__name__)
+DEFAULT_MARKETS = {Exchange.HYPERLIQUID: ("BTC",), Exchange.PHOENIX: ("BTC",)}
+
+
+def exposure_market(symbol: Symbol) -> str | None:
+    """Opt in by exact API symbol before normalizing the venue's market name."""
+    if (
+        symbol.symbol_type != SymbolType.PERPETUAL
+        or symbol.exchange not in DEFAULT_MARKETS
+    ):
+        return None
+    markets = getattr(settings, "QUANT_TICK_LIQUIDATION_MARKETS", DEFAULT_MARKETS)
+    if not isinstance(markets, dict) or not isinstance(
+        markets.get(symbol.exchange, ()), (tuple, list, set, frozenset)
+    ):
+        raise ImproperlyConfigured(
+            "QUANT_TICK_LIQUIDATION_MARKETS must map exchanges to collections of API symbols"
+        )
+    if symbol.api_symbol not in markets.get(symbol.exchange, ()):
+        return None
+    if symbol.exchange == Exchange.HYPERLIQUID:
+        return normalize_coin(symbol.api_symbol)
+    return symbol.api_symbol.strip().upper()
 
 
 def persist(
@@ -104,11 +129,10 @@ def persist(
 
 
 def collect_parameters(symbol, *, assert_lease_owned=None):
-    if (
-        symbol.exchange != Exchange.PHOENIX
-        or symbol.api_symbol != "BTC"
-        or not solana_available()
-    ):
+    if symbol.exchange != Exchange.PHOENIX or not solana_available():
+        return
+    target = exposure_market(symbol)
+    if target is None:
         return
     hour = pd.Timestamp(get_current_time()).floor("h")
     if Checkpoint.objects.filter(
@@ -123,16 +147,15 @@ def collect_parameters(symbol, *, assert_lease_owned=None):
     logger.info("%s: market risk parameters %s", symbol, hour)
     persist(
         symbol,
-        fetch_parameters(),
+        fetch_parameters(target),
         checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
         assert_lease_owned=assert_lease_owned,
     )
 
 
 def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None):
-    if symbol.api_symbol != "BTC":
-        return
-    if symbol.exchange not in (Exchange.HYPERLIQUID, Exchange.PHOENIX):
+    target = exposure_market(symbol)
+    if target is None:
         return
     if symbol.exchange == Exchange.PHOENIX and not solana_available():
         return
@@ -159,7 +182,10 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
     if not pending:
         return
     if symbol.exchange == Exchange.HYPERLIQUID:
-        candidates = archive.anchors(min(pending), max(pending) + pd.Timedelta(hours=1))
+        market = archive.Market(target)
+        candidates = archive.anchors(
+            min(pending), max(pending) + pd.Timedelta(hours=1), market
+        )
     else:
         candidates = dict(
             Checkpoint.objects.filter(
@@ -187,7 +213,7 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
             for anchor in candidates[hour]:
                 if assert_lease_owned:
                     assert_lease_owned()
-                state = archive.fetch_snapshot(hour, anchor)
+                state = archive.fetch_snapshot(hour, anchor, market)
                 if state is not None:
                     break
             if state is None:
@@ -226,6 +252,7 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
                 hour,
                 replay,
                 parameters.read_state(),
+                target=target,
                 assert_lease_owned=assert_lease_owned,
             )
         if state is not None:

@@ -28,7 +28,7 @@ def configuration(row):
     return data
 
 
-def decode_parameters(result):
+def decode_parameters(result, target):
     slot = result["context"]["slot"]
     if type(slot) is not int or slot <= 0 or len(result["value"]) != 2:
         raise ValueError("Invalid Phoenix risk parameter snapshot")
@@ -76,18 +76,19 @@ def decode_parameters(result):
             raise ValueError("Invalid Phoenix margin parameters")
         assets.add(asset)
         markets[symbol] = {
+            "asset_id": asset,
             "tick_size": tick_size,
             "decimals": decimals,
             "tiers": tiers,
             "upnl_factor": upnl,
             "maintenance_factor": maintenance,
         }
-    if "BTC" not in markets:
-        raise ValueError("Phoenix risk parameters omit BTC")
+    if target not in markets:
+        raise ValueError(f"Phoenix risk parameters omit {target}")
     return {"slot": slot, "markets": markets, "quote_decimals": quote_decimals}
 
 
-def fetch_parameters():
+def fetch_parameters(target):
     tag = next(tag for tag, kind in TAGS.items() if kind == "global_configuration")
     options = {"encoding": "base64+zstd", "commitment": "finalized"}
     found = rpc(
@@ -124,7 +125,8 @@ def fetch_parameters():
                 {"pubkey": key, "account": row}
                 for key, row in zip(keys, result["value"], strict=True)
             ],
-        }
+        },
+        target,
     )
     timestamp = rpc("getBlockTime", [slot])
     if type(timestamp) is not int:

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
+from django.core.exceptions import ImproperlyConfigured
 from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.db import transaction
@@ -136,6 +137,59 @@ class LiquidationMathTest(SimpleTestCase):
 
 
 class HyperliquidLiquidationTest(SimpleTestCase):
+    def test_standard_margin_stays_on_target_dex_while_unified_includes_both(self):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        position = {
+            "user": "trader",
+            "coin": "xyz:SP500",
+            "clearinghouse": 1,
+            "size": 1000,
+            "margin": 50,
+            "margin_mode": "cross",
+            "usdc_balance": -960 * 10**6,
+        }
+        btc = {
+            **position,
+            "coin": "BTC",
+            "clearinghouse": 0,
+            "size": 100000,
+            "margin": 20,
+            "usdc_balance": -900 * 10**6,
+        }
+        portfolio = archive.Portfolio(
+            {
+                "metas": data["metas"],
+                "positions": [position, btc],
+                "marks": [
+                    {"coin": "xyz:SP500", "clearinghouse": 1, "mark_px": 1000000},
+                    {"coin": "BTC", "clearinghouse": 0, "mark_px": 10000},
+                ],
+                "spot": [{"user": "trader", "total": 5 * 10**8}],
+            }
+        )
+        # SP500 contributes $40 equity less $10 maintenance. The BTC
+        # clearinghouse adds $100 less $25 only when collateral is shared.
+        self.assertEqual(portfolio.buffers(position, False)[0], 30)
+        self.assertEqual(portfolio.buffers(position, True)[0], 110)
+        self.assertEqual(portfolio.observe(position)["buffers"][3], Decimal("80.3"))
+
+    def test_unsupported_or_ambiguous_market_fails_before_archive_queries(self):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        with (
+            patch.object(archive, "risk_metadata", return_value=data),
+            patch.object(archive, "query") as query,
+        ):
+            for name in ("@123", "xyz:SP500'", "missing"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    archive.Market(name)
+            data["metas"][1]["collateralToken"] = 1
+            with self.assertRaisesRegex(ValueError, "USDC"):
+                archive.Market("xyz:SP500")
+            data["metas"][1]["universe"].append({"name": "SOL"})
+            with self.assertRaisesRegex(ValueError, "one Hyperliquid"):
+                archive.Market("SOL")
+            query.assert_not_called()
+
     def test_tier_boundary_uses_progressive_maintenance(self):
         tiers = [
             {"lowerBound": "0", "maxLeverage": 20},
@@ -163,7 +217,7 @@ class PhoenixRiskParametersTest(SimpleTestCase):
             patch.object(phoenix_parameters, "rpc", side_effect=responses) as request,
             patch.object(phoenix_parameters, "get_current_time", return_value=received),
         ):
-            result = phoenix_parameters.fetch_parameters()
+            result = phoenix_parameters.fetch_parameters("BTC")
         calls = request.call_args_list
         self.assertEqual(
             [call.args[0] for call in calls],
@@ -198,6 +252,7 @@ class PhoenixRiskParametersTest(SimpleTestCase):
         self.assertEqual(
             result["markets"]["BTC"],
             {
+                "asset_id": 1,
                 "tick_size": 100,
                 "decimals": 4,
                 "tiers": [
@@ -242,7 +297,7 @@ class PhoenixRiskParametersTest(SimpleTestCase):
                 ),
                 self.assertRaises(ValueError),
             ):
-                phoenix_parameters.fetch_parameters()
+                phoenix_parameters.fetch_parameters("BTC")
 
 
 class LiquidationFixture:
@@ -273,6 +328,211 @@ class LiquidationFixture:
                 "long": {"coverage": Decimal("0.5")},
             },
         }
+
+
+class LiquidationMarketsTest(LiquidationFixture, TestCase):
+    def test_opt_in_is_exact_and_applies_to_both_collection_and_retry(self):
+        self.symbol.api_symbol = "SOL"
+        with (
+            patch.object(archive, "risk_metadata") as metadata,
+            patch.object(snapshots, "solana_available", return_value=True),
+            patch.object(snapshots, "fetch_parameters") as capture,
+            self.assertNumQueries(0),
+        ):
+            for exchange in (Exchange.HYPERLIQUID, Exchange.PHOENIX):
+                self.symbol.exchange = exchange
+                snapshots.collect_parameters(self.symbol)
+                for retry in (False, True):
+                    snapshots.collect_history(
+                        self.symbol,
+                        self.hour,
+                        self.hour + pd.Timedelta(hours=1),
+                        retry=retry,
+                    )
+            metadata.assert_not_called()
+            capture.assert_not_called()
+        with override_settings(QUANT_TICK_LIQUIDATION_MARKETS={"hyperliquid": ["SOL"]}):
+            self.assertIsNone(snapshots.exposure_market(self.symbol))
+            self.assertIsNone(
+                snapshots.exposure_market(
+                    Symbol(exchange="hyperliquid", api_symbol="SOL")
+                )
+            )
+            self.symbol.exchange = Exchange.HYPERLIQUID
+            self.symbol.api_symbol = "BTC"
+            self.assertIsNone(snapshots.exposure_market(self.symbol))
+        with (
+            override_settings(QUANT_TICK_LIQUIDATION_MARKETS={"hyperliquid": "BTC"}),
+            self.assertRaises(ImproperlyConfigured),
+        ):
+            snapshots.exposure_market(self.symbol)
+
+    @override_settings(QUANT_TICK_LIQUIDATION_MARKETS={"phoenix": ["SOL", "SPY"]})
+    def test_phoenix_stresses_only_the_target_with_btc_in_the_same_portfolio(self):
+        raw = fixture("phoenix/risk-parameters.json.gz")
+        for name, asset, decimals, band in (("SOL", 0, 2, 4), ("SPY", 78, 3, 3)):
+            symbol = Symbol.objects.create(
+                exchange=Exchange.PHOENIX,
+                api_symbol=name,
+                symbol_type=SymbolType.PERPETUAL,
+            )
+            now = self.hour + pd.Timedelta(minutes=15)
+            parameters = {
+                **phoenix_parameters.decode_parameters(raw, name),
+                "timestamp": now,
+                "available_at": now,
+            }
+            _, replay, _ = phoenix_history_inputs(self.hour)
+            replay.update(asset_id=asset, base_lot_decimals=decimals, quote_decimals=6)
+            replay["assets"] = {
+                str(i): {"symbol": key, "decimals": d, "tick_size": tick}
+                for i, key, d, tick in (
+                    (1, "BTC", 4, 100),
+                    (asset, name, decimals, 100 if asset == 0 else 10),
+                )
+            }
+            # Each side holds $100 of the target and $6 of BTC at its entry price.
+            for user, sign in replay["positions"].items():
+                replay["positions"][user] = sign * 10**decimals
+                replay["portfolios"][user] = {
+                    "collateral": 5250000,
+                    "positions": {
+                        "1": [sign, -sign * 6000000, 2],
+                        str(asset): [sign * 10**decimals, -sign * 100000000, 3],
+                    },
+                }
+            PhoenixPositionHistory(symbol).save(self.hour, replay)
+            prices = {
+                1: {"ticks": 60000, "funding": 2},
+                asset: {"ticks": 10000, "funding": 3},
+            }
+            with (
+                self.subTest(target=name),
+                patch.object(snapshots, "get_current_time", return_value=now),
+                patch.object(snapshots, "solana_available", return_value=True),
+                patch.object(
+                    snapshots, "fetch_parameters", return_value=parameters
+                ) as capture,
+                patch.object(
+                    phoenix_archive, "market_prices", return_value=prices
+                ) as marks,
+            ):
+                for _ in range(2):
+                    snapshots.collect_history(symbol, self.hour, now)
+                capture.assert_called_once_with(name)
+                marks.assert_called_once()
+                self.assertEqual(marks.call_args.args[2], {1, asset})
+                state = Checkpoint.objects.get(
+                    symbol=symbol, checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE
+                ).read_state()
+                summary = PerpetualStatsData.objects.get(symbol=symbol).json_data[
+                    "liquidation_exposure"
+                ]
+                self.assertEqual(
+                    (state["target_symbol"], summary["target_asset_id"]), (name, asset)
+                )
+                for side in ("long", "short"):
+                    self.assertEqual(summary[side][str(band - 1)]["size"], 0)
+                    self.assertEqual(summary[side][str(band)]["size"], 1)
+                    self.assertEqual(summary[side][str(band)]["value"], 100)
+                with self.assertRaisesRegex(ValueError, "target market"):
+                    phoenix_archive.fetch_snapshot(
+                        self.hour, replay, parameters, target="BTC"
+                    )
+                parameters["markets"][name]["asset_id"] = 999
+                changed = phoenix_archive.fetch_snapshot(
+                    self.hour, replay, parameters, target=name
+                )
+                self.assertEqual(
+                    changed["summary"]["long"]["unknown_by_reason"],
+                    {"changed_market_identity": 1},
+                )
+                self.assertIsNone(changed["summary"]["short"]["5"]["size"])
+
+    @override_settings(
+        QUANT_TICK_LIQUIDATION_MARKETS={"hyperliquid": ["SOL", "xyz:SP500"]}
+    )
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test"})
+    def test_hyperliquid_selects_market_using_real_precision_and_margin_tables(self):
+        data = fixture("quicknode/liquidation-history.json.gz")
+        hour = pd.Timestamp(data["hour"])
+        end = hour + pd.Timedelta(hours=1)
+        anchor = data["anchor"]
+        for name, dex, decimals, margin, long_band, short_band in (
+            ("SOL", 0, 2, 54, 2, 2),
+            ("xyz:SP500", 1, 3, 50, 4, 3),
+        ):
+            symbol = Symbol.objects.create(
+                exchange=Exchange.HYPERLIQUID,
+                api_symbol=name,
+                symbol_type=SymbolType.PERPETUAL,
+            )
+            PerpetualStatsData.objects.create(
+                symbol=symbol, frequency=60, timestamp=hour, open_interest=2
+            )
+            # One unit per side at $1,000, $40 equity. SOL maintenance starts
+            # at $25 and SP500 at $10. The stressed mark changes maintenance too.
+            common = {**anchor, "clearinghouse": dex, "coin": name, "asset_idx": 2}
+            cohort = [
+                {
+                    **common,
+                    "user": "0x" + char * 40,
+                    "size": sign * 10**decimals,
+                    "margin": margin,
+                    "margin_mode": mode,
+                    "usdc_balance": -960 * 10**6 if sign == 1 else 0,
+                    "isolated_margin_raw": 1040 * 10**6 if sign == -1 else None,
+                }
+                for char, sign, mode in (("a", 1, "cross"), ("b", -1, "isolated"))
+            ]
+            totals = {
+                "long_size": 10**decimals,
+                "short_size": 10**decimals,
+                "long_accounts": 1,
+                "short_accounts": 1,
+            }
+            responses = [
+                [anchor],
+                *[[{"block_number": anchor["block_number"] + 1}]] * 3,
+                [totals],
+                cohort,
+                cohort,
+                data["spot_index"],
+                [],
+                [{**common, "mark_px": 1000 * 10 ** (6 - decimals)}],
+            ]
+            with (
+                self.subTest(target=name),
+                patch.object(snapshots, "get_current_time", return_value=end),
+                patch(
+                    "quant_tick.exchanges.perpetual_stats.get_current_time",
+                    return_value=end,
+                ),
+                patch.object(
+                    archive,
+                    "risk_metadata",
+                    return_value={"metas": data["metas"], "fetched_at": end},
+                ),
+                patch.object(archive, "query", side_effect=responses) as query,
+            ):
+                for _ in range(2):
+                    perpetual_stats(symbol, hour, end)
+                self.assertEqual(query.call_count, 10)
+                for i in (0, 4, 5):
+                    self.assertIn(
+                        f"clearinghouse={dex} AND coin='{name}'",
+                        query.call_args_list[i].args[0],
+                    )
+                state = Checkpoint.objects.get(symbol=symbol).read_state()
+                self.assertEqual(state["target_clearinghouse"], dex)
+                row = PerpetualStatsData.objects.get(symbol=symbol)
+                summary = row.json_data["liquidation_exposure"]
+                self.assertEqual(summary["target_symbol"], name)
+                self.assertEqual(row.open_interest, 2)
+                for side, band in (("long", long_band), ("short", short_band)):
+                    self.assertEqual(summary[side][str(band - 1)]["size"], 0)
+                    self.assertEqual(summary[side][str(band)]["size"], 1)
+                    self.assertEqual(summary[side][str(band)]["value"], 1000)
 
 
 class LiquidationCommitTest(LiquidationFixture, FileTransactionTestCase):
@@ -381,6 +641,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
         state["summary"]["long"]["coverage"] = Decimal("0.9")
         with (
             self.captureOnCommitCallbacks(execute=True),
+            patch.object(archive, "Market"),
             patch.object(archive, "anchors", return_value={self.hour: [{}]}),
             patch.object(archive, "fetch_snapshot", return_value=state),
         ):
@@ -423,6 +684,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
         with (
             patch(module + ".get_current_time", return_value=self.hour),
             patch(module + ".perpetual_stats_api") as statistics,
+            patch.object(archive, "Market") as market,
             patch.object(archive, "anchors", return_value={boundary: [{}]}) as anchors,
             patch.object(archive, "fetch_snapshot", return_value=state) as fetch,
         ):
@@ -444,8 +706,9 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
                 "--retry",
             )
         statistics.assert_called_once_with(self.symbol, start, end)
-        anchors.assert_called_once_with(boundary, end)
-        fetch.assert_called_once_with(boundary, {})
+        market.assert_called_once_with("BTC")
+        anchors.assert_called_once_with(boundary, end, market.return_value)
+        fetch.assert_called_once_with(boundary, {}, market.return_value)
         earlier, current = PerpetualStatsData.objects.order_by("timestamp")
         self.assertEqual((earlier.timestamp, current.timestamp), (start, boundary))
         self.assertEqual((earlier.open_interest, current.open_interest), (10, 10))
@@ -1163,7 +1426,9 @@ class RecoverableLiquidationTest(SimpleTestCase):
                         return_value={"metas": data["metas"], "fetched_at": hour},
                     ),
                 ):
-                    result = archive.fetch_snapshot(hour, current["anchor"])
+                    result = archive.fetch_snapshot(
+                        hour, current["anchor"], archive.Market("BTC")
+                    )
                 if spot_offset > 0:
                     self.assertIsNone(result)
                 else:
@@ -1272,11 +1537,12 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 ),
                 patch.object(archive, "query", side_effect=responses) as query,
             ):
+                market = archive.Market("BTC")
                 if fault in ("duplicate", "block", "user", "index_before_snapshot"):
                     with self.assertRaisesRegex(ValueError, "duplicate|mixed"):
-                        archive.fetch_snapshot(hour, data["anchor"])
+                        archive.fetch_snapshot(hour, data["anchor"], market)
                     continue
-                result = archive.fetch_snapshot(hour, data["anchor"])
+                result = archive.fetch_snapshot(hour, data["anchor"], market)
             for call in query.call_args_list:
                 self.assertIn("LIMIT", call.args[0])
             if fault in ("unbalanced", "empty_census"):
@@ -1322,7 +1588,7 @@ class RecoverableLiquidationTest(SimpleTestCase):
         )
         # Cash 60 + unrealized ALT profit 20 - unsettled ALT funding 6.
         self.assertEqual(converted["equity"], 74)
-        observed = phoenix_archive.observe(converted, markets, 0)
+        observed = phoenix_archive.observe(converted, markets, 0, target="BTC")
         # Half the initial margin: 25 BTC + 5 ALT; discount half of ALT's profit.
         self.assertEqual(observed["buffers"][0], 34)
         state = {
@@ -1397,6 +1663,12 @@ class RecoverableLiquidationTest(SimpleTestCase):
 
     def test_archive_anchor_waits_for_tables_and_checks_observation_time(self):
         hour = pd.Timestamp("2026-11-29T12:00Z")
+        with patch.object(
+            archive,
+            "risk_metadata",
+            return_value=fixture("quicknode/liquidation-history.json.gz"),
+        ):
+            market = archive.Market("BTC")
         row = {
             "block_number": 100,
             "snapshot_time": hour - pd.Timedelta(minutes=5),
@@ -1431,7 +1703,7 @@ class RecoverableLiquidationTest(SimpleTestCase):
                     [
                         candidate["block_number"]
                         for candidate in archive.anchors(
-                            hour, hour + pd.Timedelta(hours=1)
+                            hour, hour + pd.Timedelta(hours=1), market
                         ).get(hour, [])
                     ],
                     expected,
@@ -1455,9 +1727,9 @@ class RecoverableLiquidationTest(SimpleTestCase):
                 },
             }
             self.assertEqual(calculate(), expected)
-            buffers = phoenix_archive.observe(expected, parameters["markets"], 0)[
-                "buffers"
-            ]
+            buffers = phoenix_archive.observe(
+                expected, parameters["markets"], 0, target="BTC"
+            )["buffers"]
             self.assertGreater(buffers[0], 0)
             self.assertLess(buffers[-1], 0)
             # A spot cap with zero balance is not unsupported exposure.
