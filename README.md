@@ -46,24 +46,11 @@ Supported exchanges
 
 ### Liquidation exposure
 
-The `perpetual_stats` collector estimates positions at risk if one perpetual's
-mark moves by 1–5%. BTC is enabled by default on Hyperliquid and Phoenix.
-To select other markets, set `QUANT_TICK_LIQUIDATION_MARKETS` in Django settings
-using the exact `Symbol.api_symbol` values.
-
-```python
-QUANT_TICK_LIQUIDATION_MARKETS = {
-    "hyperliquid": ["BTC", "SOL", "xyz:SP500"],
-    "phoenix": ["BTC", "SOL", "SPY"],
-}
-```
-
-This replaces the defaults. Omit a venue to disable its estimates or use `{}`
-to disable all estimates. Existing history is retained. Collection and retries
-can incur additional QuickNode costs for each enabled market. Hyperliquid
-requires USDC collateral. Phoenix requires Solana portfolio replay.
-Check coverage in `json_data["liquidation_exposure"]` before comparing results.
-The setting leaves observed liquidation fills unchanged.
+For each Phoenix perpetual and USDC-collateralized Hyperliquid perpetual,
+`perpetual_stats` automatically estimates positions at risk if that market's
+mark moves by 1–5%. For example, collecting SOL estimates SOL exposure.
+Estimates require QuickNode history and use additional credits. Check
+coverage in `json_data["liquidation_exposure"]` before comparing results.
 
 Installation
 ------------

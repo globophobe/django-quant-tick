@@ -70,6 +70,10 @@ def risk_metadata(day):
     }
 
 
+class UnsupportedCollateral(ValueError):
+    """Statistics are available but the USDC exposure calculation cannot apply."""
+
+
 class Market:
     """Resolve a native or builder-deployed coin once for an archive window."""
 
@@ -88,8 +92,11 @@ class Market:
         if len(matches) != 1:
             raise ValueError(f"Expected one Hyperliquid perpetual market for {coin}")
         self.clearinghouse = matches[0]
-        if metas[self.clearinghouse]["collateralToken"] != 0:
-            raise ValueError(
+        collateral = metas[self.clearinghouse]["collateralToken"]
+        if type(collateral) is not int or collateral < 0:
+            raise ValueError(f"Invalid Hyperliquid collateral token for {coin}")
+        if collateral != 0:
+            raise UnsupportedCollateral(
                 f"Liquidation exposure requires USDC collateral for {coin}"
             )
         self.coin = coin

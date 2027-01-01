@@ -70,10 +70,10 @@ live in `demo/`.
   cohort is available at 13:00 at the earliest. In research, wait until
   the observation is available before using it in a decision.
 - [Liquidation exposure](quant_tick/exchanges/liquidation_exposure.py)
-  estimates positions at risk under cumulative 1–5% moves in the selected
-  mark. Check [market selection](README.md#liquidation-exposure), coverage,
-  base units and collateral assumptions. Earlier version 4 estimates without
-  an explicit target refer to BTC. [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
+  estimates positions at risk under cumulative 1–5% moves in the mark price
+  of the [market being collected](README.md#liquidation-exposure). Check coverage,
+  base units and collateral assumptions. Version 4 estimates without an explicit
+  target refer to BTC. [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
   uses archived margin data for selected accounts. Keep the native calculation
   on the target's clearinghouse and the shared calculation across USDC markets.
   [Phoenix](quant_tick/exchanges/phoenix/liquidation_history.py) reconstructs

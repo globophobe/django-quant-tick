@@ -16,8 +16,6 @@ import logging
 from functools import partial
 
 import pandas as pd
-from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.db import transaction
 
@@ -35,28 +33,17 @@ from .quicknode import liquidation as archive
 from .quicknode.solana import available as solana_available
 
 logger = logging.getLogger(__name__)
-DEFAULT_MARKETS = {Exchange.HYPERLIQUID: ("BTC",), Exchange.PHOENIX: ("BTC",)}
 
 
 def exposure_market(symbol: Symbol) -> str | None:
-    """Opt in by exact API symbol before normalizing the venue's market name."""
-    if (
-        symbol.symbol_type != SymbolType.PERPETUAL
-        or symbol.exchange not in DEFAULT_MARKETS
-    ):
-        return None
-    markets = getattr(settings, "QUANT_TICK_LIQUIDATION_MARKETS", DEFAULT_MARKETS)
-    if not isinstance(markets, dict) or not isinstance(
-        markets.get(symbol.exchange, ()), (tuple, list, set, frozenset)
-    ):
-        raise ImproperlyConfigured(
-            "QUANT_TICK_LIQUIDATION_MARKETS must map exchanges to collections of API symbols"
-        )
-    if symbol.api_symbol not in markets.get(symbol.exchange, ()):
+    """Use the same perpetual market as the statistics collector."""
+    if symbol.symbol_type != SymbolType.PERPETUAL:
         return None
     if symbol.exchange == Exchange.HYPERLIQUID:
         return normalize_coin(symbol.api_symbol)
-    return symbol.api_symbol.strip().upper()
+    if symbol.exchange == Exchange.PHOENIX:
+        return symbol.api_symbol.strip().upper()
+    return None
 
 
 def persist(
@@ -182,7 +169,10 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
     if not pending:
         return
     if symbol.exchange == Exchange.HYPERLIQUID:
-        market = archive.Market(target)
+        try:
+            market = archive.Market(target)
+        except archive.UnsupportedCollateral:
+            return
         candidates = archive.anchors(
             min(pending), max(pending) + pd.Timedelta(hours=1), market
         )

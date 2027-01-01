@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
-from django.core.exceptions import ImproperlyConfigured
 from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.db import transaction
@@ -182,8 +181,8 @@ class HyperliquidLiquidationTest(SimpleTestCase):
             for name in ("@123", "xyz:SP500'", "missing"):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     archive.Market(name)
-            data["metas"][1]["collateralToken"] = 1
-            with self.assertRaisesRegex(ValueError, "USDC"):
+            data["metas"][1]["collateralToken"] = None
+            with self.assertRaisesRegex(ValueError, "collateral token"):
                 archive.Market("xyz:SP500")
             data["metas"][1]["universe"].append({"name": "SOL"})
             with self.assertRaisesRegex(ValueError, "one Hyperliquid"):
@@ -331,43 +330,69 @@ class LiquidationFixture:
 
 
 class LiquidationMarketsTest(LiquidationFixture, TestCase):
-    def test_opt_in_is_exact_and_applies_to_both_collection_and_retry(self):
-        self.symbol.api_symbol = "SOL"
+    def test_spot_and_other_exchanges_skip_exposure_even_on_retry(self):
         with (
             patch.object(archive, "risk_metadata") as metadata,
             patch.object(snapshots, "solana_available", return_value=True),
             patch.object(snapshots, "fetch_parameters") as capture,
             self.assertNumQueries(0),
         ):
-            for exchange in (Exchange.HYPERLIQUID, Exchange.PHOENIX):
-                self.symbol.exchange = exchange
-                snapshots.collect_parameters(self.symbol)
+            for symbol in (
+                Symbol(exchange=Exchange.HYPERLIQUID, api_symbol="@123"),
+                Symbol(exchange=Exchange.PHOENIX, api_symbol="SOL"),
+                Symbol(
+                    exchange=Exchange.BYBIT_LINEAR,
+                    api_symbol="SOLUSDT",
+                    symbol_type=SymbolType.PERPETUAL,
+                ),
+            ):
+                snapshots.collect_parameters(symbol)
                 for retry in (False, True):
                     snapshots.collect_history(
-                        self.symbol,
+                        symbol,
                         self.hour,
                         self.hour + pd.Timedelta(hours=1),
                         retry=retry,
                     )
             metadata.assert_not_called()
             capture.assert_not_called()
-        with override_settings(QUANT_TICK_LIQUIDATION_MARKETS={"hyperliquid": ["SOL"]}):
-            self.assertIsNone(snapshots.exposure_market(self.symbol))
-            self.assertIsNone(
-                snapshots.exposure_market(
-                    Symbol(exchange="hyperliquid", api_symbol="SOL")
-                )
-            )
-            self.symbol.exchange = Exchange.HYPERLIQUID
-            self.symbol.api_symbol = "BTC"
-            self.assertIsNone(snapshots.exposure_market(self.symbol))
-        with (
-            override_settings(QUANT_TICK_LIQUIDATION_MARKETS={"hyperliquid": "BTC"}),
-            self.assertRaises(ImproperlyConfigured),
-        ):
-            snapshots.exposure_market(self.symbol)
 
-    @override_settings(QUANT_TICK_LIQUIDATION_MARKETS={"phoenix": ["SOL", "SPY"]})
+    @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test"})
+    def test_non_usdc_market_keeps_ordinary_statistics_without_exposure(self):
+        symbol = Symbol.objects.create(
+            exchange=Exchange.HYPERLIQUID,
+            api_symbol="flx:TSLA",
+            symbol_type=SymbolType.PERPETUAL,
+        )
+        end = self.hour + pd.Timedelta(hours=1)
+        history = pd.DataFrame(
+            [{"timestamp": self.hour, "open_interest": 42}]
+        ).set_index("timestamp")
+        with (
+            patch(
+                "quant_tick.exchanges.perpetual_stats.get_current_time",
+                return_value=end,
+            ),
+            patch.object(snapshots, "get_current_time", return_value=end),
+            patch(
+                "quant_tick.exchanges.perpetual_stats.quicknode_market_history",
+                return_value=history,
+            ),
+            patch.object(
+                archive,
+                "risk_metadata",
+                return_value=fixture("quicknode/liquidation-history.json.gz"),
+            ),
+            patch.object(archive, "query") as query,
+        ):
+            for retry in (False, True):
+                perpetual_stats(symbol, self.hour, end, retry=retry)
+        query.assert_not_called()
+        row = PerpetualStatsData.objects.get(symbol=symbol)
+        self.assertEqual(row.open_interest, 42)
+        self.assertNotIn("liquidation_exposure", row.json_data or {})
+        self.assertFalse(Checkpoint.objects.exists())
+
     def test_phoenix_stresses_only_the_target_with_btc_in_the_same_portfolio(self):
         raw = fixture("phoenix/risk-parameters.json.gz")
         for name, asset, decimals, band in (("SOL", 0, 2, 4), ("SPY", 78, 3, 3)):
@@ -449,9 +474,6 @@ class LiquidationMarketsTest(LiquidationFixture, TestCase):
                 )
                 self.assertIsNone(changed["summary"]["short"]["5"]["size"])
 
-    @override_settings(
-        QUANT_TICK_LIQUIDATION_MARKETS={"hyperliquid": ["SOL", "xyz:SP500"]}
-    )
     @patch.dict(os.environ, {"QUICKNODE_API_KEY": "test"})
     def test_hyperliquid_selects_market_using_real_precision_and_margin_tables(self):
         data = fixture("quicknode/liquidation-history.json.gz")
@@ -516,8 +538,21 @@ class LiquidationMarketsTest(LiquidationFixture, TestCase):
                 patch.object(archive, "query", side_effect=responses) as query,
             ):
                 for _ in range(2):
-                    perpetual_stats(symbol, hour, end)
+                    call_command(
+                        "perpetual_stats",
+                        "--code-name",
+                        symbol.code_name,
+                        "--date-from",
+                        hour.strftime("%Y-%m-%d"),
+                        "--time-from",
+                        hour.strftime("%H:%M"),
+                        "--date-to",
+                        end.strftime("%Y-%m-%d"),
+                        "--time-to",
+                        end.strftime("%H:%M"),
+                    )
                 self.assertEqual(query.call_count, 10)
+                self.assertFalse(Checkpoint.objects.filter(symbol=self.symbol).exists())
                 for i in (0, 4, 5):
                     self.assertIn(
                         f"clearinghouse={dex} AND coin='{name}'",
