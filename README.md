@@ -44,14 +44,6 @@ Supported exchanges
 
 ✅ Phoenix perpetuals REST API, and optional QuickNode history
 
-### Liquidation exposure
-
-For each Phoenix perpetual and USDC-collateralized Hyperliquid perpetual,
-`perpetual_stats` automatically estimates positions at risk if that market's
-mark moves by 1–5%. For example, collecting SOL estimates SOL exposure.
-Estimates require QuickNode history and use additional credits. Check
-coverage in `json_data["liquidation_exposure"]` before comparing results.
-
 Installation
 ------------
 

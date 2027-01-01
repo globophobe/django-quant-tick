@@ -69,11 +69,13 @@ live in `demo/`.
   samples at hour end and uses the hourly mark. For a 12:00 row the Phoenix
   cohort is available at 13:00 at the earliest. In research, wait until
   the observation is available before using it in a decision.
-- [Liquidation exposure](quant_tick/exchanges/liquidation_exposure.py)
-  estimates positions at risk under cumulative 1–5% moves in the mark price
-  of the [market being collected](README.md#liquidation-exposure). Check coverage,
-  base units and collateral assumptions. Version 4 estimates without an explicit
-  target refer to BTC. [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
+- With QuickNode history, `perpetual_stats` estimates
+  [liquidation exposure](quant_tick/exchanges/liquidation_exposure.py) for
+  Phoenix perpetuals and USDC-collateralized Hyperliquid perpetuals. Only the
+  collected market's mark price moves in the cumulative 1–5% scenarios.
+  Check coverage in `json_data["liquidation_exposure"]`, base units and collateral
+  assumptions. Version 4 estimates from 0.2.5 omit `target_symbol` and refer to BTC.
+  [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
   uses archived margin data for selected accounts. Keep the native calculation
   on the target's clearinghouse and the shared calculation across USDC markets.
   [Phoenix](quant_tick/exchanges/phoenix/liquidation_history.py) reconstructs
@@ -227,8 +229,23 @@ checkpoint too late to infer that start.
 - Keep code concise, imports at the top and names distinct. Avoid shadowing,
   unnecessary intermediates and function calls inside f-strings. Use clear
   abbreviations consistently, such as `df` and `cfg`.
-- Document caller-visible behavior in docstrings. Reserve comments for
-  non-obvious decisions and ordering constraints.
+
+## Documentation ownership
+
+- Keep [README.md](README.md) a short overview of what this project does,
+  how to get started and where to find details. Update it only when that
+  overview changes. Keep collection and release safeguards here, command
+  options in `--help` and admin instructions on the relevant screen.
+- Use source and tests directly. Avoid separate engineering guides, module
+  catalogs and test inventories.
+- Document current behavior and its rationale. Remove transition instructions
+  once the transition is complete.
+- Document each contract once. Use module docstrings for responsibilities
+  and state ownership, function or class docstrings for caller-visible behavior
+  and inline comments for non-obvious decisions and ordering constraints.
+  Show failure sequences in tests.
+- Update the owning code and affected instructions together. Resolve
+  contradictions before editing and preserve behavior during cleanup.
 - Keep documentation self-contained and omit references to downstream projects.
 - In comments and docstrings, prefer "this project" and reserve the package name
   for commands and identifiers.
