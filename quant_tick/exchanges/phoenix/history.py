@@ -39,6 +39,7 @@ from ..position_metrics import minute_open_interest
 from ..quicknode.solana import address_transactions, latest_address_signature
 from .accounts import cohort_values
 from .events import NONTRADE_EVENTS, PROGRAM, transaction_events
+from .markets import replay_symbol
 from .portfolios import VERSION, PortfolioReplay
 from .positioning import nontrade_flows, phoenix_positioning
 from .snapshots import fetch_position_snapshot
@@ -502,6 +503,7 @@ class PhoenixPositionHistory:
             self.rewind(boundary)
             self.save(boundary, self.replay.dump())
         end_state = self.replay.dump()
+        symbol = replay_symbol(end_state, self.symbol.api_symbol)
         values = cohort_values(
             {
                 **self.replay.state,
@@ -521,9 +523,7 @@ class PhoenixPositionHistory:
         )
         end_oi = self.replay.open_interest()
         groups, forced, changes = self.rewind(start, collect=True)
-        flows = phoenix_positioning(
-            self.symbol.api_symbol.upper(), start, end, replayed_groups=groups
-        )
+        flows = phoenix_positioning(symbol, start, end, replayed_groups=groups)
         for key, value in nontrade_flows(
             forced,
             self.replay.state["asset_id"],

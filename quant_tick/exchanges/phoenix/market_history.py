@@ -10,6 +10,7 @@ from ..binance_futures.market_history import HISTORY_EXHAUSTED_ATTR
 from ..quicknode.solana import available as solana_available
 from .api import get_phoenix_response
 from .constants import MARKET_HISTORY_INTERVAL, MARKET_HISTORY_MAX_RESULTS
+from .markets import market_key, matches_market
 from .positioning import phoenix_positioning
 from .trades import has_trades
 
@@ -52,7 +53,7 @@ def phoenix_market_history(
     Fill-only requests cannot establish their absence. The collector requests
     one hour at a time, newest first.
     """
-    symbol = api_symbol.strip().upper()
+    symbol = market_key(api_symbol)
     interval = pd.Timedelta(MARKET_HISTORY_INTERVAL)
     start = pd.Timestamp(to_utc_datetime(timestamp_from)).ceil(MARKET_HISTORY_INTERVAL)
     end = pd.Timestamp(to_utc_datetime(timestamp_to)).floor(MARKET_HISTORY_INTERVAL)
@@ -70,7 +71,10 @@ def phoenix_market_history(
                 "limit": MARKET_HISTORY_MAX_RESULTS,
             },
         )
-        if result["symbol"] != symbol or result["timeframe"] != MARKET_HISTORY_INTERVAL:
+        if (
+            not matches_market(symbol, result["symbol"])
+            or result["timeframe"] != MARKET_HISTORY_INTERVAL
+        ):
             raise ValueError(
                 "Phoenix market stats returned an unexpected market or timeframe"
             )
@@ -126,7 +130,9 @@ def phoenix_market_history(
                 row.update(
                     position_history.enrich(row)
                     if position_history is not None
-                    else phoenix_positioning(symbol, timestamp, timestamp + interval)
+                    else phoenix_positioning(
+                        result["symbol"], timestamp, timestamp + interval
+                    )
                 )
             rows.append(row)
     frame = (

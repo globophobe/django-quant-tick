@@ -11,6 +11,21 @@ from quant_tick.models import FundingData, Symbol
 
 
 class PhoenixFundingTest(SimpleTestCase):
+    def test_mixed_case_market_must_match_the_request(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(hours=1)
+        row = {"timestamp": int(start.timestamp()), "fundingRatePercentage": "0.01"}
+        with patch(
+            "quant_tick.exchanges.phoenix.funding.get_phoenix_response",
+            return_value={"symbol": "kBONK", "rates": [row]},
+        ):
+            self.assertEqual(
+                phoenix_funding("KBONK", start, end).funding_rate.tolist(),
+                [Decimal("0.0001")],
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected market"):
+                phoenix_funding("BONK", start, end)
+
     def test_chunked_hourly_percentages_become_fractional_rates(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         end = start + timedelta(hours=3)

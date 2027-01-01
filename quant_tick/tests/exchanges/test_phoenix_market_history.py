@@ -428,6 +428,22 @@ class PhoenixMarketHistoryTest(SimpleTestCase):
             },
         )
 
+    def test_fill_only_positioning_uses_the_native_symbol(self):
+        end = self.start + timedelta(hours=1)
+        self.api.return_value = response([observation(self.start)], symbol="kBONK")
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.market_history.solana_available",
+                return_value=True,
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.market_history.phoenix_positioning",
+                return_value={},
+            ) as flows,
+        ):
+            phoenix_market_history("KBONK", self.start, end)
+        flows.assert_called_once_with("kBONK", self.start, end)
+
     def test_aligned_chunks_preserve_missing_hours_without_filling(self):
         timestamps = [self.start + timedelta(hours=hour) for hour in (1, 2, 4)]
         self.api.side_effect = [
@@ -1141,6 +1157,19 @@ class PhoenixHistoryCommitTest(PhoenixHistoryFixture, FileTransactionTestCase):
 
 
 class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
+    def test_replay_uses_the_native_symbol_from_the_snapshot_for_flows(self):
+        self.symbol.api_symbol = "KBONK"
+        self.symbol.save(update_fields=["api_symbol"])
+        self.snapshot.return_value[0]["assets"]["2"]["symbol"] = "kBONK"
+        self.rpc.return_value["data"] = [self.txs[0], self.txs[-1]]
+        self.native.side_effect = None
+        self.native.return_value = response([observation(self.start)], symbol="kBONK")
+        end = self.start + timedelta(hours=1)
+        perpetual_stats(self.symbol, self.start, end)
+        self.flows.assert_called_once_with("kBONK", self.start, end, replayed_groups={})
+        saved = Checkpoint.objects.get(timestamp=self.start).read_state()
+        self.assertEqual(saved["assets"]["2"]["symbol"], "kBONK")
+
     def test_newest_first_collection_backfills_ratios_and_resumes_after_a_failure(self):
         self.rpc.side_effect = [
             {"data": self.txs[:3], "paginationToken": "110:0"},

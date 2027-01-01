@@ -42,7 +42,7 @@ def exposure_market(symbol: Symbol) -> str | None:
     if symbol.exchange == Exchange.HYPERLIQUID:
         return normalize_coin(symbol.api_symbol)
     if symbol.exchange == Exchange.PHOENIX:
-        return symbol.api_symbol.strip().upper()
+        return symbol.api_symbol.strip()
     return None
 
 

@@ -16,6 +16,7 @@ from quant_tick.lib import (
 
 from .api import get_phoenix_response, to_millis
 from .constants import CANDLE_MAX_RESULTS, CANDLE_RESOLUTIONS_BY_MINUTES
+from .markets import market_key
 
 
 def phoenix_candles(
@@ -29,6 +30,7 @@ def phoenix_candles(
     Phoenix can pad empty buckets before its first trade; bound backfills with
     Symbol.date_from.
     """
+    symbol = market_key(api_symbol)
     target = parse_fixed_resolution_minutes(resolution)
     source = max(
         minutes for minutes in CANDLE_RESOLUTIONS_BY_MINUTES if target % minutes == 0
@@ -60,7 +62,7 @@ def phoenix_candles(
         # The first candle on a page lacks the prior close for its OHLC.
         request_start = page_start - interval
         data = get_phoenix_response(
-            f"/v1/candles/{api_symbol.strip().upper()}",
+            f"/v1/candles/{symbol}",
             {
                 "timeframe": timeframe,
                 "startTime": to_millis(request_start),

@@ -40,7 +40,7 @@ def fetch_position_snapshot(symbol):
             },
         ],
     )
-    snapshot = decode_snapshot(accounts, symbol.strip().upper())
+    snapshot = decode_snapshot(accounts, symbol)
     timestamp = rpc("getBlockTime", [snapshot["slot"]])
     if type(timestamp) is not int:
         raise ValueError("Invalid Phoenix snapshot block time")

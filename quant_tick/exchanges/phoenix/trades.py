@@ -5,6 +5,7 @@ from quant_tick.lib import parse_datetime
 
 from .api import get_phoenix_response, to_millis
 from .constants import TRADE_MAX_RESULTS
+from .markets import market_key, matches_market
 
 
 def get_trades(
@@ -46,7 +47,7 @@ def _iter_trade_pages(
 ) -> Iterator[list[dict]]:
     if timestamp_to <= timestamp_from:
         return
-    symbol = api_symbol.strip().upper()
+    symbol = market_key(api_symbol)
     params = {
         "startTime": to_millis(timestamp_from),
         "endTime": to_millis(timestamp_to),
@@ -63,7 +64,7 @@ def _iter_trade_pages(
         for row in result["data"]:
             timestamp = parse_datetime(row["timestamp"])
             if (
-                row["marketSymbol"] != symbol
+                not matches_market(symbol, row["marketSymbol"])
                 or not timestamp_from <= timestamp < timestamp_to
             ):
                 raise ValueError(

@@ -14,6 +14,7 @@ from quant_tick.lib import get_current_time
 from ..quicknode.solana import rpc
 from .accounts import TAGS, account_bytes, unpack
 from .events import PROGRAM, decode58, encode58
+from .markets import matches_market
 
 
 def configuration(row):
@@ -83,8 +84,11 @@ def decode_parameters(result, target):
             "upnl_factor": upnl,
             "maintenance_factor": maintenance,
         }
-    if target not in markets:
+    matches = [name for name in markets if matches_market(target, name)]
+    if not matches:
         raise ValueError(f"Phoenix risk parameters omit {target}")
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous Phoenix risk market {target}")
     return {"slot": slot, "markets": markets, "quote_decimals": quote_decimals}
 
 

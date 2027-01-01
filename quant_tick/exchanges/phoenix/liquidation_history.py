@@ -23,6 +23,7 @@ from quant_tick.lib import get_current_time
 from ..liquidation_exposure import BANDS, VERSION, summarize
 from ..quicknode.api import number
 from .liquidation import ceil_div, margin
+from .markets import replay_symbol
 from .portfolio_prices import market_prices
 from .portfolios import SPOT_START
 from .portfolios import VERSION as REPLAY_VERSION
@@ -161,9 +162,7 @@ def fetch_snapshot(hour, replay, parameters, *, target, assert_lease_owned=None)
     if replay.get("version") != REPLAY_VERSION:
         return None
     asset_id = replay["asset_id"]
-    units = replay["assets"][str(asset_id)]
-    if units["symbol"] != target or units["decimals"] != replay["base_lot_decimals"]:
-        raise ValueError("Phoenix replay does not match the target market")
+    target = replay_symbol(replay, target)
     if parameters["quote_decimals"] != replay["quote_decimals"]:
         raise ValueError("Phoenix historical quote units changed")
     scale = Decimal(10) ** -replay["base_lot_decimals"]

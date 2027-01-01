@@ -16,6 +16,7 @@ import pyarrow as pa
 
 from ..position_metrics import cohort_concentration
 from .events import PROGRAM, decode58
+from .markets import matches_market
 from .portfolios import LOCKED_DEPOSIT, compact
 
 ACCOUNT_TYPES = (
@@ -106,7 +107,7 @@ def market(data, symbol, quote_decimals):
         offset = 48 + index * 1584
         name = data[offset : offset + 16].rstrip(b"\0").decode("ascii")
         metadata = data[offset + 16 : offset + 1584]
-        if name != symbol or metadata[1450] or metadata[-1] != 0:
+        if not matches_market(symbol, name) or metadata[1450] or metadata[-1] != 0:
             continue
         tick_size, asset_lower, decimals, _, asset_upper = unpack(
             "QHbBH", metadata, 936

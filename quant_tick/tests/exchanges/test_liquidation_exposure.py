@@ -34,6 +34,14 @@ def fixture(name):
     return json.loads(gzip.decompress(path.read_bytes()))
 
 
+def phoenix_risk_responses(raw, observed):
+    return [
+        {**raw, "value": raw["value"][:1]},
+        {**raw, "value": [row["account"] for row in raw["value"]]},
+        int(observed.timestamp()),
+    ]
+
+
 def phoenix_history_inputs(hour):
     user, counterparty = "01" * 32, "02" * 32
     market = {
@@ -207,11 +215,7 @@ class PhoenixRiskParametersTest(SimpleTestCase):
         raw = fixture("phoenix/risk-parameters.json.gz")
         observed = pd.Timestamp("2026-11-18T00:00Z")
         received = observed + pd.Timedelta(seconds=5)
-        responses = [
-            {**raw, "value": raw["value"][:1]},
-            {**raw, "value": [row["account"] for row in raw["value"]]},
-            int(observed.timestamp()),
-        ]
+        responses = phoenix_risk_responses(raw, observed)
         with (
             patch.object(phoenix_parameters, "rpc", side_effect=responses) as request,
             patch.object(phoenix_parameters, "get_current_time", return_value=received),
@@ -264,6 +268,22 @@ class PhoenixRiskParametersTest(SimpleTestCase):
                 "maintenance_factor": 5000,
             },
         )
+
+    def test_case_collisions_cannot_select_a_different_asset(self):
+        raw = fixture("phoenix/risk-parameters.json.gz")
+        config, asset_map = [
+            accounts.account_bytes(row["account"]) for row in raw["value"]
+        ]
+        ambiguous = asset_map.replace(b"kSHIB\0", b"KBONK\0")
+        with self.assertRaisesRegex(ValueError, "exactly one market"):
+            accounts.market(ambiguous, "kBONK", 6)
+        with (
+            patch.object(
+                phoenix_parameters, "account_bytes", side_effect=[config, ambiguous]
+            ),
+            self.assertRaisesRegex(ValueError, "Ambiguous"),
+        ):
+            phoenix_parameters.decode_parameters(raw, "kBONK")
 
     def test_missing_mismatched_and_stale_settings_are_rejected(self):
         raw = fixture("phoenix/risk-parameters.json.gz")
@@ -392,6 +412,76 @@ class LiquidationMarketsTest(LiquidationFixture, TestCase):
         self.assertEqual(row.open_interest, 42)
         self.assertNotIn("liquidation_exposure", row.json_data or {})
         self.assertFalse(Checkpoint.objects.exists())
+
+    def test_phoenix_preserves_mixed_case_symbols_and_lot_sizes(self):
+        raw = fixture("phoenix/risk-parameters.json.gz")
+        asset_map = accounts.account_bytes(raw["value"][1]["account"])
+        now = self.hour + pd.Timedelta(minutes=15)
+        for requested, name, asset in (
+            ("kBONK", "kBONK", 87),
+            ("KSHIB", "kSHIB", 88),
+            ("kpepe", "kPEPE", 89),
+        ):
+            with (
+                self.subTest(requested=requested),
+                patch(
+                    "quant_tick.exchanges.perpetual_stats.get_current_time",
+                    return_value=now,
+                ),
+                patch.object(snapshots, "get_current_time", return_value=now),
+                patch.object(snapshots, "solana_available", return_value=True),
+                patch.object(phoenix_parameters, "get_current_time", return_value=now),
+                patch.object(
+                    phoenix_parameters,
+                    "rpc",
+                    side_effect=phoenix_risk_responses(raw, now),
+                ),
+                patch.object(
+                    phoenix_archive,
+                    "market_prices",
+                    return_value={asset: {"ticks": 10000, "funding": 2}},
+                ),
+            ):
+                symbol = Symbol.objects.create(
+                    exchange=Exchange.PHOENIX,
+                    api_symbol=requested,
+                    symbol_type=SymbolType.PERPETUAL,
+                )
+                market = accounts.market(asset_map, requested, 6)
+                self.assertEqual(market["asset_id"], asset)
+                self.assertGreater(market["open_interest_lots"], 0)
+                _, replay, _ = phoenix_history_inputs(self.hour)
+                replay.update(
+                    asset_id=asset,
+                    base_lot_decimals=market["base_lot_decimals"],
+                    quote_decimals=6,
+                    assets={
+                        str(asset): {"symbol": name, "tick_size": 100, "decimals": -2}
+                    },
+                )
+                # One lot on each side is 100 base units worth $1 at the mark.
+                for user, sign in replay["positions"].items():
+                    replay["portfolios"][user] = {
+                        "collateral": 80000,
+                        "positions": {str(asset): [sign, -sign * 1000000, 2]},
+                    }
+                PhoenixPositionHistory(symbol).save(self.hour, replay)
+                perpetual_stats(symbol, self.hour, now)
+                state = Checkpoint.objects.get(
+                    symbol=symbol, checkpoint_type=CheckpointType.LIQUIDATION_EXPOSURE
+                ).read_state()
+                self.assertEqual(state["target_symbol"], name)
+                self.assertEqual(state["markets"][name]["asset_id"], asset)
+                summary = PerpetualStatsData.objects.get(symbol=symbol).json_data[
+                    "liquidation_exposure"
+                ]
+                self.assertEqual(
+                    (summary["target_symbol"], summary["target_asset_id"]),
+                    (name, asset),
+                )
+                for side in ("long", "short"):
+                    self.assertEqual(summary[side]["4"]["size"], 100)
+                    self.assertEqual(summary[side]["4"]["value"], 1)
 
     def test_phoenix_stresses_only_the_target_with_btc_in_the_same_portfolio(self):
         raw = fixture("phoenix/risk-parameters.json.gz")
