@@ -404,6 +404,15 @@ class PhoenixPositionHistory:
             break
         if not state.get("history_head"):
             raise ValueError("Phoenix checkpoint lacks its ledger boundary")
+        # An empty native hour can lead back to the same checkpoint. Compare
+        # the full state because funding can improve at an unchanged boundary.
+        if (
+            self.replay is not None
+            and checkpoint.timestamp == self.boundary
+            and self.next_transaction is not None
+            and state == self.replay.dump()
+        ):
+            return
         replay = ReversePortfolios(state)
         self.boundary = checkpoint.timestamp
         self.next_transaction = None
@@ -490,8 +499,7 @@ class PhoenixPositionHistory:
     def enrich(self, row):
         start = row["timestamp"].to_pydatetime()
         end = start + timedelta(hours=1)
-        # Reuse the transaction stream only for consecutive hours. After a gap
-        # the nearest saved checkpoint can skip the entire intervening history.
+        # After a gap a nearer checkpoint can skip the intervening history.
         if self.replay is None or self.boundary > end:
             self.load(end)
         if end > self.boundary:

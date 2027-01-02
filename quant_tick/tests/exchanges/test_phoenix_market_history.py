@@ -1223,6 +1223,34 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         perpetual_stats(self.symbol, self.start, self.end)
         self.native.assert_not_called()
 
+    def test_empty_native_hour_reuses_buffered_position_history(self):
+        hour = timedelta(hours=1)
+        earlier = self.start - hour
+        older = history_transaction(90, earlier - timedelta(seconds=1))
+        self.native.side_effect = [
+            response([observation(self.start + hour)]),
+            response([]),
+            response([observation(earlier)]),
+        ]
+        self.rpc.side_effect = [
+            {"data": [*self.txs, older], "paginationToken": None},
+            {"data": [*self.txs[2:], older], "paginationToken": None},
+        ]
+        with patch(
+            "quant_tick.exchanges.phoenix.market_history.has_trades", return_value=True
+        ):
+            perpetual_stats(self.symbol, earlier, self.end)
+
+        self.rpc.assert_called_once()
+        self.assertCountEqual(
+            PerpetualStatsData.objects.values_list("timestamp", flat=True),
+            [earlier, self.start + hour],
+        )
+        self.assertEqual(
+            Checkpoint.objects.get(timestamp=earlier).read_state()["positions"],
+            {self.accounts[3].hex(): 10, self.accounts[2].hex(): -10},
+        )
+
     def test_replay_skips_saved_hours_between_gaps(self):
         hour = timedelta(hours=1)
         earlier = self.start - hour
@@ -1462,6 +1490,10 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         state = writer.replay.dump()
         checkpoint, old = self.save_unknown_funding(writer, state)
         old_name = checkpoint.file_data.name
+        reader = history.PhoenixPositionHistory(self.symbol)
+        reader.load(self.end)
+        self.rpc.return_value = {"data": self.txs[1:], "paginationToken": None}
+        reader.peek()
         with (
             patch.object(Checkpoint, "save", side_effect=RuntimeError("failed write")),
             self.assertRaisesRegex(RuntimeError, "failed write"),
@@ -1473,6 +1505,8 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             writer.save(self.end, state)
             self.assertTrue(default_storage.exists(old_name))
+        reader.load(self.end - timedelta(hours=1))
+        self.assertEqual(reader.replay.dump(), state)
         checkpoint.refresh_from_db()
         self.assertEqual(checkpoint.read_state(), state)
         self.assertNotEqual(checkpoint.file_data.name, old_name)
