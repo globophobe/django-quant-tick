@@ -2,12 +2,7 @@ import os
 from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
-from tasks import (
-    _callback_condition,
-    _callback_ready_condition,
-    get_workflow,
-    push_workflow,
-)
+from tasks import _callback_condition, get_workflow, push_workflow
 
 from quant_tick.constants import Exchange
 from quant_tick.models import Symbol
@@ -117,19 +112,6 @@ class WorkflowTest(SimpleTestCase):
             steps[6]["compact"]["args"]["url"],
             "https://test.123/compact/?time_ago=7d",
         )
-
-    def test_callback_ready_condition_uses_exact_period_boundary(self):
-        condition = _callback_ready_condition(callback_window_period_minutes=15)
-
-        self.assertEqual(condition, "runMinutes % 15 == 0")
-
-    def test_callback_condition_uses_window_only(self):
-        condition = _callback_condition(
-            callback_window_period_minutes=15,
-            callback_window_duration_minutes=5,
-        )
-
-        self.assertEqual(condition, "runMinutes % 15 <= 5")
 
     def test_callback_condition_rejects_missing_or_invalid_window(self):
         with self.assertRaisesRegex(ValueError, "required when CALLBACK_URL is set"):

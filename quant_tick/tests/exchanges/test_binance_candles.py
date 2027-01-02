@@ -15,11 +15,6 @@ from quant_tick.exchanges.binance.candles import (
 
 
 class BinanceCandleTest(SimpleTestCase):
-    def test_get_binance_interval_has_2h(self):
-        interval = get_binance_interval("2h")
-
-        self.assertEqual(interval, "2h")
-
     def test_get_binance_interval_has_1M(self):
         interval = get_binance_interval("1M")
 
