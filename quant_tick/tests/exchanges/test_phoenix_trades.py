@@ -36,6 +36,19 @@ def fill(timestamp, *, base="0.1", quote="-100", signature="same-transaction"):
 
 
 class PhoenixTradePageTest(SimpleTestCase):
+    def test_preserves_mixed_case_fill_symbols_and_rejects_other_markets(self):
+        start = datetime(2026, 9, 23, tzinfo=UTC)
+        end = start + timedelta(minutes=1)
+        row = {**fill(start), "marketSymbol": "kBONK"}
+        with patch(
+            "quant_tick.exchanges.phoenix.trades.get_phoenix_response",
+            return_value={"data": [row], "hasMore": False},
+        ):
+            rows, _, _ = get_trades("KBONK", start, end)
+            self.assertEqual(rows[0]["marketSymbol"], "kBONK")
+            with self.assertRaisesRegex(ValueError, "market or window"):
+                get_trades("BONK", start, end)
+
     def test_rejects_invalid_or_stalled_pages(self):
         start = datetime(2026, 9, 23, tzinfo=UTC)
         end = start + timedelta(minutes=1)

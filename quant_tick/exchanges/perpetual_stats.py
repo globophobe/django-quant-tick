@@ -166,7 +166,8 @@ def perpetual_stats(
     scan the requested range unless the adapter explicitly reports exhaustion.
     Hyperliquid requests reaching the current hour also stage its live price
     context; the row remains partial until that hour's positioning is complete.
-    Liquidation estimates are repaired independently of completed flow rows.
+    Fill missing liquidation estimates independently of completed flow rows.
+    Only an explicit retry recalculates estimates saved with the current version.
     Phoenix estimates require position replay to commit the hourly cohort first,
     including the current hour's boundary. Cash and all-market positions share that
     replay; liquidation prices come from the finalized historical oracle stream.

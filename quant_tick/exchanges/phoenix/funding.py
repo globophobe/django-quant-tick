@@ -9,6 +9,7 @@ from quant_tick.lib import iter_chunks
 
 from .api import get_phoenix_response, to_millis
 from .constants import FUNDING_MAX_RESULTS
+from .markets import market_key, matches_market
 
 
 class PhoenixFunding(ExchangeFunding):
@@ -24,7 +25,7 @@ def phoenix_funding(
     Response timestamps are seconds; request bounds are milliseconds. Preserve
     the raw timestamp when the hourly snapshot lands before or after the hour.
     """
-    symbol = api_symbol.strip().upper()
+    symbol = market_key(api_symbol)
     rows = []
     for start, end in iter_chunks(
         *PhoenixFunding.fetch_window(timestamp_from, timestamp_to),
@@ -40,7 +41,7 @@ def phoenix_funding(
         )
         if not isinstance(result, dict) or not isinstance(result.get("rates"), list):
             raise TypeError("Phoenix funding must contain a rates list")
-        if result.get("symbol") != symbol:
+        if not matches_market(symbol, result.get("symbol")):
             raise ValueError("Phoenix funding returned an unexpected market")
         if len(result["rates"]) >= FUNDING_MAX_RESULTS:
             raise ValueError("Phoenix funding window reached the response limit")

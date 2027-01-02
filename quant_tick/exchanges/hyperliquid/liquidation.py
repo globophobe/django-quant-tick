@@ -1,4 +1,4 @@
-"""Maintenance tiers and indexed-cohort coverage for archived BTC stress."""
+"""Maintenance tiers and indexed-cohort coverage for archived perpetual stress."""
 
 from decimal import Decimal
 

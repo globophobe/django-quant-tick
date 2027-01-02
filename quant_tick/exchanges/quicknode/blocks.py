@@ -1,38 +1,15 @@
 """Authoritative trade order for blocks whose SQL position chains are ambiguous."""
 
-import os
-from urllib.parse import urlsplit, urlunsplit
-
 import pandas as pd
-from django.core.exceptions import ImproperlyConfigured
 
 from ..public import get_public_json
 from .api import BORROW_LIQUIDATION_DIRECTIONS, number
+from .endpoint import rpc_endpoint
 from .rpc_errors import check_rpc_response
 
 
 def get_trade_blocks(numbers):
-    value = os.environ.get("QUICKNODE_HYPERCORE_URL", "").strip()
-    if not value:
-        raise ImproperlyConfigured(
-            "Set QUICKNODE_HYPERCORE_URL to resolve ambiguous QuickNode trade blocks"
-        )
-    parts = urlsplit(value)
-    if (
-        parts.scheme != "https"
-        or not (parts.hostname or "").endswith(".quiknode.pro")
-        or parts.query
-        or parts.fragment
-        or parts.username
-        or parts.password
-    ):
-        raise ImproperlyConfigured("Invalid QUICKNODE_HYPERCORE_URL")
-    path = parts.path.rstrip("/").split("/")
-    if path[-1] in ("evm", "info", "nanoreth", "hypercore"):
-        path.pop()
-    url = urlunsplit(
-        (parts.scheme, parts.netloc, "/".join(path) + "/hypercore", "", "")
-    )
+    url, headers = rpc_endpoint("HYPERCORE")
     found = {}
     for offset in range(0, len(numbers), 10):
         requested = numbers[offset : offset + 10]
@@ -50,6 +27,7 @@ def get_trade_blocks(numbers):
             "",
             {},
             namespace="QUICKNODE_BLOCKS",
+            headers=headers,
             redact_url=True,
             check_response=check_rpc_response,
             json_body=payload,

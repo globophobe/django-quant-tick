@@ -613,9 +613,6 @@ class QuickNodeStatsTest(SimpleTestCase):
 class QuickNodeStatsPersistenceTest(BaseSymbolTest, TestCase):
     def setUp(self):
         super().setUp()
-        self.enterContext(
-            patch("quant_tick.exchanges.quicknode.liquidation.anchors", return_value={})
-        )
         self.symbol = self.get_symbol(
             exchange=Exchange.HYPERLIQUID,
             api_symbol="BTC",

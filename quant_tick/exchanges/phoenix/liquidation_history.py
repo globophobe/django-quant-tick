@@ -1,8 +1,8 @@
-"""Recoverable BTC stress using portfolio equity and all-market positions.
+"""Recoverable perpetual stress using portfolio equity and all-market positions.
 
 Both current collection and historical retries use the same finalized boundary
-portfolio, reconstructed from public Solana accounting events. Only BTC moves;
-positive profit discounts and size-dependent margin apply across the portfolio.
+portfolio, reconstructed from public Solana accounting events. Only the target
+mark moves. Profit discounts and size-dependent margin apply to all positions.
 Resting-order reserves and spot collateral cannot be reconstructed here. This is
 an estimate, not a protocol liquidation price.
 
@@ -23,6 +23,7 @@ from quant_tick.lib import get_current_time
 from ..liquidation_exposure import BANDS, VERSION, summarize
 from ..quicknode.api import number
 from .liquidation import ceil_div, margin
+from .markets import replay_symbol
 from .portfolio_prices import market_prices
 from .portfolios import SPOT_START
 from .portfolios import VERSION as REPLAY_VERSION
@@ -30,12 +31,12 @@ from .portfolios import VERSION as REPLAY_VERSION
 METHOD = "equity_position_estimate"
 
 
-def observe(account, markets, quote_decimals):
+def observe(account, markets, quote_decimals, *, target):
     """Calculate from equity including full PnL/funding, without order reserves."""
     try:
-        btc = account["positions"]["BTC"]
-        market = markets["BTC"]
-        size = Decimal(btc["size"]) * Decimal(10) ** -market["decimals"]
+        stressed = account["positions"][target]
+        market = markets[target]
+        size = Decimal(stressed["size"]) * Decimal(10) ** -market["decimals"]
         scale = Decimal(10) ** -quote_decimals
         equity = number(account["equity"]) / scale
         parts = {}
@@ -51,16 +52,16 @@ def observe(account, markets, quote_decimals):
             adjusted, required = margin(raw, params, ticks)
             equity += adjusted - pnl - required
             parts[symbol] = raw, params, adjusted, required
-        raw, params, adjusted, required = parts["BTC"]
+        raw, params, adjusted, required = parts[target]
         sign = 1 if size > 0 else -1
         buffers = []
         for band in (0, *BANDS):
-            ticks = btc["ticks"] * (100 - sign * band)
+            ticks = stressed["ticks"] * (100 - sign * band)
             ticks = ticks // 100 if sign == 1 else ceil_div(ticks, 100)
             pnl, maintenance = margin(raw, params, ticks)
             buffers.append((equity + pnl - adjusted + required - maintenance) * scale)
         price = (
-            btc["ticks"]
+            stressed["ticks"]
             * market["tick_size"]
             * Decimal(10) ** (market["decimals"] - quote_decimals)
         )
@@ -72,12 +73,15 @@ def observe(account, markets, quote_decimals):
 
 
 def summarize_state(state):
-    """Retry missing inputs; unsupported collateral/units stay explicitly unknown."""
+    """Flag missing inputs that could improve on an explicit retry."""
+    target = state["target_symbol"]
     sizes = {key: number(value) for key, value in state["sizes"].items()}
     observations = {
         key: {
             "size": sizes[key],
-            **observe(account, state["markets"], state["quote_decimals"]),
+            **observe(
+                account, state["markets"], state["quote_decimals"], target=target
+            ),
         }
         if "unknown" not in account
         else {"size": sizes[key], "unknown": account["unknown"]}
@@ -85,6 +89,8 @@ def summarize_state(state):
     }
     state["summary"] = {
         **summarize(sizes, observations),
+        "target_symbol": target,
+        "target_asset_id": state["target_asset_id"],
         "method": METHOD,
         "reference_timestamp": state["reference_timestamp"],
         "available_at": state["available_at"],
@@ -100,7 +106,11 @@ def summarize_state(state):
         "retryable": any(
             row.get("unknown")
             and row["unknown"]
-            not in {"unsupported_spot_collateral", "changed_market_units"}
+            not in {
+                "unsupported_spot_collateral",
+                "changed_market_units",
+                "changed_market_identity",
+            }
             for row in observations.values()
         ),
     }
@@ -123,6 +133,9 @@ def replayed_account(account, assets, prices, markets, quote_decimals):
             units = assets[str(asset)]
             symbol = units["symbol"]
             params = markets[symbol]
+            # Earlier BTC parameter captures only identified markets by symbol.
+            if params.get("asset_id", asset) != asset:
+                return {"unknown": "changed_market_identity"}
             if (
                 params["decimals"] != units["decimals"]
                 or params["tick_size"] != units["tick_size"]
@@ -144,9 +157,11 @@ def replayed_account(account, assets, prices, markets, quote_decimals):
         return {"unknown": "incomplete_portfolio_inputs"}
 
 
-def fetch_snapshot(hour, replay, parameters, *, assert_lease_owned=None):
+def fetch_snapshot(hour, replay, parameters, *, target, assert_lease_owned=None):
     if replay.get("version") != REPLAY_VERSION:
         return None
+    asset_id = replay["asset_id"]
+    target = replay_symbol(replay, target)
     if parameters["quote_decimals"] != replay["quote_decimals"]:
         raise ValueError("Phoenix historical quote units changed")
     scale = Decimal(10) ** -replay["base_lot_decimals"]
@@ -172,13 +187,15 @@ def fetch_snapshot(hour, replay, parameters, *, assert_lease_owned=None):
         )
         if (
             "unknown" not in account
-            and Decimal(account["positions"]["BTC"]["size"]) * scale != sizes[key]
+            and Decimal(account["positions"][target]["size"]) * scale != sizes[key]
         ):
             raise ValueError("Phoenix portfolio and target position disagree")
         accounts[key] = account
     return summarize_state(
         {
             "version": VERSION,
+            "target_symbol": target,
+            "target_asset_id": asset_id,
             "timestamp": hour,
             "reference_timestamp": hour,
             "available_at": get_current_time(),

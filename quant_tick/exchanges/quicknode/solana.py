@@ -1,34 +1,18 @@
 """Public Solana RPC using Build's 50 req/s and getProgramAccounts' 3 req/s limits."""
 
-import os
 from functools import lru_cache
-from urllib.parse import urlsplit
-
-from django.core.exceptions import ImproperlyConfigured
 
 from ..public import get_public_json
+from .endpoint import rpc_endpoint
 from .rpc_errors import check_rpc_response
 
 
 def available():
-    return bool(os.environ.get("QUICKNODE_SOLANA_URL", "").strip())
+    return rpc_endpoint("SOLANA", optional=True) is not None
 
 
 def rpc(method, params, *, request_id=1):
-    url = os.environ.get("QUICKNODE_SOLANA_URL", "").strip()
-    parts = urlsplit(url)
-    if (
-        parts.scheme != "https"
-        or not (parts.hostname or "").endswith(".quiknode.pro")
-        or not parts.path.strip("/")
-        or parts.query
-        or parts.fragment
-        or parts.username
-        or parts.password
-    ):
-        raise ImproperlyConfigured(
-            "Set QUICKNODE_SOLANA_URL to the full HTTPS endpoint"
-        )
+    url, headers = rpc_endpoint("SOLANA")
     rate = 3 if method == "getProgramAccounts" else 50
     payload = get_public_json(
         url,
@@ -37,6 +21,7 @@ def rpc(method, params, *, request_id=1):
         namespace="QUICKNODE_SOLANA",
         max_requests=1,
         reset_seconds=1 / rate,
+        headers=headers,
         redact_url=True,
         check_response=check_rpc_response,
         json_body={

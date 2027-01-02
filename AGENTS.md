@@ -69,19 +69,29 @@ live in `demo/`.
   samples at hour end and uses the hourly mark. For a 12:00 row the Phoenix
   cohort is available at 13:00 at the earliest. In research, wait until
   the observation is available before using it in a decision.
-- [BTC liquidation exposure](quant_tick/exchanges/liquidation_exposure.py)
-  estimates positions at risk under cumulative 1–5% mark moves. Check
-  coverage and collateral assumptions. [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
-  uses archived margin data for selected accounts. [Phoenix](quant_tick/exchanges/phoenix/liquidation_history.py)
-  reconstructs portfolios without spot collateral or resting-order reserves.
+- With QuickNode history, `perpetual_stats` estimates
+  [liquidation exposure](quant_tick/exchanges/liquidation_exposure.py) for
+  Phoenix perpetuals and USDC-collateralized Hyperliquid perpetuals. Only the
+  collected market's mark price moves in the cumulative 1–5% scenarios.
+  Check coverage in `json_data["liquidation_exposure"]`, base units and collateral
+  assumptions. Each estimate records `target_symbol` and the venue identifier,
+  `target_asset_id` on Phoenix or `target_clearinghouse` on Hyperliquid.
+  [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
+  uses archived margin data for selected accounts. Keep the native calculation
+  on the target's clearinghouse and the shared calculation across USDC markets.
+  [Phoenix](quant_tick/exchanges/phoenix/liquidation_history.py) reconstructs
+  portfolios without spot collateral or resting-order reserves. Match asset
+  IDs when available to avoid mixing market listings.
 - Compare backstop transfers and ADL by event count and base quantity.
   [Hyperliquid](quant_tick/exchanges/quicknode/flows.py) also reports quote
   values at event prices. [Phoenix](quant_tick/exchanges/phoenix/positioning.py)
   leaves those values unavailable.
 
 Treat missing fields as unknown. Ordinary collection skips complete historical
-rows when new optional metrics are added. A [statistics retry](quant_tick/exchanges/perpetual_stats.py)
-also retries eligible BTC liquidation estimates and can consume additional credits.
+rows when new optional metrics are added. It keeps current-version liquidation
+estimates even when Phoenix marks missing inputs as `retryable`. An explicit
+[statistics retry](quant_tick/exchanges/perpetual_stats.py) recalculates eligible
+estimates and can consume additional credits.
 
 ### WebSocket collection
 
@@ -222,8 +232,23 @@ checkpoint too late to infer that start.
 - Keep code concise, imports at the top and names distinct. Avoid shadowing,
   unnecessary intermediates and function calls inside f-strings. Use clear
   abbreviations consistently, such as `df` and `cfg`.
-- Document caller-visible behavior in docstrings. Reserve comments for
-  non-obvious decisions and ordering constraints.
+
+## Documentation ownership
+
+- Keep [README.md](README.md) a short overview of what this project does,
+  how to get started and where to find details. Update it only when that
+  overview changes. Keep collection and release safeguards here, command
+  options in `--help` and admin instructions on the relevant screen.
+- Use source and tests directly. Avoid separate engineering guides, module
+  catalogs and test inventories.
+- Document current behavior and its rationale. Remove transition instructions
+  once the transition is complete.
+- Document each contract once. Use module docstrings for responsibilities
+  and state ownership, function or class docstrings for caller-visible behavior
+  and inline comments for non-obvious decisions and ordering constraints.
+  Show failure sequences in tests.
+- Update the owning code and affected instructions together. Resolve
+  contradictions before editing and preserve behavior during cleanup.
 - Keep documentation self-contained and omit references to downstream projects.
 - In comments and docstrings, prefer "this project" and reserve the package name
   for commands and identifiers.

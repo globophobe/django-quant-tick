@@ -34,7 +34,7 @@ from quant_tick.exchanges.phoenix.market_history import phoenix_market_history
 from quant_tick.exchanges.quicknode import solana
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
-from .base import FileTransactionTestCase
+from .base import SOLANA_RPC, FileTransactionTestCase
 
 
 def observation(timestamp, **overrides):
@@ -300,9 +300,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
             symbol_type=SymbolType.PERPETUAL,
         )
         self.hour = datetime(2026, 11, 17, 11, tzinfo=UTC)
-        self.enterContext(
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"})
-        )
+        self.enterContext(patch.dict(os.environ, SOLANA_RPC))
         self.clock = self.enterContext(
             patch.object(snapshots, "get_current_time", return_value=self.hour)
         )
@@ -354,7 +352,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
         self.assertTrue(saved.json_data["trade_position_flow_validated"])
 
     def test_disabled_provider_failure_or_lost_lease_does_not_write(self):
-        with patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": ""}):
+        with patch.dict(os.environ, dict.fromkeys(SOLANA_RPC, "")):
             snapshots.collect_snapshot(self.symbol)
         self.fetch.assert_not_called()
         self.fetch.side_effect = ValueError("invalid snapshot")
@@ -427,6 +425,22 @@ class PhoenixMarketHistoryTest(SimpleTestCase):
                 "limit": 1000,
             },
         )
+
+    def test_fill_only_positioning_uses_the_native_symbol(self):
+        end = self.start + timedelta(hours=1)
+        self.api.return_value = response([observation(self.start)], symbol="kBONK")
+        with (
+            patch(
+                "quant_tick.exchanges.phoenix.market_history.solana_available",
+                return_value=True,
+            ),
+            patch(
+                "quant_tick.exchanges.phoenix.market_history.phoenix_positioning",
+                return_value={},
+            ) as flows,
+        ):
+            phoenix_market_history("KBONK", self.start, end)
+        flows.assert_called_once_with("kBONK", self.start, end)
 
     def test_aligned_chunks_preserve_missing_hours_without_filling(self):
         timestamps = [self.start + timedelta(hours=hour) for hour in (1, 2, 4)]
@@ -564,7 +578,7 @@ class PhoenixMarketHistoryCollectionTest(TestCase):
         end = datetime(2026, 11, 17, 12, tzinfo=UTC)
         point = observation(end - timedelta(hours=2))
         with (
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"}),
+            patch.dict(os.environ, SOLANA_RPC),
             patch(
                 "quant_tick.exchanges.phoenix.market_history.get_phoenix_response",
                 side_effect=[response([]), response([point]), response([])],
@@ -595,7 +609,7 @@ class PhoenixMarketHistoryCollectionTest(TestCase):
         end = start + timedelta(hours=2)
         point = observation(start + timedelta(hours=1))
         with (
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"}),
+            patch.dict(os.environ, SOLANA_RPC),
             patch(
                 "quant_tick.exchanges.phoenix.market_history.get_phoenix_response",
                 side_effect=[response([point]), RuntimeError("provider unavailable")],
@@ -1004,9 +1018,7 @@ class PhoenixHistoryFixture:
             ),
             history_transaction(100, self.start - timedelta(seconds=1)),
         ]
-        self.enterContext(
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"})
-        )
+        self.enterContext(patch.dict(os.environ, SOLANA_RPC))
         self.snapshot = self.enterContext(
             patch.object(
                 history,
@@ -1141,6 +1153,19 @@ class PhoenixHistoryCommitTest(PhoenixHistoryFixture, FileTransactionTestCase):
 
 
 class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
+    def test_replay_uses_the_native_symbol_from_the_snapshot_for_flows(self):
+        self.symbol.api_symbol = "KBONK"
+        self.symbol.save(update_fields=["api_symbol"])
+        self.snapshot.return_value[0]["assets"]["2"]["symbol"] = "kBONK"
+        self.rpc.return_value["data"] = [self.txs[0], self.txs[-1]]
+        self.native.side_effect = None
+        self.native.return_value = response([observation(self.start)], symbol="kBONK")
+        end = self.start + timedelta(hours=1)
+        perpetual_stats(self.symbol, self.start, end)
+        self.flows.assert_called_once_with("kBONK", self.start, end, replayed_groups={})
+        saved = Checkpoint.objects.get(timestamp=self.start).read_state()
+        self.assertEqual(saved["assets"]["2"]["symbol"], "kBONK")
+
     def test_newest_first_collection_backfills_ratios_and_resumes_after_a_failure(self):
         self.rpc.side_effect = [
             {"data": self.txs[:3], "paginationToken": "110:0"},
@@ -1193,6 +1218,63 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         self.native.reset_mock()
         perpetual_stats(self.symbol, self.start, self.end)
         self.native.assert_not_called()
+
+    def test_empty_native_hour_reuses_buffered_position_history(self):
+        hour = timedelta(hours=1)
+        earlier = self.start - hour
+        older = history_transaction(90, earlier - timedelta(seconds=1))
+        self.native.side_effect = [
+            response([observation(self.start + hour)]),
+            response([]),
+            response([observation(earlier)]),
+        ]
+        self.rpc.side_effect = [
+            {"data": [*self.txs, older], "paginationToken": None},
+            {"data": [*self.txs[2:], older], "paginationToken": None},
+        ]
+        with patch(
+            "quant_tick.exchanges.phoenix.market_history.has_trades", return_value=True
+        ):
+            perpetual_stats(self.symbol, earlier, self.end)
+
+        self.rpc.assert_called_once()
+        self.assertCountEqual(
+            PerpetualStatsData.objects.values_list("timestamp", flat=True),
+            [earlier, self.start + hour],
+        )
+        self.assertEqual(
+            Checkpoint.objects.get(timestamp=earlier).read_state()["positions"],
+            {self.accounts[3].hex(): 10, self.accounts[2].hex(): -10},
+        )
+
+    def test_replay_skips_saved_hours_between_gaps(self):
+        hour = timedelta(hours=1)
+        earlier = self.start - hour
+        perpetual_stats(self.symbol, self.start, self.start + hour)
+
+        self.rpc.reset_mock()
+        self.rpc.side_effect = [
+            {"data": self.txs[1:3], "paginationToken": "110:0"},
+            {
+                "data": [
+                    self.txs[-1],
+                    history_transaction(90, earlier - timedelta(seconds=1)),
+                ],
+                "paginationToken": None,
+            },
+        ]
+        perpetual_stats(self.symbol, earlier, self.end)
+
+        filters = [call.args[1][1]["filters"] for call in self.rpc.call_args_list]
+        self.assertEqual(
+            [item["signature"] for item in filters],
+            [{"lt": "signature-130"}, {"lt": "signature-110"}],
+        )
+        self.assertEqual(PerpetualStatsData.objects.count(), 3)
+        self.assertEqual(
+            Checkpoint.objects.get(timestamp=earlier).read_state()["positions"],
+            {self.accounts[3].hex(): 10, self.accounts[2].hex(): -10},
+        )
 
     def test_transfers_and_adl_reconcile_without_market_trades_and_retry_idempotently(
         self,
@@ -1404,6 +1486,10 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         state = writer.replay.dump()
         checkpoint, old = self.save_unknown_funding(writer, state)
         old_name = checkpoint.file_data.name
+        reader = history.PhoenixPositionHistory(self.symbol)
+        reader.load(self.end)
+        self.rpc.return_value = {"data": self.txs[1:], "paginationToken": None}
+        reader.peek()
         with (
             patch.object(Checkpoint, "save", side_effect=RuntimeError("failed write")),
             self.assertRaisesRegex(RuntimeError, "failed write"),
@@ -1415,6 +1501,8 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             writer.save(self.end, state)
             self.assertTrue(default_storage.exists(old_name))
+        reader.load(self.end - timedelta(hours=1))
+        self.assertEqual(reader.replay.dump(), state)
         checkpoint.refresh_from_db()
         self.assertEqual(checkpoint.read_state(), state)
         self.assertNotEqual(checkpoint.file_data.name, old_name)
@@ -2182,12 +2270,7 @@ class PhoenixPositioningTest(SimpleTestCase):
         solana.transaction.cache_clear()
         self.addCleanup(solana.transaction.cache_clear)
         with (
-            patch.dict(
-                os.environ,
-                {
-                    "QUICKNODE_SOLANA_URL": "https://sample.solana-mainnet.quiknode.pro/token/",
-                },
-            ),
+            patch.dict(os.environ, SOLANA_RPC),
             patch.object(
                 solana, "get_public_json", return_value={"id": signature, "result": tx}
             ) as request,

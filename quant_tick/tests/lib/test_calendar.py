@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 
 import pandas as pd
 from django.test import SimpleTestCase
@@ -48,22 +48,15 @@ class GetMinTimeTest(SimpleTestCase):
                         get_min_time(value, interval), expected.floor(interval)
                     )
 
-    def test_get_min_time_1d(self):
-        now = get_current_time()
-        min_time = get_min_time(now, value="1d")
+
+class GetNextTimeTest(SimpleTestCase):
+    def test_next_minute_and_day(self):
+        timestamp = datetime(2026, 12, 31, 23, 58, 30, tzinfo=UTC)
         self.assertEqual(
-            min_time,
-            datetime.combine(min_time.date(), time.min).replace(tzinfo=UTC),
+            get_next_time(timestamp, "1min"), datetime(2026, 12, 31, 23, 59, tzinfo=UTC)
         )
-
-
-class GetNexttimeTest(SimpleTestCase):
-    def test_get_next_minute(self):
-        now = get_current_time()
-        tomorrow = get_next_time(now, value="1d")
         self.assertEqual(
-            tomorrow,
-            datetime.combine(tomorrow.date(), time.min).replace(tzinfo=UTC),
+            get_next_time(timestamp, "1d"), datetime(2027, 1, 1, tzinfo=UTC)
         )
 
 

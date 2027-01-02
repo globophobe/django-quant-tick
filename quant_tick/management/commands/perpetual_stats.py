@@ -9,6 +9,10 @@ from quant_tick.models import Symbol
 
 class Command(BaseTradeDataWithRetryCommand):
     help = "Get native-cadence perpetual statistics from exchange APIs."
+    retry_help = (
+        "Refetch statistics and recalculate saved liquidation estimates "
+        "for the requested period."
+    )
 
     def get_queryset(self):
         return Symbol.objects.filter(

@@ -39,6 +39,7 @@ from ..position_metrics import minute_open_interest
 from ..quicknode.solana import address_transactions, latest_address_signature
 from .accounts import cohort_values
 from .events import NONTRADE_EVENTS, PROGRAM, transaction_events
+from .markets import replay_symbol
 from .portfolios import VERSION, PortfolioReplay
 from .positioning import nontrade_flows, phoenix_positioning
 from .snapshots import fetch_position_snapshot
@@ -260,7 +261,6 @@ class PhoenixPositionHistory:
         self.assert_lease_owned = assert_lease_owned
         self.replay = None
         self.pending = []
-        self.next_transaction = None
         self.snapshot_id = None
 
     def save(self, timestamp, state, *, checkpoint_type=None):
@@ -404,8 +404,19 @@ class PhoenixPositionHistory:
             break
         if not state.get("history_head"):
             raise ValueError("Phoenix checkpoint lacks its ledger boundary")
+        # An empty native hour can lead back to the same checkpoint. Compare
+        # the full state because funding can improve at an unchanged boundary.
+        if (
+            self.replay is not None
+            and checkpoint.timestamp == self.boundary
+            and self.next_transaction is not None
+            and state == self.replay.dump()
+        ):
+            return
         replay = ReversePortfolios(state)
         self.boundary = checkpoint.timestamp
+        self.next_transaction = None
+        self.snapshot_id = None
         self.transactions = iter(
             address_transactions(
                 state["history_address"],
@@ -488,7 +499,8 @@ class PhoenixPositionHistory:
     def enrich(self, row):
         start = row["timestamp"].to_pydatetime()
         end = start + timedelta(hours=1)
-        if self.replay is None:
+        # After a gap a nearer checkpoint can skip the intervening history.
+        if self.replay is None or self.boundary > end:
             self.load(end)
         if end > self.boundary:
             raise ValueError("Phoenix reconstruction requires newest-first hours")
@@ -502,6 +514,7 @@ class PhoenixPositionHistory:
             self.rewind(boundary)
             self.save(boundary, self.replay.dump())
         end_state = self.replay.dump()
+        symbol = replay_symbol(end_state, self.symbol.api_symbol)
         values = cohort_values(
             {
                 **self.replay.state,
@@ -521,9 +534,7 @@ class PhoenixPositionHistory:
         )
         end_oi = self.replay.open_interest()
         groups, forced, changes = self.rewind(start, collect=True)
-        flows = phoenix_positioning(
-            self.symbol.api_symbol.upper(), start, end, replayed_groups=groups
-        )
+        flows = phoenix_positioning(symbol, start, end, replayed_groups=groups)
         for key, value in nontrade_flows(
             forced,
             self.replay.state["asset_id"],
