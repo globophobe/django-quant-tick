@@ -19,6 +19,8 @@ from quant_tick.exchanges.quicknode.api import query
 from quant_tick.exchanges.quicknode.blocks import get_trade_blocks
 from quant_tick.exchanges.quicknode.solana import rpc
 
+from .base import HYPERCORE_RPC, SOLANA_RPC
+
 
 class PublicMarketRequestTest(SimpleTestCase):
     def response(self, status, text, headers=None):
@@ -32,6 +34,7 @@ class PublicMarketRequestTest(SimpleTestCase):
     def test_rpc_connections_survive_retries_and_separate_calls(self):
         requests = []
         connections = []
+        tokens = []
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -42,6 +45,7 @@ class PublicMarketRequestTest(SimpleTestCase):
 
             def do_POST(self):
                 requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                tokens.append(self.headers.get("x-token"))
                 self.send_response(503 if len(requests) == 1 else 200)
                 self.send_header("Content-Length", "2")
                 self.end_headers()
@@ -60,17 +64,19 @@ class PublicMarketRequestTest(SimpleTestCase):
                         self.assertEqual(
                             get_public_json(
                                 f"http://127.0.0.1:{server.server_port}",
-                                "/sample-secret",
+                                "/",
                                 {},
                                 namespace="TEST",
                                 max_requests=None,
                                 retry=1,
+                                headers={"x-token": f"test-{number}"},
                                 json_body={"id": number},
                                 redact_url=True,
                             ),
                             [],
                         )
                 self.assertEqual(len(connections), 1)
+                self.assertEqual(tokens, ["test-0", "test-0", "test-1"])
                 self.assertEqual(
                     [json.loads(body)["id"] for body in requests], [0, 0, 1]
                 )
@@ -79,7 +85,7 @@ class PublicMarketRequestTest(SimpleTestCase):
                 self.assertIsNone(public._rpc_transport)
                 get_public_json(
                     f"http://127.0.0.1:{server.server_port}",
-                    "/sample-secret",
+                    "/",
                     {},
                     namespace="TEST",
                     max_requests=None,
@@ -109,12 +115,13 @@ class PublicMarketRequestTest(SimpleTestCase):
             ]
             self.assertEqual(
                 get_public_json(
-                    "https://node.quicknode.test/sample-secret",
+                    "https://node.quiknode.pro/",
                     "",
                     {},
                     namespace="TEST",
                     max_requests=None,
                     retry=1,
+                    headers={"x-token": "sample-secret"},
                     json_body={},
                     redact_url=True,
                 ),
@@ -344,8 +351,8 @@ class PublicMarketRequestTest(SimpleTestCase):
                         os.environ,
                         {
                             "QUICKNODE_API_KEY": "sample-test-key",
-                            "QUICKNODE_SOLANA_URL": "https://node.quiknode.pro/sample-test-key/",
-                            "QUICKNODE_HYPERCORE_URL": "https://node.quiknode.pro/sample-test-key/",
+                            **SOLANA_RPC,
+                            **HYPERCORE_RPC,
                         },
                         clear=True,
                     ),
@@ -385,15 +392,20 @@ class PublicMarketRequestTest(SimpleTestCase):
                 self.assertEqual(event["level"], "error")
                 self.assertIn(provider, event["logentry"]["formatted"])
                 self.assertIn(str(statuses[0]), event["logentry"]["formatted"])
-                self.assertNotIn("sample-test-key", json.dumps(event))
+                for token in (
+                    "sample-test-key",
+                    "solana-test-token",
+                    "hypercore-test-token",
+                ):
+                    self.assertNotIn(token, json.dumps(event))
 
-    def test_credential_url_is_absent_from_logs_and_final_error(self):
-        secret_url = "https://node.quicknode.test/sample-secret/hypercore"
+    def test_rpc_credentials_are_absent_from_logs_and_final_error(self):
+        secret_url = "https://node.quiknode.pro/hypercore"
         for result in (
             self.response(200, "[]"),
             self.response(408, "{}"),
             self.response(429, "{}", {"Retry-After": "2"}),
-            httpx2.ConnectError("failed at " + secret_url),
+            httpx2.ConnectError("failed at " + secret_url + " with sample-secret"),
         ):
             events = []
             recovers = isinstance(result, httpx2.Response) and result.status_code == 200
@@ -432,6 +444,7 @@ class PublicMarketRequestTest(SimpleTestCase):
                             {},
                             namespace="TEST",
                             json_body=[],
+                            headers={"x-token": "sample-secret"},
                             redact_url=True,
                             retry=1,
                         ),
@@ -439,8 +452,9 @@ class PublicMarketRequestTest(SimpleTestCase):
                     )
                 if not recovers:
                     self.assertNotIn("sample-secret", str(outcome.exception))
+                    self.assertNotIn("x-token", outcome.exception.request.headers)
                     self.assertNotIn(
-                        "sample-secret", str(outcome.exception.request.url)
+                        "node.quiknode.pro", str(outcome.exception.request.url)
                     )
                     sentry_sdk.capture_exception(outcome.exception)
                     self.assertNotIn("sample-secret", json.dumps(events[0]))

@@ -26,7 +26,7 @@ from quant_tick.exchanges.phoenix.history import PhoenixPositionHistory
 from quant_tick.exchanges.quicknode import liquidation as archive
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
-from .base import FileTransactionTestCase
+from .base import SOLANA_RPC, FileTransactionTestCase
 
 
 def fixture(name):
@@ -1148,7 +1148,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
             now,
         )
 
-    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
+    @patch.dict(os.environ, SOLANA_RPC)
     def test_phoenix_partial_estimates_require_an_explicit_retry(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
@@ -1281,7 +1281,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
             self.assertEqual(Checkpoint.objects.get().pk, estimate.pk)
             self.assertEqual(estimate.read_state(), previous)
 
-    @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
+    @patch.dict(os.environ, SOLANA_RPC)
     def test_phoenix_prices_are_bulk_reads_and_retry_fetches_fresh_inputs(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()

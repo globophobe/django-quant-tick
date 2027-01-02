@@ -113,8 +113,8 @@ def get_public_json(
         try:
             kwargs = {"headers": headers} if headers is not None else {}
             if redact_url:
-                # Endpoint credentials live in the URL. The transport avoids the
-                # client's URL log; errors carry only a credential-free request.
+                # Keep the endpoint hostname out of logs and authentication
+                # headers off the request attached to errors.
                 safe_request = httpx2.Request("POST", "https://quiknode.pro/rpc")
                 try:
                     request = httpx2.Request(

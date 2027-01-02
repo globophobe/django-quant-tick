@@ -19,6 +19,8 @@ from quant_tick.exchanges.quicknode.candles import quicknode_candles, validation
 from quant_tick.exchanges.quicknode.trades import iter_trades, sql_trades, trade_frame
 from quant_tick.lib import aggregate_trades, volume_filter_with_time_window
 
+from .base import HYPERCORE_RPC, SOLANA_RPC
+
 
 class QuickNodeTradesTest(SimpleTestCase):
     def setUp(self):
@@ -485,14 +487,7 @@ class QuickNodeRequestTest(SimpleTestCase):
                         message=message,
                         headers=headers,
                     ),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "QUICKNODE_SOLANA_URL": "https://node.quiknode.pro/test-token/",
-                            "QUICKNODE_HYPERCORE_URL": "https://node.quiknode.pro/test-token/",
-                        },
-                        clear=True,
-                    ),
+                    patch.dict(os.environ, SOLANA_RPC | HYPERCORE_RPC, clear=True),
                     patch(f"{module}._get_rpc_transport") as transport,
                     patch(f"{module}.throttle_api_requests"),
                     patch(f"{module}.increment_api_total_requests"),
@@ -517,8 +512,8 @@ class QuickNodeRequestTest(SimpleTestCase):
         module = "quant_tick.exchanges.public"
         environment = {
             "QUICKNODE_API_KEY": "other-api-key",
-            "QUICKNODE_SOLANA_URL": "https://solana.quiknode.pro/solana-test-token/",
-            "QUICKNODE_HYPERCORE_URL": "https://hype.quiknode.pro/hypercore-test-token/evm",
+            **SOLANA_RPC,
+            **HYPERCORE_RPC,
         }
         secrets = (
             "other-api-key",
@@ -529,7 +524,7 @@ class QuickNodeRequestTest(SimpleTestCase):
             "private-error-data",
         )
         message = (
-            "Internal error contacting https://hype.quiknode.pro/hypercore-test-token/hypercore "
+            "Internal error contacting https://hype.quiknode.pro/hypercore "
             "with hypercore-test-token, solana-test-token and other-api-key"
         )
         for collect, success, expected in self.rpc_routes():
@@ -576,6 +571,16 @@ class QuickNodeRequestTest(SimpleTestCase):
                         self.assertIn(str(code), detail)
                         self.assertIn("Internal error contacting", detail)
                     self.assertEqual(request.call_count, attempts)
+                    url, token = (
+                        ("https://hype.quiknode.pro/hypercore", "hypercore-test-token")
+                        if isinstance(success, list)
+                        else ("https://solana.quiknode.pro/", "solana-test-token")
+                    )
+                    for attempt in request.call_args_list:
+                        sent = attempt.args[0]
+                        self.assertEqual(str(sent.url), url)
+                        self.assertEqual(sent.headers["x-token"], token)
+                        self.assertNotIn("x-api-key", sent.headers)
                     self.assertEqual(sleep.call_args_list, [call(1)] * (attempts - 1))
                     for secret in secrets:
                         self.assertNotIn(secret, detail + " ".join(logs.output))
@@ -602,12 +607,7 @@ class QuickNodeRequestTest(SimpleTestCase):
                     initial.reverse()
                 with (
                     self.subTest(permanent=permanent, reverse=reverse),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "QUICKNODE_HYPERCORE_URL": "https://node.quiknode.pro/test-token/"
-                        },
-                    ),
+                    patch.dict(os.environ, HYPERCORE_RPC),
                     patch(f"{module}._get_rpc_transport") as transport,
                     patch(f"{module}.throttle_api_requests"),
                     patch(f"{module}.increment_api_total_requests"),
@@ -817,23 +817,41 @@ class QuickNodeRequestTest(SimpleTestCase):
                     api.block_range(pd.Timestamp(first), pd.Timestamp(last)), expected
                 )
 
-    def test_block_endpoint_is_validated_and_does_not_log_credentials(self):
+    def test_optional_solana_requires_a_complete_endpoint_if_configured(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(solana.available())
+        for missing in SOLANA_RPC:
+            with (
+                self.subTest(missing=missing),
+                patch.dict(os.environ, SOLANA_RPC | {missing: ""}),
+                self.assertRaisesRegex(ImproperlyConfigured, missing),
+            ):
+                solana.available()
+
+    def test_block_endpoint_is_validated_before_sending_credentials(self):
         for endpoint in (
             "",
-            "http://example.test/secret",
-            "https://attacker.test/secret",
-            "https://a.quiknode.pro/key?bad=1",
+            "http://node.quiknode.pro",
+            "https://node.quiknode.pro.example.com",
+            "https://secret@node.quiknode.pro",
+            "https://node.quiknode.pro/?key=secret",
+            "https://node.quiknode.pro/secret/hypercore",
         ):
             with (
-                patch.dict(os.environ, {"QUICKNODE_HYPERCORE_URL": endpoint}),
-                self.assertRaises(ImproperlyConfigured),
+                self.subTest(endpoint=endpoint),
+                patch.dict(
+                    os.environ, HYPERCORE_RPC | {"QUICKNODE_HYPERCORE_URL": endpoint}
+                ),
+                patch(
+                    "quant_tick.exchanges.quicknode.blocks.get_public_json"
+                ) as request,
+                self.assertRaises(ImproperlyConfigured) as failure,
             ):
                 get_trade_blocks([123])
+            request.assert_not_called()
+            self.assertNotIn("secret", str(failure.exception))
         with (
-            patch.dict(
-                os.environ,
-                {"QUICKNODE_HYPERCORE_URL": "https://node.quiknode.pro/test-token/evm"},
-            ),
+            patch.dict(os.environ, HYPERCORE_RPC),
             patch(
                 "quant_tick.exchanges.quicknode.blocks.get_public_json",
                 return_value=[
@@ -844,7 +862,15 @@ class QuickNodeRequestTest(SimpleTestCase):
                 ],
             ) as request,
         ):
-            self.assertEqual(get_trade_blocks([123]), {123: []})
+            for route in ("evm", "info", "nanoreth", "hypercore/"):
+                with self.subTest(route=route):
+                    os.environ["QUICKNODE_HYPERCORE_URL"] = (
+                        f"https://node.quiknode.pro/{route}"
+                    )
+                    self.assertEqual(get_trade_blocks([123]), {123: []})
+                    self.assertEqual(
+                        request.call_args.args[0], "https://node.quiknode.pro/hypercore"
+                    )
         self.assertTrue(request.call_args.kwargs["redact_url"])
         self.assertEqual(
             request.call_args.kwargs["json_body"][0]["params"],
@@ -864,10 +890,7 @@ class QuickNodeRequestTest(SimpleTestCase):
             ]
 
         with (
-            patch.dict(
-                os.environ,
-                {"QUICKNODE_HYPERCORE_URL": "https://node.quiknode.pro/test-token/"},
-            ),
+            patch.dict(os.environ, HYPERCORE_RPC),
             patch(
                 "quant_tick.exchanges.quicknode.blocks.get_public_json",
                 side_effect=response,
@@ -881,12 +904,7 @@ class QuickNodeRequestTest(SimpleTestCase):
         for replies in ([], [good], [good, good], [{"id": 100, "error": {}}, good]):
             with (
                 self.subTest(replies=replies),
-                patch.dict(
-                    os.environ,
-                    {
-                        "QUICKNODE_HYPERCORE_URL": "https://node.quiknode.pro/test-token/"
-                    },
-                ),
+                patch.dict(os.environ, HYPERCORE_RPC),
                 patch(
                     "quant_tick.exchanges.quicknode.blocks.get_public_json",
                     return_value=replies,

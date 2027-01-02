@@ -7,7 +7,6 @@ Permanent or unknown errors in any batch member fail with sanitized diagnostics.
 import math
 import os
 import re
-from urllib.parse import unquote, urlsplit
 
 from ..public import RPCRateLimitError, RPCRetryError, retry_after_seconds
 
@@ -15,22 +14,12 @@ from ..public import RPCRateLimitError, RPCRetryError, retry_after_seconds
 def safe_message(message):
     for name in (
         "QUICKNODE_API_KEY",
-        "QUICKNODE_SOLANA_URL",
-        "QUICKNODE_HYPERCORE_URL",
+        "QUICKNODE_SOLANA_TOKEN",
+        "QUICKNODE_HYPERCORE_TOKEN",
     ):
         value = os.environ.get(name, "").strip()
-        if not value:
-            continue
-        message = message.replace(value, "[redacted]")
-        if name.endswith("_URL"):
-            try:
-                parts = urlsplit(value).path.split("/")
-            except ValueError:
-                continue
-            for part in parts:
-                if part and part not in ("evm", "info", "hypercore", "nanoreth"):
-                    message = message.replace(part, "[redacted]")
-                    message = message.replace(unquote(part), "[redacted]")
+        if value:
+            message = message.replace(value, "[redacted]")
     message = re.sub(r"https?://[^\s<>\"']+", "[redacted URL]", message)
     return " ".join(message.split())[:1000]
 

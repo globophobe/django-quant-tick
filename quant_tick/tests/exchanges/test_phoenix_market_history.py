@@ -34,7 +34,7 @@ from quant_tick.exchanges.phoenix.market_history import phoenix_market_history
 from quant_tick.exchanges.quicknode import solana
 from quant_tick.models import Checkpoint, PerpetualStatsData, Symbol
 
-from .base import FileTransactionTestCase
+from .base import SOLANA_RPC, FileTransactionTestCase
 
 
 def observation(timestamp, **overrides):
@@ -300,9 +300,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
             symbol_type=SymbolType.PERPETUAL,
         )
         self.hour = datetime(2026, 11, 17, 11, tzinfo=UTC)
-        self.enterContext(
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"})
-        )
+        self.enterContext(patch.dict(os.environ, SOLANA_RPC))
         self.clock = self.enterContext(
             patch.object(snapshots, "get_current_time", return_value=self.hour)
         )
@@ -354,7 +352,7 @@ class PhoenixSnapshotCollectionTest(TestCase):
         self.assertTrue(saved.json_data["trade_position_flow_validated"])
 
     def test_disabled_provider_failure_or_lost_lease_does_not_write(self):
-        with patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": ""}):
+        with patch.dict(os.environ, dict.fromkeys(SOLANA_RPC, "")):
             snapshots.collect_snapshot(self.symbol)
         self.fetch.assert_not_called()
         self.fetch.side_effect = ValueError("invalid snapshot")
@@ -580,7 +578,7 @@ class PhoenixMarketHistoryCollectionTest(TestCase):
         end = datetime(2026, 11, 17, 12, tzinfo=UTC)
         point = observation(end - timedelta(hours=2))
         with (
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"}),
+            patch.dict(os.environ, SOLANA_RPC),
             patch(
                 "quant_tick.exchanges.phoenix.market_history.get_phoenix_response",
                 side_effect=[response([]), response([point]), response([])],
@@ -611,7 +609,7 @@ class PhoenixMarketHistoryCollectionTest(TestCase):
         end = start + timedelta(hours=2)
         point = observation(start + timedelta(hours=1))
         with (
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"}),
+            patch.dict(os.environ, SOLANA_RPC),
             patch(
                 "quant_tick.exchanges.phoenix.market_history.get_phoenix_response",
                 side_effect=[response([point]), RuntimeError("provider unavailable")],
@@ -1020,9 +1018,7 @@ class PhoenixHistoryFixture:
             ),
             history_transaction(100, self.start - timedelta(seconds=1)),
         ]
-        self.enterContext(
-            patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "configured"})
-        )
+        self.enterContext(patch.dict(os.environ, SOLANA_RPC))
         self.snapshot = self.enterContext(
             patch.object(
                 history,
@@ -2274,12 +2270,7 @@ class PhoenixPositioningTest(SimpleTestCase):
         solana.transaction.cache_clear()
         self.addCleanup(solana.transaction.cache_clear)
         with (
-            patch.dict(
-                os.environ,
-                {
-                    "QUICKNODE_SOLANA_URL": "https://sample.solana-mainnet.quiknode.pro/token/",
-                },
-            ),
+            patch.dict(os.environ, SOLANA_RPC),
             patch.object(
                 solana, "get_public_json", return_value={"id": signature, "result": tx}
             ) as request,
