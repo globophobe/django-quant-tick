@@ -261,7 +261,6 @@ class PhoenixPositionHistory:
         self.assert_lease_owned = assert_lease_owned
         self.replay = None
         self.pending = []
-        self.next_transaction = None
         self.snapshot_id = None
 
     def save(self, timestamp, state, *, checkpoint_type=None):
@@ -407,6 +406,8 @@ class PhoenixPositionHistory:
             raise ValueError("Phoenix checkpoint lacks its ledger boundary")
         replay = ReversePortfolios(state)
         self.boundary = checkpoint.timestamp
+        self.next_transaction = None
+        self.snapshot_id = None
         self.transactions = iter(
             address_transactions(
                 state["history_address"],
@@ -489,7 +490,9 @@ class PhoenixPositionHistory:
     def enrich(self, row):
         start = row["timestamp"].to_pydatetime()
         end = start + timedelta(hours=1)
-        if self.replay is None:
+        # Reuse the transaction stream only for consecutive hours. After a gap
+        # the nearest saved checkpoint can skip the entire intervening history.
+        if self.replay is None or self.boundary > end:
             self.load(end)
         if end > self.boundary:
             raise ValueError("Phoenix reconstruction requires newest-first hours")

@@ -1223,6 +1223,35 @@ class PhoenixHistoryCollectionTest(PhoenixHistoryFixture, TestCase):
         perpetual_stats(self.symbol, self.start, self.end)
         self.native.assert_not_called()
 
+    def test_replay_skips_saved_hours_between_gaps(self):
+        hour = timedelta(hours=1)
+        earlier = self.start - hour
+        perpetual_stats(self.symbol, self.start, self.start + hour)
+
+        self.rpc.reset_mock()
+        self.rpc.side_effect = [
+            {"data": self.txs[1:3], "paginationToken": "110:0"},
+            {
+                "data": [
+                    self.txs[-1],
+                    history_transaction(90, earlier - timedelta(seconds=1)),
+                ],
+                "paginationToken": None,
+            },
+        ]
+        perpetual_stats(self.symbol, earlier, self.end)
+
+        filters = [call.args[1][1]["filters"] for call in self.rpc.call_args_list]
+        self.assertEqual(
+            [item["signature"] for item in filters],
+            [{"lt": "signature-130"}, {"lt": "signature-110"}],
+        )
+        self.assertEqual(PerpetualStatsData.objects.count(), 3)
+        self.assertEqual(
+            Checkpoint.objects.get(timestamp=earlier).read_state()["positions"],
+            {self.accounts[3].hex(): 10, self.accounts[2].hex(): -10},
+        )
+
     def test_transfers_and_adl_reconcile_without_market_trades_and_retry_idempotently(
         self,
     ):
