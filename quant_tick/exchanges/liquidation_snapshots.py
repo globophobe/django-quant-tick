@@ -160,11 +160,6 @@ def collect_history(symbol, start, end, *, retry=False, assert_lease_owned=None)
         completed = PerpetualStatsData.objects.in_range(symbol, 60, start, end).filter(
             json_data__liquidation_exposure__version=VERSION,
         )
-        if symbol.exchange == Exchange.PHOENIX:
-            completed = completed.filter(
-                json_data__liquidation_exposure__input_source="solana_portfolio_replay",
-                json_data__liquidation_exposure__retryable=False,
-            )
         pending.difference_update(completed.values_list("timestamp", flat=True))
     if not pending:
         return

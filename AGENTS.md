@@ -88,8 +88,10 @@ live in `demo/`.
   leaves those values unavailable.
 
 Treat missing fields as unknown. Ordinary collection skips complete historical
-rows when new optional metrics are added. A [statistics retry](quant_tick/exchanges/perpetual_stats.py)
-also retries eligible liquidation estimates and can consume additional credits.
+rows when new optional metrics are added. It keeps current-version liquidation
+estimates even when Phoenix marks missing inputs as `retryable`. An explicit
+[statistics retry](quant_tick/exchanges/perpetual_stats.py) recalculates eligible
+estimates and can consume additional credits.
 
 ### WebSocket collection
 

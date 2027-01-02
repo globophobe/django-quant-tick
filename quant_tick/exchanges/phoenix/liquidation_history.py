@@ -73,7 +73,7 @@ def observe(account, markets, quote_decimals, *, target):
 
 
 def summarize_state(state):
-    """Retry missing inputs; unsupported collateral/units stay explicitly unknown."""
+    """Flag missing inputs that could improve on an explicit retry."""
     target = state["target_symbol"]
     sizes = {key: number(value) for key, value in state["sizes"].items()}
     observations = {

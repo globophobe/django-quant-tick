@@ -1149,7 +1149,7 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
         )
 
     @patch.dict(os.environ, {"QUICKNODE_SOLANA_URL": "https://quicknode.test/test"})
-    def test_phoenix_missing_history_recovers_on_ordinary_and_explicit_retries(self):
+    def test_phoenix_partial_estimates_require_an_explicit_retry(self):
         self.symbol.exchange = Exchange.PHOENIX
         self.symbol.save()
         reference, replay, prices = phoenix_history_inputs(self.hour)
@@ -1158,61 +1158,37 @@ class LiquidationPersistenceTest(LiquidationFixture, TestCase):
             reference,
             checkpoint_type=CheckpointType.PHOENIX_RISK_PARAMETERS,
         )
-        PhoenixPositionHistory(self.symbol).save(self.hour, replay)
-        for retry, initial in (
-            (False, {}),
-            (True, {}),
-            (False, {1: {"ticks": 1000}}),
+        end = self.hour + pd.Timedelta(hours=2)
+        for hour in (self.hour, self.hour + pd.Timedelta(hours=1)):
+            PhoenixPositionHistory(self.symbol).save(hour, replay)
+        rows = PerpetualStatsData.objects.in_range(self.symbol, 60, self.hour, end)
+        with (
+            patch.object(snapshots, "get_current_time", return_value=end),
+            patch.object(phoenix_archive, "get_current_time", return_value=end),
+            patch.object(
+                phoenix_archive,
+                "market_prices",
+                side_effect=[{}, {1: {"ticks": 1000}}, prices, prices],
+            ) as request,
         ):
-            with (
-                self.subTest(retry=retry),
-                patch.object(
-                    snapshots,
-                    "get_current_time",
-                    return_value=self.hour + pd.Timedelta(hours=1),
-                ),
-                patch.object(
-                    phoenix_archive,
-                    "get_current_time",
-                    return_value=self.hour + pd.Timedelta(hours=1),
-                ),
-                patch.object(
-                    phoenix_archive,
-                    "market_prices",
-                    side_effect=[initial, prices],
-                ) as request,
-            ):
-                snapshots.collect_history(
-                    self.symbol,
-                    self.hour,
-                    self.hour + pd.Timedelta(hours=1),
-                    retry=True,
-                )
-                row = PerpetualStatsData.objects.get(
-                    symbol=self.symbol, timestamp=self.hour
-                )
-                self.assertEqual(
-                    row.json_data["liquidation_exposure"]["long"]["coverage"],
-                    0,
-                )
-                self.assertTrue(row.json_data["liquidation_exposure"]["retryable"])
-                snapshots.collect_history(
-                    self.symbol,
-                    self.hour,
-                    self.hour + pd.Timedelta(hours=1),
-                    retry=retry,
-                )
-                row.refresh_from_db()
-                self.assertEqual(
-                    row.json_data["liquidation_exposure"]["long"]["coverage"],
-                    1,
-                )
-                self.assertFalse(row.json_data["liquidation_exposure"]["retryable"])
-                self.assertEqual(request.call_count, 2)
-                snapshots.collect_history(
-                    self.symbol, self.hour, self.hour + pd.Timedelta(hours=1)
-                )
-                self.assertEqual(request.call_count, 2)
+            snapshots.collect_history(self.symbol, self.hour, end)
+            self.assertEqual(rows.count(), 2)
+            for row in rows:
+                summary = row.json_data["liquidation_exposure"]
+                self.assertEqual(summary["long"]["coverage"], 0)
+                self.assertTrue(summary["retryable"])
+
+            with patch.object(Checkpoint, "read_state") as read:
+                snapshots.collect_history(self.symbol, self.hour, end)
+                read.assert_not_called()
+            self.assertEqual(request.call_count, 2)
+
+            snapshots.collect_history(self.symbol, self.hour, end, retry=True)
+            self.assertEqual(request.call_count, 4)
+            for row in rows.all():
+                summary = row.json_data["liquidation_exposure"]
+                self.assertEqual(summary["long"]["coverage"], 1)
+                self.assertFalse(summary["retryable"])
 
     def test_archive_history_tries_older_usable_anchors(self):
         data = fixture("quicknode/liquidation-history.json.gz")
