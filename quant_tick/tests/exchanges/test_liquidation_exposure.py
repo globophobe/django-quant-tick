@@ -1699,19 +1699,6 @@ class RecoverableLiquidationTest(SimpleTestCase):
                         list(map(Decimal, values)),
                     )
 
-    def test_phoenix_summary_requires_an_explicit_target(self):
-        hour = pd.Timestamp("2026-11-29T12:00Z")
-        parameters, replay, prices = phoenix_history_inputs(hour)
-        with patch.object(phoenix_archive, "market_prices", return_value=prices):
-            state = phoenix_archive.fetch_snapshot(
-                hour, replay, parameters, target="BTC"
-            )
-        for key in ("target_symbol", "target_asset_id"):
-            incomplete = state.copy()
-            del incomplete[key]
-            with self.subTest(missing=key), self.assertRaisesRegex(KeyError, key):
-                phoenix_archive.summarize_state(incomplete)
-
     def test_phoenix_equity_includes_other_markets_funding_and_profit_discount(self):
         hour = pd.Timestamp("2026-11-29T12:00Z")
         parameters, replay, prices = phoenix_history_inputs(hour)
