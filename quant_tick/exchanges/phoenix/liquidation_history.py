@@ -74,8 +74,7 @@ def observe(account, markets, quote_decimals, *, target):
 
 def summarize_state(state):
     """Retry missing inputs; unsupported collateral/units stay explicitly unknown."""
-    # Existing version 4 checkpoints predate explicit target selection.
-    target = state.get("target_symbol", "BTC")
+    target = state["target_symbol"]
     sizes = {key: number(value) for key, value in state["sizes"].items()}
     observations = {
         key: {
@@ -91,7 +90,7 @@ def summarize_state(state):
     state["summary"] = {
         **summarize(sizes, observations),
         "target_symbol": target,
-        "target_asset_id": state.get("target_asset_id"),
+        "target_asset_id": state["target_asset_id"],
         "method": METHOD,
         "reference_timestamp": state["reference_timestamp"],
         "available_at": state["available_at"],

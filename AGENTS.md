@@ -74,7 +74,8 @@ live in `demo/`.
   Phoenix perpetuals and USDC-collateralized Hyperliquid perpetuals. Only the
   collected market's mark price moves in the cumulative 1–5% scenarios.
   Check coverage in `json_data["liquidation_exposure"]`, base units and collateral
-  assumptions. Version 4 estimates from 0.2.5 omit `target_symbol` and refer to BTC.
+  assumptions. Each estimate records `target_symbol` and the venue identifier,
+  `target_asset_id` on Phoenix or `target_clearinghouse` on Hyperliquid.
   [Hyperliquid](quant_tick/exchanges/quicknode/liquidation.py)
   uses archived margin data for selected accounts. Keep the native calculation
   on the target's clearinghouse and the shared calculation across USDC markets.
